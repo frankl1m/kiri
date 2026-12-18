@@ -944,8 +944,11 @@ fn network_body(net: &str, src: &Value) -> Value {
         b["EnableIPv4"] = json!(false);
     }
     for k in ["Options", "Labels"] {
-        if src[k].as_object().is_some_and(|o| !o.is_empty()) {
-            b[k] = src[k].clone();
+        let mut o = src[k].as_object().cloned().unwrap_or_default();
+        // Kiri names its bridges itself and refuses this one; it closes nothing.
+        o.remove("com.docker.network.bridge.name");
+        if !o.is_empty() {
+            b[k] = json!(o);
         }
     }
     b
@@ -1988,6 +1991,10 @@ mod tests {
         // A plain one asks for nothing more than before.
         let plain = super::network_body("web", &json!({"Name": "web", "Driver": "bridge", "Internal": false, "Options": {}, "Labels": {}}));
         assert_eq!(plain, json!({"Name": "web", "Driver": "bridge", "Internal": false, "Attachable": false, "EnableIPv6": false}));
+        // Kiri names its bridges itself and refuses a name; the other options stay.
+        let named = json!({"Options": {"com.docker.network.bridge.name": "br0", "com.docker.network.bridge.enable_icc": "false"}});
+        assert_eq!(super::network_body("n", &named)["Options"], json!({"com.docker.network.bridge.enable_icc": "false"}));
+        assert!(super::network_body("n", &json!({"Options": {"com.docker.network.bridge.name": "br0"}})).get("Options").is_none());
         // A driver Kiri doesn't have is asked for, so the import fails, never a bridge in its place.
         assert_eq!(super::network_body("m", &json!({"Driver": "macvlan"}))["Driver"], "macvlan");
         assert_eq!(super::network_body("v4", &json!({"EnableIPv4": false}))["EnableIPv4"], false);
