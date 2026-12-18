@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### Security: `kiri import` keeps a network's isolation (unreleased)
+- Fixes: no issue (GHSA-56m4-wq85-255j, reported privately. Import made each of a container's networks by name alone and ignored the result, so an `--internal` network, or one with ICC or masquerading off, arrived as an ordinary bridge and the container reached the internet once started. A network of that name Kiri already had was used whatever it allowed. Import now makes the network as it is on the source (internal, driver options, labels, IPv6, attachable), fails the container's import when it can't, and refuses a network Kiri has that is less closed than the source's.)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/import.rs::an_imported_network_keeps_its_isolation`, `crates/kiri/src/import.rs::an_existing_open_network_is_not_used_for_a_closed_one`
+
 ### #1449 follow-up: macOS: keep active bind-mount cache leases warm when unrelated roots retire or are deleted (unreleased)
 - Fixes: no issue (#1449 follow-up; `kiri-watch` in `crates/kiri/src/daemon/watch.rs` sent `E\t/mnt/mac` on every `roots_changed`, and `is_local_volume()` returned `false` on `ENOENT` when an unrelated container's bind directory was deleted during its 3 s `KEEP_RECENT` window. Either path bumped `fc->epoch` globally, dropping warm metadata on other active bind mounts from 3-4 ms back to 26-50 ms and flaking back-to-back `bind-fast-cache` runs. `kiri-watch` now overlaps the replacement FSEvents stream before flushing and stopping the old one, skips `E\t/mnt/mac` when a live lease and continuous stream already cover all remaining roots, preserves confirmed local volume status across `ENOENT`/`ENOTDIR` while still revoking on remote mounts or `statfs` errors, shrinks `ACTIVE_ROOTS` before re-checking live containers on retirement, and serializes `L\t/mnt/mac` against `prepare_start`'s `E\t/mnt/mac` with `LEASE_LOCK` + `START_EXPIRE_SEQ` so a stale watcher snapshot cannot re-arm a revoked lease)
 - Caused: none known
