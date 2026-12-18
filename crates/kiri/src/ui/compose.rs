@@ -519,61 +519,226 @@ fn checked(p: Project, store: Store) -> Result<Project, String> {
     if p.env_files.is_empty() && !regular_or_none(&dotenv) {
         return Err(bad_env(&dotenv.to_string_lossy()));
     }
-    service_env_ok(&p)?;
+    service_env_ok(&p, None)?;
     Ok(p)
 }
 
-/// Each service's `env_file:` in the project's files, read from the YAML
-/// before Compose is: none a pipe or a device (Compose would wait on it).
-fn service_env_ok(p: &Project) -> Result<(), String> {
-    for f in &p.files {
-        let text = std::fs::read_to_string(f).unwrap_or_default();
-        let base = Path::new(f).parent().unwrap_or(Path::new(""));
-        if let Some(bad) = env_file_paths(&text).into_iter().flat_map(|e| [base.join(&e), Path::new(&p.dir).join(&e)]).find(|e| !regular_or_none(e)) {
-            return Err(bad_env(&bad.to_string_lossy()));
+/// Refuse a pipe or device before Compose can wait on it.
+fn service_env_ok(p: &Project, draft: Option<&str>) -> Result<(), String> {
+    for path in project_files(p, draft).candidates {
+        if remote_path(&path.to_string_lossy()) || !regular_or_none(&path) {
+            return Err(bad_env(&path.to_string_lossy()));
         }
     }
     Ok(())
 }
 
-/// The paths a compose file's `env_file:` keys name, as written: one, a
-/// `[list]`, a `- list`, or `- path:` items. Ones with a `$` are left to Compose.
-fn env_file_paths(text: &str) -> Vec<String> {
-    let unq = |v: &str| {
-        let v = v.split(" #").next().unwrap_or(v).trim();
-        let v = v.strip_prefix("path:").map_or(v, str::trim);
-        v.trim_matches(['"', '\'']).to_owned()
-    };
-    let (mut out, mut under) = (Vec::new(), None::<usize>);
-    for line in text.lines() {
-        let ind = line.len() - line.trim_start().len();
-        let l = line.trim();
-        if l.is_empty() || l.starts_with('#') {
-            continue;
-        }
-        if let Some(i) = under {
-            if ind > i || (ind == i && l.starts_with('-')) {
-                let item = l.trim_start_matches('-').trim();
-                if l.starts_with('-') || item.starts_with("path:") {
-                    out.push(unq(item));
-                }
+/// Literal paths for preflight, redaction and cache stamps. Compose still
+/// interprets the project and expands variables. Read YAML events here so
+/// no Compose process has to open a possible pipe to tell us its name.
+fn yaml_paths(text: &str) -> (Vec<String>, Vec<Include>) {
+    use saphyr_parser::{Event, Parser, ScalarStyle};
+    use std::borrow::Cow;
+
+    // Keep references, never copies of an alias's contents. A map holds
+    // alternating key and value ids, in the order the parser reports them.
+    enum Node<'a> {
+        Scalar(Cow<'a, str>),
+        List(Vec<usize>),
+        Map(Vec<usize>),
+    }
+    let mut nodes = Vec::new();
+    let mut stack = Vec::<usize>::new();
+    let mut anchors = HashMap::new();
+    let mut documents = Vec::new();
+    let mut closed = Vec::new();
+    for event in Parser::new_from_str(text.trim_start_matches('\u{feff}')) {
+        // A draft can be incomplete. Keep paths seen before the syntax error.
+        let Ok((event, _)) = event else { break };
+        let (id, container) = match event {
+            Event::DocumentStart(_) => {
+                anchors.clear();
                 continue;
             }
-            under = None;
+            Event::MappingEnd | Event::SequenceEnd => {
+                closed.extend(stack.pop());
+                continue;
+            }
+            Event::Alias(a) => {
+                // The parser assigns a fresh id even when a name is reused.
+                let Some(&id) = anchors.get(&a) else { break };
+                (id, false)
+            }
+            _ => {
+                let (node, anchor) = match event {
+                    Event::Scalar(s, ScalarStyle::Plain, a, None) if matches!(s.as_ref(), "null" | "Null" | "NULL" | "~") => (Node::Scalar(Cow::Borrowed("")), a),
+                    Event::Scalar(s, _, a, _) => (Node::Scalar(s), a),
+                    Event::SequenceStart(a, _) => (Node::List(Vec::new()), a),
+                    Event::MappingStart(a, _) => (Node::Map(Vec::new()), a),
+                    _ => continue,
+                };
+                let id = nodes.len();
+                let container = !matches!(node, Node::Scalar(_));
+                nodes.push(node);
+                if anchor != 0 {
+                    anchors.insert(anchor, id);
+                }
+                (id, container)
+            }
+        };
+        if let Some(&parent) = stack.last() {
+            match &mut nodes[parent] {
+                Node::List(items) | Node::Map(items) => items.push(id),
+                Node::Scalar(_) => unreachable!(),
+            }
+        } else {
+            documents.push(id);
         }
-        if let Some(v) = l.strip_prefix("env_file:") {
-            let v = v.trim();
-            if v.is_empty() {
-                under = Some(ind);
-            } else if let Some(list) = v.strip_prefix('[') {
-                out.extend(list.trim_end_matches(']').split(',').filter(|i| !i.trim().starts_with("required")).map(|i| unq(i.trim().trim_matches(['{', '}']))));
-            } else {
-                out.push(unq(v));
+        if container {
+            stack.push(id);
+        }
+    }
+
+    // Resolve file and directory fields. Children close
+    // first, so even repeated merges cost one pass over the input. An
+    // explicit key wins over <<, and earlier maps win in a merge list.
+    let key = |id: usize| match &nodes[id] {
+        Node::Scalar(s) => s.as_ref(),
+        _ => "",
+    };
+    let mut env = HashMap::new();
+    let mut path = HashMap::new();
+    let mut directory = HashMap::new();
+    for id in closed.into_iter().chain(stack.into_iter().rev()) {
+        let mut inherit = |from| {
+            if let Some(&v) = env.get(&from) {
+                env.entry(id).or_insert(v);
+            }
+            if let Some(&v) = directory.get(&from) {
+                directory.entry(id).or_insert(v);
+            }
+            if let Some(&v) = path.get(&from) {
+                path.entry(id).or_insert(v);
+            }
+        };
+        match &nodes[id] {
+            Node::List(items) => items.iter().copied().for_each(inherit),
+            Node::Map(items) => {
+                let (pairs, _) = items.as_chunks::<2>();
+                if let Some(&[_, source]) = pairs.iter().find(|p| key(p[0]) == "<<") {
+                    inherit(source);
+                }
+                for &[k, value] in pairs {
+                    match key(k) {
+                        "env_file" => {
+                            env.insert(id, value);
+                        }
+                        "project_directory" => {
+                            directory.insert(id, value);
+                        }
+                        "path" => {
+                            path.insert(id, value);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Node::Scalar(_) => unreachable!(),
+        }
+    }
+
+    // In a project or services map, explicit keys shadow merged keys. Visit
+    // each merge source once, taking the first definition in a merge list.
+    let members = |root| {
+        let mut todo = vec![root];
+        let mut seen = std::collections::HashSet::new();
+        let mut keys = std::collections::HashSet::new();
+        let mut values = Vec::new();
+        while let Some(id) = todo.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            match &nodes[id] {
+                Node::List(items) => todo.extend(items.iter().rev().copied()),
+                Node::Map(items) => {
+                    for &[k, v] in items.as_chunks::<2>().0 {
+                        let name = key(k);
+                        if name == "<<" {
+                            todo.push(v);
+                        } else if keys.insert(name) {
+                            values.push((name, v));
+                        }
+                    }
+                }
+                Node::Scalar(_) => {}
+            }
+        }
+        values
+    };
+    let items = |id: usize| match &nodes[id] {
+        Node::List(items) => items.as_slice(),
+        _ => &[][..],
+    };
+    let literal = |id| {
+        let s = key(id);
+        (!s.is_empty() && !s.contains('$')).then_some(s)
+    };
+    let strings = |id: usize| {
+        literal(id).into_iter().chain(items(id).iter().copied().filter_map(literal)).take(256).map(str::to_owned).collect::<Vec<_>>()
+    };
+    let mut includes = Vec::new();
+    let mut todo = Vec::new();
+    for doc in documents {
+        for (name, value) in members(doc) {
+            match name {
+                "services" => {
+                    for (_, service) in members(value) {
+                        todo.extend(env.get(&service).copied());
+                    }
+                }
+                "include" => {
+                    let mut seen = std::collections::HashSet::new();
+                    for &entry in items(value) {
+                        if !seen.insert(entry) || includes.len() >= 256 {
+                            continue;
+                        }
+                        let paths = strings(path.get(&entry).copied().unwrap_or(entry));
+                        if paths.is_empty() {
+                            continue;
+                        }
+                        let dir = directory.get(&entry).and_then(|&i| literal(i)).map(str::to_owned);
+                        let env_files = env.get(&entry).map(|&i| strings(i)).unwrap_or_default();
+                        includes.push(Include { paths, dir, env_files });
+                    }
+                }
+                _ => {}
             }
         }
     }
-    out.retain(|e| !e.is_empty() && !e.contains('$') && !e.starts_with("required"));
-    out
+
+    // Shared files need checking once. Even cyclic or deeply nested
+    // sequences require at most one visit per node.
+    let mut seen = vec![false; nodes.len()];
+    let mut out = Vec::new();
+    todo.reverse();
+    while let Some(id) = todo.pop() {
+        if std::mem::replace(&mut seen[id], true) {
+            continue;
+        }
+        match &nodes[id] {
+            Node::List(items) => todo.extend(items.iter().rev().copied()),
+            Node::Map(_) => todo.extend(path.get(&id).copied()),
+            Node::Scalar(_) => out.extend(literal(id).map(str::to_owned)),
+        }
+    }
+    (out, includes)
+}
+
+#[cfg(test)]
+fn env_file_paths(text: &str) -> Vec<String> {
+    let (mut files, includes) = yaml_paths(text);
+    files.extend(includes.into_iter().flat_map(|i| i.env_files));
+    files
 }
 
 /// A compose file's own top-level `name:`, as written (none with a `$`).
@@ -878,88 +1043,9 @@ pub struct Include {
     pub env_files: Vec<String>,
 }
 
-/// A compose file's top-level `include:` entries, read from its text: the
-/// short form (`- sub/compose.yaml`, `[a.yaml, b.yaml]`) and the long one
-/// (`path`, `project_directory`, `env_file`, each one or a list).
-pub fn includes(text: &str) -> Vec<Include> {
-    let unq = |v: &str| v.split(" #").next().unwrap_or(v).trim().trim_matches(['"', '\'']).to_owned();
-    let list = |v: &str| -> Vec<String> {
-        match v.trim().strip_prefix('[') {
-            Some(l) => l.trim_end_matches(']').split(',').map(unq).filter(|s| !s.is_empty()).collect(),
-            None => vec![unq(v)].into_iter().filter(|s| !s.is_empty()).collect(),
-        }
-    };
-    let (mut out, mut inside, mut item_ind, mut key) = (Vec::<Include>::new(), false, None::<usize>, String::new());
-    let put = |out: &mut Vec<Include>, key: &str, vals: Vec<String>| {
-        let Some(it) = out.last_mut() else { return };
-        match key {
-            "path" => it.paths.extend(vals),
-            "project_directory" => it.dir = vals.into_iter().next(),
-            "env_file" => it.env_files.extend(vals),
-            _ => {}
-        }
-    };
-    for line in text.trim_start_matches('\u{feff}').lines() {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let ind = line.len() - line.trim_start().len();
-        let l = line.trim();
-        if l.is_empty() || l.starts_with('#') || l == "---" {
-            continue;
-        }
-        // `include:`'s items may start at the first column too.
-        let item0 = inside && l.starts_with('-') && (l.len() == 1 || l[1..].starts_with(' '));
-        if ind == 0 && !item0 {
-            inside = false;
-            let top = l.split_once(':').filter(|(k, _)| k.trim().trim_matches(['"', '\'']) == "include").map(|(_, v)| v);
-            if let Some(v) = top {
-                inside = true;
-                item_ind = None;
-                let v = v.trim();
-                if v.starts_with('[') {
-                    out.extend(list(v).into_iter().map(|p| Include { paths: vec![p], ..Include::default() }));
-                    inside = false;
-                }
-            }
-            continue;
-        }
-        if !inside {
-            continue;
-        }
-        let (dash, rest) = match l.strip_prefix('-') {
-            Some(r) if r.is_empty() || r.starts_with(' ') => (true, r.trim()),
-            _ => (false, l),
-        };
-        let kv = rest.split_once(':').filter(|(k, _)| ["path", "project_directory", "env_file"].contains(&k.trim()) || k.trim().chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !k.contains(['/', '.']));
-        if dash && item_ind.is_none_or(|i| ind <= i) {
-            item_ind = Some(ind);
-            out.push(Include::default());
-            match kv {
-                Some((k, v)) => {
-                    key = k.trim().to_owned();
-                    put(&mut out, &key, list(v));
-                }
-                None => {
-                    key.clear();
-                    let p = unq(rest);
-                    if !p.is_empty() {
-                        out.last_mut().unwrap().paths.push(p);
-                    }
-                }
-            }
-        } else if dash {
-            put(&mut out, &key.clone(), list(rest));
-        } else if let Some((k, v)) = kv {
-            key = k.trim().to_owned();
-            put(&mut out, &key, list(v));
-        }
-    }
-    for i in &mut out {
-        i.paths.retain(|p| !p.contains('$'));
-        i.env_files.retain(|p| !p.contains('$'));
-        i.dir = i.dir.take().filter(|d| !d.contains('$'));
-    }
-    out.retain(|i| !i.paths.is_empty());
-    out
+#[cfg(test)]
+fn includes(text: &str) -> Vec<Include> {
+    yaml_paths(text).1
 }
 
 /// A local regular file once links are followed: what Kiri reads of a
@@ -984,52 +1070,72 @@ fn read_text(f: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(b.strip_prefix(BOM).unwrap_or(&b)).into_owned())
 }
 
-/// The files the project's `include:` entries bring in, read roughly
-/// ([`includes`]) at any depth (up to 16, and 256 files): only to find the
-/// values Apply's free text hides; which variables get stand-ins is
-/// Compose's own list ([`compose_names`]). Each included compose file, and each env file
-/// one is read with (its `env_file`s, else its project folder's `.env`).
-/// Local regular files only.
-pub fn included(p: &Project) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    included_in(p, None)
+/// Local includes and their interpolation files, plus every literal env
+/// candidate. Keep missing files for stamps and pipes for preflight, but
+/// never pass either to a reader.
+#[derive(Default)]
+struct ProjectFiles {
+    includes: Vec<PathBuf>,
+    envs: Vec<PathBuf>,
+    candidates: BTreeSet<PathBuf>,
 }
 
-/// [`included`], with `draft` read in place of the first file's text: the
-/// page's edit, before it is saved.
-pub fn included_in(p: &Project, draft: Option<&str>) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let (mut files, mut envs) = (Vec::<PathBuf>::new(), Vec::<PathBuf>::new());
+fn project_files(p: &Project, draft: Option<&str>) -> ProjectFiles {
+    let mut files = ProjectFiles::default();
     let first = p.files.first().map(PathBuf::from);
-    let mut todo: Vec<(PathBuf, usize)> = p.files.iter().map(|f| (PathBuf::from(f), 0)).collect();
-    let mut seen: BTreeSet<PathBuf> = todo.iter().map(|(f, _)| f.clone()).collect();
-    while let Some((f, depth)) = todo.pop() {
+    let mut todo: Vec<_> = p.files.iter().map(|f| (PathBuf::from(f), PathBuf::from(&p.dir), 0)).collect();
+    let mut seen: BTreeSet<_> = todo.iter().map(|(f, dir, _)| (f.clone(), dir.clone())).collect();
+    while let Some((f, project, depth)) = todo.pop() {
         let edited = draft.filter(|_| depth == 0 && first.as_ref() == Some(&f));
-        if depth >= 16 || (edited.is_none() && !local_file(&f)) {
+        let text = match edited {
+            Some(d) => std::borrow::Cow::Borrowed(d),
+            None => match read_text(&f) {
+                Some(t) => std::borrow::Cow::Owned(t),
+                None => continue,
+            },
+        };
+        let base = f.parent().unwrap_or(Path::new(""));
+        let (services, includes) = yaml_paths(&text);
+        for e in services {
+            files.candidates.insert(base.join(&e));
+            files.candidates.insert(project.join(e));
+        }
+        if depth >= 16 {
             continue;
         }
-        let base = f.parent().map(Path::to_path_buf).unwrap_or_default();
-        let text = edited.map_or_else(|| read_text(&f).unwrap_or_default(), str::to_owned);
-        for inc in includes(&text) {
+        for inc in includes {
             let paths: Vec<PathBuf> = inc.paths.iter().map(|x| base.join(x)).collect();
             let dir = inc.dir.as_ref().map_or_else(|| paths[0].parent().map(Path::to_path_buf).unwrap_or_default(), |d| base.join(d));
-            let mut env: Vec<PathBuf> = inc.env_files.iter().flat_map(|e| [base.join(e), dir.join(e)]).collect();
-            if inc.env_files.is_empty() {
+            // Compose resolves explicit include env files against the parent
+            // and the implicit .env against the included project directory.
+            let mut env: Vec<_> = inc.env_files.iter().map(|e| base.join(e)).collect();
+            if env.is_empty() {
                 env.push(dir.join(".env"));
             }
             for e in env {
-                if local_file(&e) && !envs.contains(&e) && envs.len() < 256 {
-                    envs.push(e);
+                files.candidates.insert(e.clone());
+                if files.envs.len() < 256 && local_file(&e) && !files.envs.contains(&e) {
+                    files.envs.push(e);
                 }
             }
             for x in paths {
-                if seen.len() < 256 && seen.insert(x.clone()) {
-                    files.push(x.clone());
-                    todo.push((x, depth + 1));
+                if seen.len() < 256 && seen.insert((x.clone(), dir.clone())) && local_file(&x) {
+                    files.includes.push(x.clone());
+                    todo.push((x, dir.clone(), depth + 1));
                 }
             }
         }
     }
-    files.retain(|f| local_file(f));
-    (files, envs)
+    files
+}
+
+pub fn included(p: &Project) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    included_in(p, None)
+}
+
+pub fn included_in(p: &Project, draft: Option<&str>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let files = project_files(p, draft);
+    (files.includes, files.envs)
 }
 
 /// The variables of the env files the project's `include:` entries are
@@ -1357,14 +1463,12 @@ fn compose_names(cli: Cli, p: &Project, draft: Option<&str>) -> Option<Vec<Var>>
         return None;
     }
     let key = format!("{}\0{}\0{}\0{}\0{}", p.name, p.dir, p.env_files.join("\0"), p.files.join("\0"), draft.map(|d| file_hash(d.as_bytes())).unwrap_or_default());
-    let t = |f: &Path| std::fs::metadata(f).and_then(|m| Ok((m.modified()?, m.len()))).ok();
-    let mut st = stamp(p);
-    st.extend(included_in(p, draft).0.iter().map(|f| (f.to_string_lossy().into_owned(), t(f))));
+    let st = stamp_in(p, draft);
     if let Some((_, _, v)) = NAMES.lock().unwrap_or_else(|e| e.into_inner()).get(&key).filter(|(s, at, _)| *s == st && at.elapsed() < std::time::Duration::from_secs(3)) {
         return v.clone();
     }
     // An env file that isn't a regular one would hold Compose and Kiri.
-    let waits = !p.dir.is_empty() && !regular_or_none(&Path::new(&p.dir).join(".env")) || !p.env_files.iter().all(|f| regular_or_none(Path::new(f))) || service_env_ok(p).is_err();
+    let waits = !p.dir.is_empty() && !regular_or_none(&Path::new(&p.dir).join(".env")) || !p.env_files.iter().all(|f| regular_or_none(Path::new(f))) || service_env_ok(p, draft).is_err();
     let names = (|| {
         if waits {
             return None;
@@ -1574,16 +1678,14 @@ fn stands_for(cli: Cli, p: &Project, draft: Option<&str>) -> Vec<Stand> {
 /// or the engine may say of them is hidden too.
 fn service_env_secrets(p: &Project, draft: Option<&str>) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    let inc = included_in(p, draft).0;
-    for f in p.files.iter().map(PathBuf::from).chain(inc) {
-        let text = read_text(&f).unwrap_or_default();
-        let base = f.parent().unwrap_or(Path::new(""));
-        for e in env_file_paths(&text) {
-            for path in [base.join(&e), Path::new(&p.dir).join(&e)] {
-                let Some(t) = read_text(&path) else { continue };
-                out.extend(rough_env(&t).into_iter().filter(|(k, v)| secret_name(k) && !plain_shape(v)).map(|(k, v)| (format!("${{{k}}}"), v)));
-            }
-        }
+    // A draft's plan can mention the old containers as well as new ones.
+    let mut paths = project_files(p, None).candidates;
+    if draft.is_some() {
+        paths.extend(project_files(p, draft).candidates);
+    }
+    for path in paths {
+        let Some(t) = read_text(&path) else { continue };
+        out.extend(rough_env(&t).into_iter().filter(|(k, v)| secret_name(k) && !plain_shape(v)).map(|(k, v)| (format!("${{{k}}}"), v)));
     }
     out
 }
@@ -1811,7 +1913,7 @@ impl Hider {
         let mut keep: Vec<String> = p.members.iter().map(|m| m.service.clone()).collect();
         keep.push(p.name.clone());
         // Compose reads only files that can't hold it (no pipe for an env file).
-        let safe = !p.dir.is_empty() && regular_or_none(&Path::new(&p.dir).join(".env")) && p.env_files.iter().all(|f| regular_or_none(Path::new(f))) && service_env_ok(p).is_ok();
+        let safe = !p.dir.is_empty() && regular_or_none(&Path::new(&p.dir).join(".env")) && p.env_files.iter().all(|f| regular_or_none(Path::new(f))) && service_env_ok(p, None).is_ok();
         let saved = if model.is_none() && !p.files.is_empty() && safe { saved_config(cli, p, &[]).ok() } else { None };
         keep.extend(model.or(saved.as_ref()).map(model_names).unwrap_or_default());
         if let Some(f) = p.files.first() {
@@ -2505,7 +2607,7 @@ pub fn open_file(cli: Cli, store: Store, path: &Path) -> String {
 /// docker compose up. With an env file Compose would wait on, the `name:` as
 /// written, and Compose isn't asked (the list then says why).
 fn opened_name(cli: Cli, p: &Project) -> String {
-    let waits = !regular_or_none(&Path::new(&p.dir).join(".env")) || service_env_ok(p).is_err();
+    let waits = !regular_or_none(&Path::new(&p.dir).join(".env")) || service_env_ok(p, None).is_err();
     if waits {
         return yaml_name(&std::fs::read_to_string(&p.files[0]).unwrap_or_default()).unwrap_or_else(|| p.name.clone());
     }
@@ -2639,6 +2741,9 @@ fn config(cli: Cli, p: &Project, draft: Option<&str>, profiles: &[String]) -> Re
 /// then Kiri reads nothing of the file but where a YAML error is
 /// ([`unlisted`]), and the project is managed by name ([`CfgErr::by_name`]).
 fn config_state(cli: Cli, p: &Project, draft: Option<&str>, profiles: &[String]) -> (Result<Value, CfgErr>, bool) {
+    if let Err(e) = service_env_ok(p, draft) {
+        return (Err(CfgErr::own(e)), false);
+    }
     // Only the YAML error's shape leaves [`unlisted`]: it needs no stand-in,
     // so nothing else (not the env files) is read by Compose first.
     if compose_names(cli, p, draft).is_none() {
@@ -2888,7 +2993,7 @@ fn config_of(cli: Cli, p: &Project, draft: Option<&str>, profiles: &[String], st
             GOOD.lock().unwrap_or_else(|e| e.into_inner()).insert(key, v.clone());
             Ok(v)
         }
-        Err(e) if stands.is_empty() => Err(e),
+        Err(e) if stands.is_empty() || e.key.is_some() => Err(e),
         Err(e) => {
             if !real_passes(cli, p, draft, profiles).map_err(CfgErr::own)? {
                 return Err(e);
@@ -3046,6 +3151,8 @@ thread_local! {
 /// One `config` run, with `stands` in place of their values.
 /// Compose's own words come back unkeyed; a timeout is Kiri's ([`CfgErr::own`]).
 fn config_with(cli: Cli, p: &Project, draft: Option<&str>, profiles: &[String], stands: &[Stand]) -> Result<Value, CfgErr> {
+    // Also guard the diagnostic run when Compose could not list variables.
+    service_env_ok(p, draft).map_err(CfgErr::own)?;
     let mut cmd = standing(cli_for(cli, p).map_err(|e| CfgErr::own(e.to_string()))?, stands);
     cmd.args(project_args(p, draft.map(|_| "-"))).args(profile_args(profiles)).args(["config", "--format", "json"]);
     let out = match run_ran(cmd, draft, 30) {
@@ -3217,23 +3324,26 @@ fn structural(text: &str, name: &str) -> bool {
 /// the files an `include:` or `extends:` names (relative to the folder), and
 /// each include's env files and `.env` (one not there yet too), as [`env_vars`] reads them.
 fn stamp(p: &Project) -> Vec<(String, Option<(SystemTime, u64)>)> {
+    stamp_in(p, None)
+}
+
+fn stamp_in(p: &Project, draft: Option<&str>) -> Stamp {
     let t = |f: &Path| std::fs::metadata(f).and_then(|m| Ok((m.modified()?, m.len()))).ok();
     let mut out: Vec<(String, Option<(SystemTime, u64)>)> = p.files.iter().map(|f| (f.clone(), t(Path::new(f)))).collect();
     let dir = Path::new(&p.dir);
     out.push((".env".into(), t(&dir.join(".env"))));
     out.extend(p.env_files.iter().map(|f| (f.clone(), t(Path::new(f)))));
-    let (inc_files, inc_envs) = included(p);
+    let ProjectFiles { includes: inc_files, candidates, .. } = project_files(p, draft);
+    for path in candidates {
+        if remote_path(&path.to_string_lossy()) {
+            continue;
+        }
+        out.push((path.to_string_lossy().into_owned(), t(&path)));
+    }
     let inc_dotenvs = inc_files.iter().filter_map(|f| Some(f.parent()?.join(".env")));
-    out.extend(inc_files.iter().cloned().chain(inc_envs).chain(inc_dotenvs).map(|f| (f.to_string_lossy().into_owned(), t(&f))));
+    out.extend(inc_files.iter().cloned().chain(inc_dotenvs).map(|f| (f.to_string_lossy().into_owned(), t(&f))));
     for f in &p.files {
         let text = std::fs::read_to_string(f).unwrap_or_default();
-        // The env files its services name: one broken since says so in the list.
-        let base = Path::new(f).parent().unwrap_or(Path::new(""));
-        for e in env_file_paths(&text) {
-            for path in [base.join(&e), dir.join(&e)] {
-                out.push((path.to_string_lossy().into_owned(), t(&path)));
-            }
-        }
         let guess = if text.contains("${") { env_guess(&p.dir) } else { Vec::new() };
         for l in text.lines() {
             let l = l.trim().trim_start_matches("- ").trim_start_matches("path:").trim_start_matches("file:").trim().trim_matches(['"', '\'']);
@@ -7610,6 +7720,145 @@ mod tests {
         assert_eq!(env_file_paths(y), ["a.env", "b1.env", "b2.env", "c1.env", "./c2.env"]);
         assert_eq!(yaml_name(y).as_deref(), Some("shop"));
         assert_eq!(yaml_name("name: ${N}\nservices: {}\n"), None);
+    }
+
+    #[test]
+    fn an_env_file_alias_is_read_as_its_anchors_files() {
+        // #1373: one service anchors its list (`&shared`), another reuses it (`*shared`).
+        let y = "services:\n  api:\n    env_file: &shared\n      - path: ../../.env\n      - path: ../../.env.local\n        required: false\n  worker:\n    env_file: *shared # same\n";
+        assert_eq!(env_file_paths(y), ["../../.env", "../../.env.local"]);
+        // An anchor on one value, on an item, in a `[list]`, or on an `x-` key.
+        let y = "x-envs: &envs\n  - x1.env\n  - &one x2.env\nx-common: &common\n  image: alpine\n  env_file: c.env\nservices:\n  a:\n    env_file: &a a.env\n  b:\n    env_file: *a\n  c:\n    env_file: [*one, 'c2.env']\n  d:\n    env_file:\n      - *envs\n  e:\n    <<: *common\n";
+        assert_eq!(env_file_paths(y), ["a.env", "x2.env", "c2.env", "x1.env", "c.env"]);
+        // No alias is ever a path, nor an anchor's name.
+        let y = "services:\n  a:\n    env_file: *nowhere\n";
+        assert!(env_file_paths(y).is_empty());
+        assert!(env_file_paths("services: {b: {env_file: &b }}").is_empty());
+    }
+
+    #[test]
+    fn env_file_aliases_bind_at_use_and_find_nested_mappings() {
+        let y = r#"
+x-templates: &templates
+  - &base
+    image: alpine
+    env_file: nested.env
+x-files: &files [first.env]
+x-entry: &entry {required: false, path: 'a #1.env'}
+services:
+  api:
+    <<: *base
+  worker:
+    "env_file" : *files
+  other:
+    ports: &files ["8080:80"]
+    env_file: [
+      *entry, required.env, '*literal.env',
+      {<<: *entry, path: override.env}
+    ]
+    command: |
+      env_file: ignored.env
+include: &inc
+  - path: sub.yaml
+    env_file: include.env
+"#;
+        assert_eq!(env_file_paths(y), ["nested.env", "first.env", "a #1.env", "required.env", "*literal.env", "override.env", "include.env"]);
+        assert_eq!(env_file_paths("x: &p {path: merged.env}\nservices: {app: {env_file: [{<<: *p}]}}"), ["merged.env"]);
+        assert_eq!(env_file_paths("x: &s a.env\nservices:\n  a: {env_file: *s}\n  b: {x-files: &s b.env, env_file: *s}"), ["a.env", "b.env"]);
+        assert_eq!(env_file_paths("x: &x {a: {env_file: bad}}\nservices: {<<: *x, a: {env_file: good}}"), ["good"]);
+        assert_eq!(env_file_paths("services: {a: {env_file: [null, ~, 'null', '~']}}"), ["null", "~"]);
+        let y = "x-unused: {env_file: unused.env}\nx-a: &a {path: a.env}\nx-b: &b {path: b.env}\nservices: {api: {environment: {env_file: nope}, env_file: [{<<: [*a, *b]}]}}";
+        assert_eq!(env_file_paths(y), ["a.env"]);
+        assert_eq!(env_file_paths("services:\n  app:\n    env_file: [a.env, *missing]"), ["a.env"]);
+        assert!(env_file_paths("x: &p ignored.env\n---\nservices: {a: {env_file: *p}}").is_empty());
+    }
+
+    #[test]
+    fn env_file_aliases_visit_shared_nodes_once() {
+        // Expanding these aliases would walk 20^8 paths in a 1.4 KB file.
+        let mut y = String::from("x-a0: &a0\n  - a.env\n");
+        for i in 1..=8 {
+            y.push_str(&format!("x-a{i}: &a{i}\n"));
+            y.push_str(&format!("  - *a{}\n", i - 1).repeat(20));
+        }
+        y.push_str("services:\n  a:\n    image: alpine\n    env_file: *a8\n");
+        assert_eq!(env_file_paths(&y), ["a.env"]);
+        assert_eq!(env_file_paths("services: {a: {env_file: &loop [*loop, a.env]}}"), ["a.env"]);
+    }
+
+    #[test]
+    fn env_file_drafts_hide_both_readings_and_stamp_included_files() {
+        let d = tdir("envdraft");
+        let f = d.join("compose.yaml");
+        std::fs::write(&f, "services: {api: {image: alpine, env_file: saved.env}}\n").unwrap();
+        std::fs::write(d.join("saved.env"), "API_TOKEN=old-value-1373\n").unwrap();
+        std::fs::write(d.join("draft.env"), "API_TOKEN=new-value-1373\n").unwrap();
+        let p = Project { name: "app".into(), dir: d.to_string_lossy().into(), files: vec![f.to_string_lossy().into_owned()], ..Project::default() };
+        let draft = "x-files: &files [{path: draft.env}]\nservices: {api: {image: alpine, env_file: *files}}\n";
+        let secrets = service_env_secrets(&p, Some(draft));
+        for value in ["old-value-1373", "new-value-1373"] {
+            assert!(secrets.iter().any(|(_, v)| v == value));
+        }
+        std::fs::write(d.join("sub.yaml"), draft).unwrap();
+        std::fs::write(&f, "include: [sub.yaml]\nservices: {}\n").unwrap();
+        let before = stamp(&p);
+        std::fs::write(d.join("draft.env"), "API_TOKEN=changed-value-1373\n").unwrap();
+        assert_ne!(before, stamp(&p));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_alias_in_a_draft_or_include_refuses_a_pipe_before_compose() {
+        let d = tdir("envpipe");
+        let f = d.join("compose.yaml");
+        std::fs::write(&f, "services: {}\n").unwrap();
+        assert!(Command::new("mkfifo").arg(d.join("pipe.env")).status().unwrap().success());
+        let p = Project { name: "app".into(), dir: d.to_string_lossy().into(), files: vec![f.to_string_lossy().into_owned()], ..Project::default() };
+        let draft = "x-files: &files [pipe.env]\nservices: {api: {image: alpine, env_file: *files}}\n";
+        let never: Cli = || panic!("Compose must not open the pipe");
+        let err = config(never, &p, Some(draft), &[]).unwrap_err();
+        assert!(!err.by_name);
+        assert_eq!(err.key.unwrap().0, "badEnv");
+        assert!(compose_names(never, &p, Some(draft)).is_none());
+        assert!(config_with(never, &p, Some(draft), &[], &[]).is_err());
+        std::fs::write(d.join("sub.yaml"), draft).unwrap();
+        std::fs::write(&f, "include: [sub.yaml]\nservices: {}\n").unwrap();
+        assert!(service_env_ok(&p, None).unwrap_err().contains("pipe.env"));
+        std::fs::create_dir(d.join("sub")).unwrap();
+        std::fs::write(d.join("sub/app.yaml"), "services: {}\n").unwrap();
+        assert!(Command::new("mkfifo").arg(d.join("sub/.env")).status().unwrap().success());
+        std::fs::create_dir(d.join("other")).unwrap();
+        assert!(Command::new("mkfifo").arg(d.join("other/pipe.env")).status().unwrap().success());
+        std::fs::remove_file(d.join("pipe.env")).unwrap();
+        for yaml in [
+            "include: [sub/app.yaml]",
+            "include: [{path: sub.yaml, project_directory: other}]",
+            "services: {app: {env_file: /net/example/never.env}}",
+        ] {
+            let err = config(never, &p, Some(yaml), &[]).unwrap_err();
+            assert_eq!(err.key.unwrap().0, "badEnv");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_secrets_of_an_anchored_env_file_list_are_hidden() {
+        let d = std::env::temp_dir().join(format!("kiri-1373-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("shared.env"), "API_TOKEN=s3cr3t-value-1373\n").unwrap();
+        let f = d.join("compose.yaml");
+        std::fs::write(&f, "services:\n  api:\n    image: alpine\n    env_file: &shared\n      - path: ./shared.env\n  worker:\n    image: alpine\n    env_file: *shared\n").unwrap();
+        let p = Project { name: "x".into(), dir: d.to_string_lossy().into(), files: vec![f.to_string_lossy().into_owned()], ..Project::default() };
+        assert!(service_env_secrets(&p, None).iter().any(|(k, v)| k == "${API_TOKEN}" && v == "s3cr3t-value-1373"));
+        // Compose gives both services the token; what the window shows of it hides it.
+        let out = dcli().unwrap().arg("compose").arg("-f").arg(&f).arg("config").output().unwrap();
+        let config = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(config.matches("s3cr3t-value-1373").count(), 2, "{config}{}", String::from_utf8_lossy(&out.stderr));
+        let shown = Hider::for_project(dcli, &p, None).hide(&config);
+        assert!(!shown.contains("s3cr3t-value-1373"), "{shown}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[cfg(unix)]

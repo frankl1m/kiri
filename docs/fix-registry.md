@@ -19,6 +19,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Caused by: #1449 (`kiri-watch` expired `/mnt/mac` on every root-set change and treated `ENOENT` in `is_local_volume()` as a non-local mount)
 - Check: `bind-watch-retire`, `crates/kiri/src/daemon/watch.rs::retiring_a_root_or_deleting_a_local_dir_keeps_active_lease_without_expire`
 
+### #1373 Compose view resolves YAML aliases in `env_file` (unreleased)
+- Fixes: #1373 (Kiri treated anchor and alias names as paths. Windows rejected the asterisk, and the Compose view could show secrets from files it missed. The preflight check, redaction and cache now use the same YAML scan. It resolves each alias where it appears and visits shared values once, including in drafts and local includes.)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/ui/compose.rs::an_env_file_alias_is_read_as_its_anchors_files`, `crates/kiri/src/ui/compose.rs::the_secrets_of_an_anchored_env_file_list_are_hidden`, `crates/kiri/src/ui/compose.rs::env_file_aliases_bind_at_use_and_find_nested_mappings`, `crates/kiri/src/ui/compose.rs::env_file_aliases_visit_shared_nodes_once`, `crates/kiri/src/ui/compose.rs::env_file_drafts_hide_both_readings_and_stamp_included_files`, `crates/kiri/src/ui/compose.rs::env_file_alias_in_a_draft_or_include_refuses_a_pipe_before_compose`
+
 ### #1454 Guest: allow at least 8,192 inotify instances and 1,048,576 watches per user in the Mac VM and Kiri's WSL distro (unreleased)
 - Fixes: #1454 (the kernel default of 128 is shared by every container, and parallel .NET test hosts used it up. The default number of watches goes by the VM's memory, about 32,000 with 4 GB. A Linux host keeps its own limit.)
 - Caused: none known

@@ -815,3 +815,9 @@ inotify-instances	#1454	containers in the VM shared the kernel's 128 inotify ins
 inotify-watches	#1454	containers in the VM shared an inotify watch limit set by its memory (64,793 with 8 GB), which many containers watching many files went over
 bind-watch-retire	#1043	retiring or deleting an unrelated FSEvents bind root evicted warm metadata on other mounts and flaked bind-fast-cache
 crates/kiri/src/daemon/watch.rs::retiring_a_root_or_deleting_a_local_dir_keeps_active_lease_without_expire	#1043	retiring a continuously covered FSEvents root or deleting a local root during KEEP_RECENT must not send E\t/mnt/mac while new uncovered roots and remote mounts still expire
+crates/kiri/src/ui/compose.rs::an_env_file_alias_is_read_as_its_anchors_files	#1373	the Compose view read an env_file YAML alias (*shared) and anchor (&shared) as file paths, so Windows warned that an env file was not a local regular file and the anchored list's files were never read
+crates/kiri/src/ui/compose.rs::the_secrets_of_an_anchored_env_file_list_are_hidden	#1373	secrets in the env files of an anchored env_file list showed unhidden in the Compose view's resolved config
+crates/kiri/src/ui/compose.rs::env_file_aliases_bind_at_use_and_find_nested_mappings	#1373	An env_file inside a named list could be skipped, and reusing an anchor name could turn an earlier path into a port
+crates/kiri/src/ui/compose.rs::env_file_aliases_visit_shared_nodes_once	#1373	Nested YAML aliases could expand the same env_file billions of times or point back to themselves
+crates/kiri/src/ui/compose.rs::env_file_drafts_hide_both_readings_and_stamp_included_files	#1373	A draft could reveal secrets from newly referenced env files, and changes to an included service's env file could leave a stale model
+crates/kiri/src/ui/compose.rs::env_file_alias_in_a_draft_or_include_refuses_a_pipe_before_compose	#1373	An env_file alias in a draft or included file could hold Compose reading a pipe
