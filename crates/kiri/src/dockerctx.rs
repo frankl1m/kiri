@@ -474,6 +474,18 @@ pub fn windows_system_plugin_dirs() -> Vec<PathBuf> {
     out
 }
 
+/// Whether Docker Desktop is installed on this PC, for all users or only this one.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn docker_desktop_installed() -> bool {
+    let dir = |var| std::env::var_os(var).map(PathBuf::from);
+    docker_desktop_in(dir("ProgramFiles").as_deref(), dir("LOCALAPPDATA").as_deref())
+}
+
+fn docker_desktop_in(program_files: Option<&Path>, local_app_data: Option<&Path>) -> bool {
+    program_files.is_some_and(|d| d.join("Docker/Docker/Docker Desktop.exe").is_file())
+        || local_app_data.is_some_and(|d| d.join("Programs/DockerDesktop/Docker Desktop.exe").is_file())
+}
+
 /// Whether `dir` is one of Kiri's Windows `cli-plugins` folders (`our_plugins`,
 /// standard `%LOCALAPPDATA%\Kiri\...` paths, or an earlier/portable Kiri folder).
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -966,6 +978,23 @@ pub fn repair_windows_config(dir: &Path, opts: WindowsRepairOpts<'_>) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docker_desktop_is_found_for_all_users_or_one() {
+        let root = std::env::temp_dir().join(format!("kiri-desktop-{}", std::process::id()));
+        let (pf, local) = (root.join("pf"), root.join("local"));
+        let none = docker_desktop_in(Some(&pf), Some(&local));
+        let mut found = Vec::new();
+        for dir in [pf.join("Docker/Docker"), local.join("Programs/DockerDesktop")] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("Docker Desktop.exe"), b"").unwrap();
+            found.push(docker_desktop_in(Some(&pf), Some(&local)));
+            std::fs::remove_file(dir.join("Docker Desktop.exe")).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!none);
+        assert_eq!(found, [true, true]);
+    }
 
     const OURS: &str = "kiri";
     const KIRI_HOST: &str = "unix:///Users/me/.kiri/run/docker.sock";

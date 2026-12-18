@@ -398,7 +398,7 @@ pub fn other_engine() -> Option<&'static str> {
 #[cfg(windows)]
 pub fn other_engine() -> Option<&'static str> {
     let under = |var: &str, rel: &str| std::env::var_os(var).is_some_and(|d| Path::new(&d).join(rel).is_file());
-    if under("ProgramFiles", r"Docker\Docker\Docker Desktop.exe") {
+    if crate::dockerctx::docker_desktop_installed() {
         Some("Docker Desktop")
     } else if under("ProgramFiles", r"Rancher Desktop\Rancher Desktop.exe") || under("LOCALAPPDATA", r"Programs\Rancher Desktop\Rancher Desktop.exe") {
         Some("Rancher Desktop")

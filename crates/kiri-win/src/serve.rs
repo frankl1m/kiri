@@ -697,7 +697,7 @@ fn strip_win32_prefix(path: &str) -> &str {
     path
 }
 
-/// Matches `path` only when it lies inside one of `roots` (Program Files) with
+/// Matches `path` only when it lies inside one of `roots` (`engine_dirs`) with
 /// no `..` components and its file name is in `OTHER_ENGINES`.
 fn engine_at_path(path: &str, roots: &[String]) -> Option<&'static str> {
     let norm = strip_win32_prefix(path).replace('/', "\\");
@@ -790,14 +790,15 @@ unsafe fn wide_to_string(ptr: *const u16) -> Option<String> {
     }
 }
 
-/// Trusted Program Files install directories from the Windows shell API.
-fn program_files_dirs() -> &'static [String] {
+/// Where other engines are installed, from the Windows shell API: Program
+/// Files, and the folder of a Docker Desktop installed for this user only.
+fn engine_dirs() -> &'static [String] {
     static DIRS: OnceLock<Vec<String>> = OnceLock::new();
     DIRS.get_or_init(|| {
         use windows_sys::Win32::System::Com::CoTaskMemFree;
-        use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, SHGetKnownFolderPath};
+        use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, SHGetKnownFolderPath};
         let mut dirs = Vec::new();
-        for id in [&FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86] {
+        for (id, sub) in [(&FOLDERID_ProgramFiles, ""), (&FOLDERID_ProgramFilesX86, ""), (&FOLDERID_LocalAppData, r"\Programs\DockerDesktop")] {
             let mut ptr: windows_sys::core::PWSTR = std::ptr::null_mut();
             // SAFETY: known folder GUIDs; `ptr` is freed with `CoTaskMemFree`.
             let hr = unsafe { SHGetKnownFolderPath(id, 0, 0, &mut ptr) };
@@ -807,7 +808,7 @@ fn program_files_dirs() -> &'static [String] {
                     && !s.is_empty()
                     && !dirs.iter().any(|d: &String| d.eq_ignore_ascii_case(&s))
                 {
-                    dirs.push(s);
+                    dirs.push(s + sub);
                 }
                 // SAFETY: allocated by `SHGetKnownFolderPath`.
                 unsafe { CoTaskMemFree(ptr.cast()) };
@@ -992,7 +993,7 @@ fn inspect_process(pid: u32) -> ProcessInfo {
         }
         let created = handle_created_at(h);
         let info = match handle_image_path(h) {
-            Ok(path) => match engine_at_path(&path, program_files_dirs()) {
+            Ok(path) => match engine_at_path(&path, engine_dirs()) {
                 Some(engine) => resolve_engine_token(engine, created, check_process_token(h), || {
                     let targets = HashSet::from([pid]);
                     service_engine_for_pids(Some(&targets), None).is_some() || is_wts_system_session0(pid)
@@ -1113,7 +1114,7 @@ fn service_engine_for_pids(target_pids: Option<&HashSet<u32>>, seen_services: Op
                     if let (Some(account), Some(bin)) = (wide_to_string(cfg.lpServiceStartName), wide_to_string(cfg.lpBinaryPathName))
                         && is_system_service_account(&account)
                         && let Some(exe) = service_binary_path(&bin)
-                        && let Some(engine) = engine_at_path(exe, program_files_dirs())
+                        && let Some(engine) = engine_at_path(exe, engine_dirs())
                     {
                         found = Some(engine);
                     }
@@ -3579,6 +3580,12 @@ mod tests {
         assert_eq!(super::engine_at_path(r"\\?\UNC\server\share\Program Files\Docker\dockerd.exe", &roots), None);
         assert_eq!(super::engine_at_path(r"C:\Program Files\Docker\docker.exe", &roots), None);
 
+        // A Docker Desktop installed for this user only, and nothing beside it.
+        let own = vec![r"C:\Users\me\AppData\Local\Programs\DockerDesktop".to_owned()];
+        assert_eq!(super::engine_at_path(r"C:\Users\me\AppData\Local\Programs\DockerDesktop\resources\com.docker.backend.exe", &own), Some("com.docker.backend.exe"));
+        assert_eq!(super::engine_at_path(r"C:\Users\me\AppData\Local\Programs\Other\Docker Desktop.exe", &own), None);
+        assert!(super::engine_dirs().iter().any(|d| d.ends_with(r"\AppData\Local\Programs\DockerDesktop")));
+
         // Token trust: current user, SYSTEM, or elevated Administrators at >= Medium IL.
         let me = Some("S-1-5-21-1-2-3-1000");
         let other = "S-1-5-21-1-2-3-1001";
@@ -3609,7 +3616,7 @@ mod tests {
         assert!(!super::is_system_service_account(r".\otheruser"));
 
         // Live Windows queries succeed in this process.
-        assert!(!super::program_files_dirs().is_empty());
+        assert!(!super::engine_dirs().is_empty());
         assert!(super::current_user_sid_cached().is_some());
     }
 

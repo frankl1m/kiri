@@ -440,7 +440,7 @@ if ($LASTEXITCODE -ne 0) { & $docker buildx create --name kiri-build --driver do
 # kiri-win makes the `kiri` one a copy of Kiri's, and which builder plain
 # `docker build` uses beside Docker Desktop is asked in its window
 # (crates/kiri/src/buildwith.rs).
-$desktop = Test-Path (Join-Path $env:ProgramFiles "Docker\Docker\Docker Desktop.exe")
+$desktop = (Test-Path (Join-Path $env:ProgramFiles "Docker\Docker\Docker Desktop.exe")) -or (Test-Path (Join-Path $env:LOCALAPPDATA "Programs\DockerDesktop\Docker Desktop.exe"))
 if ($Default -or -not $desktop) {
   & $docker context use kiri | Out-Null
   Write-Host "Kiri is docker's default engine: docker run --rm alpine echo hello"
