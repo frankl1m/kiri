@@ -1648,6 +1648,7 @@ fn create_body_for(info: &Value, mode: &str, networks: Value, windows: bool) -> 
         "CgroupnsMode": hc["CgroupnsMode"], "IpcMode": hc["IpcMode"], "UTSMode": hc["UTSMode"],
         "Init": hc["Init"], "LogConfig": hc["LogConfig"], "AutoRemove": hc["AutoRemove"], "CpuShares": hc["CpuShares"],
         "CpuQuota": hc["CpuQuota"], "CpuPeriod": hc["CpuPeriod"], "PidsLimit": hc["PidsLimit"],
+        "MemorySwap": hc["MemorySwap"], "OomScoreAdj": hc["OomScoreAdj"],
     });
     let mut body = json!({
         "Image": cfg["Image"], "Cmd": cfg["Cmd"], "Entrypoint": cfg["Entrypoint"], "Env": cfg["Env"], "Labels": cfg["Labels"],
@@ -2337,6 +2338,15 @@ mod tests {
         let mixed = in_use_in_kiri("pg", &[("db".into(), false), ("kiri-import-pg".into(), true), ("backup".into(), false)]).unwrap();
         assert!(mixed.contains("Kiri has db, backup using it") && mixed.contains("Remove them in Kiri"), "{mixed}");
         assert_eq!(in_use_in_kiri("pg", &[("x".into(), true), ("y".into(), true)]).unwrap(), "another import of pg is running in Kiri: let it finish, then import again if it did not");
+    }
+
+    #[test]
+    fn keeps_the_swap_limit_and_oom_score() {
+        use serde_json::json;
+        let info = json!({"Config": {"Image": "alpine"}, "HostConfig": {"Memory": 314_572_800, "MemorySwap": 419_430_400, "OomScoreAdj": 300}, "Mounts": []});
+        let host = &super::create_body(&info, "bridge", json!({}))["HostConfig"];
+        assert_eq!(host["MemorySwap"], 419_430_400);
+        assert_eq!(host["OomScoreAdj"], 300);
     }
 
     // #375: beside `container:` mode, what Kiri refuses is left out (the

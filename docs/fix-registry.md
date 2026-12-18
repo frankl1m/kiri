@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1473 Import: keep a container's swap limit and oom-score-adj (unreleased)
+- Fixes: no issue (`create_body_for` did not copy `MemorySwap` and `OomScoreAdj`, which the engine supports)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/import.rs::keeps_the_swap_limit_and_oom_score`
+
 ### #1449 follow-up: macOS: keep active bind-mount cache leases warm when unrelated roots retire or are deleted (unreleased)
 - Fixes: no issue (#1449 follow-up; `kiri-watch` in `crates/kiri/src/daemon/watch.rs` sent `E\t/mnt/mac` on every `roots_changed`, and `is_local_volume()` returned `false` on `ENOENT` when an unrelated container's bind directory was deleted during its 3 s `KEEP_RECENT` window. Either path bumped `fc->epoch` globally, dropping warm metadata on other active bind mounts from 3-4 ms back to 26-50 ms and flaking back-to-back `bind-fast-cache` runs. `kiri-watch` now overlaps the replacement FSEvents stream before flushing and stopping the old one, skips `E\t/mnt/mac` when a live lease and continuous stream already cover all remaining roots, preserves confirmed local volume status across `ENOENT`/`ENOTDIR` while still revoking on remote mounts or `statfs` errors, shrinks `ACTIVE_ROOTS` before re-checking live containers on retirement, and serializes `L\t/mnt/mac` against `prepare_start`'s `E\t/mnt/mac` with `LEASE_LOCK` + `START_EXPIRE_SEQ` so a stale watcher snapshot cannot re-arm a revoked lease)
 - Caused: none known
