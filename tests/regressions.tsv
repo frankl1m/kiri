@@ -824,3 +824,4 @@ crates/kiri/src/ui/compose.rs::env_file_aliases_bind_at_use_and_find_nested_mapp
 crates/kiri/src/ui/compose.rs::env_file_aliases_visit_shared_nodes_once	#1373	Nested YAML aliases could expand the same env_file billions of times or point back to themselves
 crates/kiri/src/ui/compose.rs::env_file_drafts_hide_both_readings_and_stamp_included_files	#1373	A draft could reveal secrets from newly referenced env files, and changes to an included service's env file could leave a stale model
 crates/kiri/src/ui/compose.rs::env_file_alias_in_a_draft_or_include_refuses_a_pipe_before_compose	#1373	An env_file alias in a draft or included file could hold Compose reading a pipe
+tests/ui/detail-terminal-complete.js	#1463	Tab in a container's Terminal prompt did nothing, so file and command names had to be typed whole
