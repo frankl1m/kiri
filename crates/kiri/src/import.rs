@@ -1776,8 +1776,7 @@ fn ensure_windows_kiri_context() {
     let plugins = crate::dockerctx::find_windows_cli_plugins(exe.as_deref(), local.as_deref());
     let sys_plugins = crate::dockerctx::windows_system_plugin_dirs();
     let sys_refs: Vec<&std::path::Path> = sys_plugins.iter().map(PathBuf::as_path).collect();
-    let desktop = std::env::var_os("ProgramFiles")
-        .is_some_and(|p| std::path::Path::new(&p).join(r"Docker\Docker\Docker Desktop.exe").is_file());
+    let desktop = crate::dockerctx::docker_desktop_installed();
     let host = crate::dockerctx::npipe_host(&client::pipe());
     let _ = crate::dockerctx::repair_windows_config(
         &dir,

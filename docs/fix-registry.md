@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1471 Windows: detect a Docker Desktop installed for one user (unreleased)
+- Fixes: no issue (Kiri only looked for `Docker Desktop.exe` under `%ProgramFiles%`. With a per-user install in `%LOCALAPPDATA%\Programs\DockerDesktop`, `repair_windows_config` took the `desktop-linux` context for a dangling one and switched `currentContext` to `kiri` while Docker Desktop was running. `engine_at_path` did not know that folder either, so Kiri kept `docker_engine` and the backend of Docker Desktop crashed at startup)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/dockerctx.rs::docker_desktop_is_found_for_all_users_or_one`, `crates/kiri-win/src/serve.rs::engine_detection_requires_program_files_and_trusted_owner`
+
 ### #1449 follow-up: macOS: keep active bind-mount cache leases warm when unrelated roots retire or are deleted (unreleased)
 - Fixes: no issue (#1449 follow-up; `kiri-watch` in `crates/kiri/src/daemon/watch.rs` sent `E\t/mnt/mac` on every `roots_changed`, and `is_local_volume()` returned `false` on `ENOENT` when an unrelated container's bind directory was deleted during its 3 s `KEEP_RECENT` window. Either path bumped `fc->epoch` globally, dropping warm metadata on other active bind mounts from 3-4 ms back to 26-50 ms and flaking back-to-back `bind-fast-cache` runs. `kiri-watch` now overlaps the replacement FSEvents stream before flushing and stopping the old one, skips `E\t/mnt/mac` when a live lease and continuous stream already cover all remaining roots, preserves confirmed local volume status across `ENOENT`/`ENOTDIR` while still revoking on remote mounts or `statfs` errors, shrinks `ACTIVE_ROOTS` before re-checking live containers on retirement, and serializes `L\t/mnt/mac` against `prepare_start`'s `E\t/mnt/mac` with `LEASE_LOCK` + `START_EXPIRE_SEQ` so a stale watcher snapshot cannot re-arm a revoked lease)
 - Caused: none known

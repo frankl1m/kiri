@@ -1353,7 +1353,7 @@ fn current_external_plugin_mask() -> u8 {
     let plugins = crate::dockerctx::find_windows_cli_plugins(exe.as_deref(), local.as_deref());
     let sys_dirs = crate::dockerctx::windows_system_plugin_dirs();
     let sys_refs: Vec<&std::path::Path> = sys_dirs.iter().map(std::path::PathBuf::as_path).collect();
-    let desktop = std::env::var_os("ProgramFiles").is_some_and(|p| std::path::Path::new(&p).join(r"Docker\Docker\Docker Desktop.exe").is_file());
+    let desktop = crate::dockerctx::docker_desktop_installed();
     crate::dockerctx::windows_external_plugin_mask(&sys_refs, plugins.as_deref(), local.as_deref(), desktop)
 }
 
@@ -1441,7 +1441,7 @@ pub fn heal_docker_config(pipe: &str) {
     let plugins = crate::dockerctx::find_windows_cli_plugins(exe.as_deref(), local.as_deref());
     let sys_dirs = crate::dockerctx::windows_system_plugin_dirs();
     let sys_refs: Vec<&std::path::Path> = sys_dirs.iter().map(std::path::PathBuf::as_path).collect();
-    let desktop = std::env::var_os("ProgramFiles").is_some_and(|p| std::path::Path::new(&p).join(r"Docker\Docker\Docker Desktop.exe").is_file());
+    let desktop = crate::dockerctx::docker_desktop_installed();
     LAST_EXTERNAL_PLUGINS.store(
         crate::dockerctx::windows_external_plugin_mask(&sys_refs, plugins.as_deref(), local.as_deref(), desktop),
         Ordering::Release,
