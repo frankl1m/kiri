@@ -824,3 +824,5 @@ crates/kiri/src/ui/compose.rs::env_file_aliases_bind_at_use_and_find_nested_mapp
 crates/kiri/src/ui/compose.rs::env_file_aliases_visit_shared_nodes_once	#1373	Nested YAML aliases could expand the same env_file billions of times or point back to themselves
 crates/kiri/src/ui/compose.rs::env_file_drafts_hide_both_readings_and_stamp_included_files	#1373	A draft could reveal secrets from newly referenced env files, and changes to an included service's env file could leave a stale model
 crates/kiri/src/ui/compose.rs::env_file_alias_in_a_draft_or_include_refuses_a_pipe_before_compose	#1373	An env_file alias in a draft or included file could hold Compose reading a pipe
+crates/kiri/src/import.rs::an_imported_network_keeps_its_isolation	#1474	kiri import made a container's networks by name alone, so an --internal network (or one with ICC or masquerading off) became an ordinary bridge and the container reached the internet
+crates/kiri/src/import.rs::an_existing_open_network_is_not_used_for_a_closed_one	#1474	kiri import put a container from an internal network on a network of the same name Kiri already had, though that one reached the internet
