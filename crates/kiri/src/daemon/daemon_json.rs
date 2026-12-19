@@ -498,14 +498,9 @@ fn save_at(path: &std::path::Path, body: &Value) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("{}: {e}", path.display()));
     }
-    // fsync the parent directory so the rename is durable across crashes:
-    // without it, the directory entry for the new name may be lost after a
-    // power loss, silently reverting daemon.json to an older state.
-    #[cfg(unix)]
+    // Or a power loss may bring the old file back.
     if let Some(dir) = path.parent() {
-        if let Ok(f) = std::fs::File::open(dir) {
-            let _ = f.sync_all();
-        }
+        kiri_image::jsonfile::sync_dir(dir);
     }
     Ok(())
 }
@@ -534,7 +529,10 @@ fn write_private(path: &std::path::Path, bytes: &[u8], existing_mode: Option<u32
         use std::os::unix::fs::OpenOptionsExt;
         let mode = existing_mode.map(|m| m & 0o600).filter(|m| *m != 0).unwrap_or(0o600);
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(path)?;
-        f.write_all(bytes)
+        f.write_all(bytes)?;
+        // On disk before it is renamed into place: after a power loss the
+        // file is the old one or the new one, never an empty one.
+        kiri_image::jsonfile::synced(&f)
     }
     #[cfg(not(unix))]
     {
@@ -652,19 +650,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// After `save_at`, the renamed file is present, no temp file lingers,
-    // and the parent directory fsync does not error (crash durability for
-    // the rename).
     #[test]
-    fn a_save_dir_fsync_leaves_no_temp_file() {
-        let d = scratch("dir-fsync");
+    fn a_save_syncs_the_file_to_disk() {
+        let d = scratch("durable");
         let f = d.join("daemon.json");
-        save_at(&f, &json!({INSECURE: ["registry.lan:5000"], MIRRORS: ["https://m.example.com"]})).unwrap();
-        assert!(f.exists(), "daemon.json written");
-        assert!(!d.join("daemon.json.tmp").exists(), "no temp file left");
-        let p = parse_all(&std::fs::read(&f).unwrap());
-        assert!(p.is_insecure("registry.lan:5000"));
-        assert_eq!(p.mirrors.iter().map(Mirror::as_url).collect::<Vec<_>>(), ["https://m.example.com"]);
+        let before = kiri_image::jsonfile::syncs_here();
+        save_at(&f, &json!({INSECURE: ["registry.lan:5000"]})).unwrap();
+        assert_eq!(kiri_image::jsonfile::syncs_here() - before, 1);
+        assert!(!d.join("daemon.json.tmp").exists());
+        assert!(parse_all(&std::fs::read(&f).unwrap()).config.is_insecure("registry.lan:5000"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
