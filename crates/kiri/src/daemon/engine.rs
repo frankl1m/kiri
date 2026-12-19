@@ -3327,7 +3327,7 @@ impl Engine {
             on_keeper_closed: Mutex::new(None),
         });
         let _ = engine.me.set(Arc::downgrade(&engine));
-        engine.plugins.set_bridge(Arc::new(crate::plugins::api::DaemonBridge(Arc::clone(&engine))));
+        engine.plugins.set_bridge(Arc::new(crate::plugins::api::DaemonBridge(Arc::downgrade(&engine))));
         engine.start_syncer();
         engine.load()?;
         *engine.retained_layers_known.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -14057,6 +14057,22 @@ mod start_wait_tests {
         (engine, id, dir)
     }
 
+    /// Nothing the engine owns may hold it: each one kept alive keeps its
+    /// background threads, and a test run of hundreds ran macOS out of them.
+    #[test]
+    fn a_dropped_engine_is_freed() {
+        let (engine, _, dir) = engine("freed");
+        let weak = Arc::downgrade(&engine);
+        drop(engine);
+        // A background thread may hold it for a moment.
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while weak.strong_count() > 0 && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(weak.strong_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A task's container is found again after its start by its task key
     /// (pause, update): its bare id is Docker's, which does not show it.
     #[test]
@@ -16364,7 +16380,7 @@ mod awake_hold_tests {
         let engine = boot_without_vm(&root);
         let (layer, diff_id, _pin) = engine.store.ingest_layer_pinned(&[0; 1024][..]).unwrap();
         let config = serde_json::json!({
-            "architecture": "arm64",
+            "architecture": kiri_image::Platform::host_linux().architecture,
             "os": "linux",
             "rootfs": {"type": "layers", "diff_ids": [diff_id]}
         });
@@ -16475,7 +16491,7 @@ mod awake_hold_tests {
         let empty_tar = [0u8; 1024];
         let (layer, diff_id, _pin) = engine.store.ingest_layer_pinned(&empty_tar[..]).unwrap();
         let config = serde_json::json!({
-            "architecture": "arm64",
+            "architecture": kiri_image::Platform::host_linux().architecture,
             "os": "linux",
             "config": {},
             "rootfs": {"type": "layers", "diff_ids": [diff_id]}
