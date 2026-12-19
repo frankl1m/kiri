@@ -248,6 +248,8 @@ user-boundaries	#664	a numeric user not in /etc/passwd did not get group 0
 ncpu-engine-cpus	#659	on a Linux host docker info's NCPU was the Mac VM's default of 2, not the CPUs the engine may run on
 ncpu-affinity	#659	an engine under a three-CPU affinity mask must say NCPU 3 (the old count said 2)
 auth-null-fields	#654	POST /auth with JSON null fields (docker-java) was refused as invalid JSON
+crates/kiri/src/dockerctx.rs::docker_desktop_is_found_for_all_users_or_one	#1471	a Docker Desktop installed for one user was not found, so Kiri switched the docker context from desktop-linux to kiri
+crates/kiri-win/src/serve.rs::engine_detection_requires_program_files_and_trusted_owner	#1471	Kiri did not know a Docker Desktop installed for one user, kept docker_engine, and Docker Desktop crashed at startup
 auth-null-fields-wrong	#654	a wrong password with null fields must still say incorrect username or password
 pull-auth-null-fields	#654	X-Registry-Auth with JSON null fields (Testcontainers) was dropped, so a private pull went anonymous and got 401
 pull-auth-null-std-b64	#654	X-Registry-Auth with null fields in standard padded base64 must sign in too
@@ -818,8 +820,6 @@ inotify-instances	#1454	containers in the VM shared the kernel's 128 inotify ins
 inotify-watches	#1454	containers in the VM shared an inotify watch limit set by its memory (64,793 with 8 GB), which many containers watching many files went over
 bind-watch-retire	#1043	retiring or deleting an unrelated FSEvents bind root evicted warm metadata on other mounts and flaked bind-fast-cache
 crates/kiri/src/daemon/watch.rs::retiring_a_root_or_deleting_a_local_dir_keeps_active_lease_without_expire	#1043	retiring a continuously covered FSEvents root or deleting a local root during KEEP_RECENT must not send E\t/mnt/mac while new uncovered roots and remote mounts still expire
-crates/kiri/src/dockerctx.rs::docker_desktop_is_found_for_all_users_or_one	#1471	a Docker Desktop installed for one user was not found, so Kiri switched the docker context from desktop-linux to kiri
-crates/kiri-win/src/serve.rs::engine_detection_requires_program_files_and_trusted_owner	#1471	Kiri did not know a Docker Desktop installed for one user, kept docker_engine, and Docker Desktop crashed at startup
 crates/kiri/src/ui/compose.rs::an_env_file_alias_is_read_as_its_anchors_files	#1373	the Compose view read an env_file YAML alias (*shared) and anchor (&shared) as file paths, so Windows warned that an env file was not a local regular file and the anchored list's files were never read
 crates/kiri/src/ui/compose.rs::the_secrets_of_an_anchored_env_file_list_are_hidden	#1373	secrets in the env files of an anchored env_file list showed unhidden in the Compose view's resolved config
 crates/kiri/src/ui/compose.rs::env_file_aliases_bind_at_use_and_find_nested_mappings	#1373	An env_file inside a named list could be skipped, and reusing an anchor name could turn an earlier path into a port
@@ -828,3 +828,8 @@ crates/kiri/src/ui/compose.rs::env_file_drafts_hide_both_readings_and_stamp_incl
 crates/kiri/src/ui/compose.rs::env_file_alias_in_a_draft_or_include_refuses_a_pipe_before_compose	#1373	An env_file alias in a draft or included file could hold Compose reading a pipe
 exec-workdir-missing-fails	#1461	docker exec -w with a missing directory created it as root and ran the command instead of failing with no such file or directory
 exec-workdir-missing-not-made	#1461	docker exec -w with a missing directory left that directory behind, owned by root, in the container
+crates/kiri-init/src/linux/layers.rs::inventory_records_each_layer_size_in_its_marker_once	#1476	The boot layer inventory walked every file of every layer each time; a large store took minutes, past the host's 30 s timeout, so no VM boot ever finished
+crates/kiri-init/src/linux/layers.rs::inventory_past_its_budget_reports_unmeasured_layers_as_zero	#1476	Measuring layers not yet recorded had no time limit, even inside one layer of hundreds of thousands of files, so the inventory could outlast the host's timeout
+crates/kiri-init/src/linux/layers.rs::recording_a_size_neither_revives_a_marker_nor_follows_a_link	#1476	Recording a layer's size must not bring back the marker of a layer retired meanwhile, clobber a concurrently replaced marker inode, or write through a link at the temporary name
+crates/kiri-init/src/linux/layers.rs::layers_left_unmeasured_are_measured_by_a_child	#1476	A layer larger than the boot's measuring budget was cut short at every boot and never measured, costing the whole budget each time
+crates/kiri-init/src/linux/layers.rs::failed_or_non_dir_layer_walk_returns_none	#1476	A failed or incomplete layer disk walk returned 0 or a partial count and would persist it permanently in the .done marker
