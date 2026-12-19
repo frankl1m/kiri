@@ -201,7 +201,7 @@ enum Op {
 struct Entry {
     tx: SyncSender<Op>,
     /// Set once the connection is made; a CLOSE before then just forgets it.
-    stream: Option<TcpStream>,
+    stream: Option<Arc<TcpStream>>,
 }
 
 #[derive(Default)]
@@ -289,11 +289,10 @@ impl Conns {
 /// as DATA, then EOF; what arrives for it (`rx`) is written to it.
 fn attach(conns: &Arc<Conns>, out: &Out, id: u32, rx: Receiver<Op>, stream: TcpStream) {
     let _ = stream.set_nodelay(true);
-    let (Ok(reader), Ok(writer)) = (stream.try_clone(), stream.try_clone()) else {
-        conns.close(id);
-        let _ = send(out, CLOSE, id, &[]);
-        return;
-    };
+    // Shared, not `try_clone`d: on Windows `shutdown` on a duplicate of a socket from
+    // `connect_timeout` can fail with `WSAENOTCONN`, losing the end of stream.
+    let stream = Arc::new(stream);
+    let (reader, writer) = (stream.clone(), stream.clone());
     let (attached, to_shutdown) = {
         let mut s = conns.state();
         match s.entries.get_mut(&id) {
@@ -322,7 +321,7 @@ fn attach(conns: &Arc<Conns>, out: &Out, id: u32, rx: Receiver<Op>, stream: TcpS
     let done2 = done.clone();
     let (c, o) = (conns.clone(), out.clone());
     std::thread::spawn(move || {
-        let mut writer = writer;
+        let mut writer = &*writer;
         for op in rx {
             match op {
                 Op::Data(d) => {
@@ -344,7 +343,7 @@ fn attach(conns: &Arc<Conns>, out: &Out, id: u32, rx: Receiver<Op>, stream: TcpS
     let o = out.clone();
     let c = conns.clone();
     std::thread::spawn(move || {
-        let mut reader = reader;
+        let mut reader = &*reader;
         let mut buf = vec![0u8; CHUNK];
         loop {
             match reader.read(&mut buf) {
@@ -1084,6 +1083,60 @@ pub fn run() -> io::Result<()> {
     crate::daemon::raise_open_files();
     let out: Out = Arc::new(Mutex::new(io::stdout()));
     listen_side(io::stdin(), &out)
+}
+
+#[cfg(test)]
+mod end_of_stream {
+    use super::*;
+
+    /// Not in `tests`, which is Unix's: Windows is where a duplicated socket could lose its `shutdown`.
+    #[test]
+    fn every_end_of_stream_reaches_the_host() {
+        const CONNS: u32 = 8;
+        const ROUNDS: u32 = 40;
+        // Echoes as it reads, and closes only when the other end's end of stream arrives.
+        let host = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = host.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in host.incoming() {
+                let Ok(s) = s else { break };
+                std::thread::spawn(move || io::copy(&mut &s, &mut &s));
+            }
+        });
+        let (from_wsl, to_host) = io::pipe().unwrap();
+        let (mut replies, from_host) = io::pipe().unwrap();
+        let out: Out = Arc::new(Mutex::new(from_host));
+        std::thread::spawn(move || dial_side(from_wsl, &out, |_| true, |_, _| {}));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(Some(f)) = read_frame(&mut replies) {
+                if tx.send(f).is_err() {
+                    break;
+                }
+            }
+        });
+        let to_host: Out = Arc::new(Mutex::new(to_host));
+        let sent = vec![7u8; CHUNK];
+        for round in 0..ROUNDS {
+            let mut open = HashMap::new();
+            for id in round * CONNS..(round + 1) * CONNS {
+                send(&to_host, OPEN, id, &port.to_be_bytes()).unwrap();
+                send(&to_host, DATA, id, &sent).unwrap();
+                send(&to_host, EOF, id, &[]).unwrap();
+                open.insert(id, 0);
+            }
+            while !open.is_empty() {
+                let Ok((kind, id, data)) = rx.recv_timeout(Duration::from_secs(20)) else {
+                    panic!("round {round}: no end of stream, bytes back by connection: {open:?}");
+                };
+                match kind {
+                    DATA => *open.get_mut(&id).unwrap() += data.len(),
+                    EOF => assert_eq!(open.remove(&id), Some(sent.len())),
+                    _ => panic!("round {round}: frame {kind} for connection {id}"),
+                }
+            }
+        }
+    }
 }
 
 // Over unix socket pairs: these run with kiri's tests, not kiri-win's.
