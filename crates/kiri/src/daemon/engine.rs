@@ -13971,13 +13971,17 @@ mod save_speed_tests {
         let before = quiet(0);
         let (threads, each) = (8, 100);
         let t = std::time::Instant::now();
-        let inline: Vec<u64> = std::thread::scope(|s| {
+        let (inline, saved): (Vec<u64>, Vec<Vec<std::time::Instant>>) = std::thread::scope(|s| {
             let saving: Vec<_> = (0..threads)
                 .map(|_| {
                     s.spawn(|| {
                         let start = kiri_image::jsonfile::syncs_here();
-                        (0..each).for_each(|_| engine.save());
-                        kiri_image::jsonfile::syncs_here() - start
+                        let saved = (0..each).map(|_| {
+                            engine.save();
+                            std::time::Instant::now()
+                        });
+                        let saved = saved.collect();
+                        (kiri_image::jsonfile::syncs_here() - start, saved)
                     })
                 })
                 .collect();
@@ -13987,9 +13991,14 @@ mod save_speed_tests {
         let during = engine.syncer_syncs.load(Ordering::SeqCst) - before;
         eprintln!("{} saves from {threads} threads in {took:?}: synced by the saves {inline:?}, by the syncer {during}", threads * each);
         assert!(inline.iter().all(|&n| n == 0), "saves synced the file themselves: {inline:?} syncs per thread");
-        // At most one a second while saves keep coming (`SYNC_AT_MOST`), one
-        // more for a gap, however slow a busy machine makes the burst.
-        assert!(during <= took.as_secs() + 2, "the syncer synced {during} times during {} saves in {took:?}", threads * each);
+        // At most one a second while saves keep coming (`SYNC_AT_MOST`), and one
+        // for each gap a busy machine leaves between them: `SYNC_QUIET` is
+        // 100 ms, halved as these times are only near the saves' own.
+        let mut saved = saved.concat();
+        saved.push(t);
+        saved.sort();
+        let gaps = saved.windows(2).filter(|w| w[1] - w[0] >= Duration::from_millis(50)).count() as u64;
+        assert!(during <= took.as_secs() + gaps + 2, "the syncer synced {during} times during {} saves in {took:?} with {gaps} gaps", threads * each);
         // And the last save is made durable soon after the burst.
         assert!(quiet(before + during) > before + during, "the syncer never synced after the burst");
         drop(engine);
@@ -16380,7 +16389,7 @@ mod awake_hold_tests {
         let engine = boot_without_vm(&root);
         let (layer, diff_id, _pin) = engine.store.ingest_layer_pinned(&[0; 1024][..]).unwrap();
         let config = serde_json::json!({
-            "architecture": "arm64",
+            "architecture": kiri_image::Platform::host_linux().architecture,
             "os": "linux",
             "rootfs": {"type": "layers", "diff_ids": [diff_id]}
         });
@@ -16491,7 +16500,7 @@ mod awake_hold_tests {
         let empty_tar = [0u8; 1024];
         let (layer, diff_id, _pin) = engine.store.ingest_layer_pinned(&empty_tar[..]).unwrap();
         let config = serde_json::json!({
-            "architecture": "arm64",
+            "architecture": kiri_image::Platform::host_linux().architecture,
             "os": "linux",
             "config": {},
             "rootfs": {"type": "layers", "diff_ids": [diff_id]}

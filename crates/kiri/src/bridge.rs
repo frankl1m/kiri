@@ -329,18 +329,19 @@ fn serve_with(input: impl Read, out: &Out, starter: &Arc<Starter>, conns: &Arc<C
 
 fn serve_with_dial(mut input: impl Read, out: &Out, starter: &Arc<Starter>, conns: &Arc<Conns>, dial: Option<&Path>) -> io::Result<()> {
     let _close = CloseAll(conns.clone());
+    // Listening before the hello, so that no dial after it is refused.
+    let listener = dial.and_then(|path| {
+        dial_listener(path, &starter.socket)
+            // Without it task stdio on Windows pipes fails, and says why.
+            .map_err(|e| eprintln!("kiri bridge: {}: {e}", path.display()))
+            .ok()
+    });
     // Hello: this bridge does flow control, and (1) answers PING.
     send(out, ACK, 0, &[1])?;
     let dials: Dials = Arc::default();
-    if let Some(path) = dial {
-        match dial_listener(path, &starter.socket) {
-            Ok(l) => {
-                let (out, dials) = (out.clone(), dials.clone());
-                std::thread::Builder::new().name("kiri-bridge-dial".into()).spawn(move || take_dials(&l, &out, &dials))?;
-            }
-            // Without it task stdio on Windows pipes fails, and says why.
-            Err(e) => eprintln!("kiri bridge: {}: {e}", path.display()),
-        }
+    if let Some(l) = listener {
+        let (out, dials) = (out.clone(), dials.clone());
+        std::thread::Builder::new().name("kiri-bridge-dial".into()).spawn(move || take_dials(&l, &out, &dials))?;
     }
     let r = frames(&mut input, out, starter, conns, &dials);
     if let Some(path) = dial {
@@ -1901,7 +1902,9 @@ mod tests {
         assert_eq!(active_server.load(Ordering::SeqCst), 0, "leaked daemon-side sockets");
 
         let mut after_fds = count_open_fds();
-        if after_fds > baseline_fds + 16 {
+        // Tests running beside this one hold descriptors for a while; a leak stays.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while after_fds > baseline_fds + 16 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(100));
             after_fds = count_open_fds();
         }
@@ -2005,11 +2008,9 @@ mod tests {
         let starter = Arc::new(Starter::new(sock, Box::new(|_| panic!("started a daemon that was up")), dir.join("log")));
         std::thread::spawn(move || serve(input, &out, &starter, Some(&d)));
         assert_eq!(read_frame(&mut from_bridge).unwrap(), Some((ACK, 0, vec![1])));
-        while !dial.exists() {
-            std::thread::sleep(Duration::from_millis(5));
-        }
         let answer = |s: &mut UnixStream| read_line(s, 512).unwrap_or_default();
 
+        // No waiting: the bridge takes dials from its hello on.
         let mut c = UnixStream::connect(&dial).unwrap();
         c.write_all(b"\\\\.\\pipe\\ctr-1-stdout\n").unwrap();
         let (kind, id, name) = read_frame(&mut from_bridge).unwrap().unwrap();

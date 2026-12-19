@@ -2473,7 +2473,7 @@ mod tests {
             &headers,
             Cursor::new(b"hello-from-client".to_vec()),
             cli_send,
-            srv_reply_r,
+            PollUnixReader(srv_reply_r),
             srv_w,
             || {},
             move || {
@@ -2601,12 +2601,15 @@ mod tests {
             }
         }
         impl ClientRead for FailReader {}
-        let (mut srv_r, srv_w) = UnixStream::pair().unwrap();
+        let (srv_r, srv_w) = UnixStream::pair().unwrap();
         let (srv_reply_w, srv_reply_r) = UnixStream::pair().unwrap();
         let (_cli_recv, cli_send) = UnixStream::pair().unwrap();
         let abort_w = srv_reply_w.try_clone().unwrap();
         let srv_w_close = srv_w.try_clone().unwrap();
 
+        // PollUnixReader here and below: on macOS a plain read can sleep through the
+        // peer's half-close (api::wait_readable), which hung this test now and then.
+        let mut srv_r = PollUnixReader(srv_r);
         let drain = std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             while srv_r.read(&mut buf).unwrap_or(0) > 0 {}
@@ -2615,7 +2618,7 @@ mod tests {
             &[],
             FailReader,
             cli_send,
-            srv_reply_r,
+            PollUnixReader(srv_reply_r),
             srv_w,
             move || {
                 // Simulates closing exec stdin so buildctl exits and closes server stdout.
@@ -2821,7 +2824,7 @@ mod tests {
                     &hdrs,
                     Cursor::new(payload.clone()),
                     cli_send,
-                    srv_reply_r,
+                    PollUnixReader(srv_reply_r),
                     srv_w,
                     || {},
                     move || {
