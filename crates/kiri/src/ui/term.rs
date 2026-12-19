@@ -601,9 +601,16 @@ mod tests {
         assert!(out.contains("T=xterm-256color") && out.contains("IS-A-TTY"), "{out}");
 
         handle("resize", "t1", &serde_json::json!({"cols": 120, "rows": 30}), record);
-        typed("stty size; echo AGAIN$((1+1))\n");
-        let (out, _) = output_until(&rx, "t1", "AGAIN2");
-        assert!(out.contains("30 120"), "{out}");
+        // macOS may put the old size back for a moment (`keep_size`): ask until it stays.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            typed("stty size; echo AGAIN$((1+1))\n");
+            let (out, _) = output_until(&rx, "t1", "AGAIN2");
+            if out.contains("30 120") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{out}");
+        }
 
         typed("exit 7\n");
         let (_, exit) = output_until(&rx, "t1", "\u{0}never");

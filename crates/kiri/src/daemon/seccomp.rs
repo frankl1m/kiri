@@ -1622,9 +1622,9 @@ mod tests {
         let limit = if cfg!(debug_assertions) { 1500 } else { 50 };
         for n in [40, 380] {
             let json = cycle_across(n);
-            let t = std::time::Instant::now();
+            let t = thread_cpu();
             let r = compile_for(Arch::X86_64, &json, 0);
-            let took = t.elapsed();
+            let took = thread_cpu() - t;
             assert!(took < std::time::Duration::from_millis(limit), "{n} calls took {took:?}");
             if let Err(e) = r {
                 assert!(e.contains("too large"), "{e}");
@@ -1740,7 +1740,15 @@ mod tests {
                 let _ = compile_for(Arch::X86_64, json, 0);
             })
         };
-        let (a, b) = (cost(&small), cost(&large));
+        let (mut a, mut b) = (cost(&small), cost(&large));
+        // A busy machine only ever adds: measured again, the least of each
+        // settles on the real growth.
+        for _ in 0..9 {
+            if b < a * 3 {
+                break;
+            }
+            (a, b) = (a.min(cost(&small)), b.min(cost(&large)));
+        }
         eprintln!("3000 rules: {a:?}, 6000 rules: {b:?}");
         // Linear is 2, quadratic 4: the bound sits between, with room for
         // measurement on either side.

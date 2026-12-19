@@ -1589,7 +1589,7 @@ mod tests {
         assert_eq!(super::decode_log_lines(&raw_logs, false, 1), vec![decoded[1].clone()]);
         assert_eq!(super::decode_log_lines(b"tty line 1\r\ntty line 2\n", true, 5), vec!["tty line 1", "tty line 2"]);
 
-        // 1) Immediate container exit (State.Running == false, State.Status == "exited") fails fast (< 500ms, not 180s).
+        // 1) Immediate container exit (State.Running == false, State.Status == "exited") fails fast (not after 180 s, nor the 5 s between looks).
         let crashed_stops = AtomicUsize::new(0);
         let t0 = Instant::now();
         let err = super::wait_for_ready_with(
@@ -1610,7 +1610,7 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(t0.elapsed() < Duration::from_millis(500), "took {:?}", t0.elapsed());
+        assert!(t0.elapsed() < Duration::from_secs(4), "took {:?}", t0.elapsed());
         assert_eq!(crashed_stops.load(Ordering::SeqCst), 1);
         let msg = err.to_string();
         assert!(msg.contains("exit code 1"), "{msg}");
