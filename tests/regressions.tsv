@@ -903,3 +903,6 @@ crates/kiri-init/src/linux/layers.rs::failed_or_non_dir_layer_walk_returns_none	
 crates/kiri/src/ui/mod.rs::should_auto_restart_stale_engine_skips_linux_auto_pkexec	#1500	Linux window auto-invoked pkexec host-access --restart on every launch when engine version lagged behind app version instead of showing the non-blocking restart card
 crates/kiri/src/ui/linux.rs::restart_mismatch_warns_when_etc_systemd_overrides_package	#1500	Linux engine restart error did not explain when a leftover AppImage /etc/systemd/system/kiri.service was shadowing the packaged systemd unit
 crates/kiri/src/daemon/daemon_json.rs::a_save_syncs_the_file_to_disk	#1498	daemon.json was renamed into place without its contents being synced first, so a power loss could leave it empty
+crates/kiri/src/bridge.rs::dialling_a_pipe	#1365	The containerd bridge said it was ready before it took pipe dials, so one made at once was refused
+crates/kiri/src/daemon/ports.rs::out_of_threads_closes_the_connection_and_frees_its_permit	#1490	A published port, or a container reaching the host, closes one connection when no thread can start for it, and frees its place
+crates/kiri/src/daemon/grpc.rs::out_of_threads_ends_only_that_session	#1490	An image build session ended the engine when no thread could start for it
