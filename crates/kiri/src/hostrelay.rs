@@ -1085,7 +1085,6 @@ pub fn run() -> io::Result<()> {
     listen_side(io::stdin(), &out)
 }
 
-// Over unix socket pairs: these run with kiri's tests, not kiri-win's.
 #[cfg(test)]
 mod end_of_stream {
     use super::*;
@@ -1140,6 +1139,7 @@ mod end_of_stream {
     }
 }
 
+// Over unix socket pairs: these run with kiri's tests, not kiri-win's.
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
