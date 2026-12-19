@@ -433,10 +433,10 @@ $docker = (Get-Command docker.exe).Source
 # after. Read from the file, as DOCKER_CONTEXT and DOCKER_HOST change what
 # `docker context show` says.
 $saved = Join-Path $(if ($env:DOCKER_CONFIG) { $env:DOCKER_CONFIG } else { "$env:USERPROFILE\.docker" }) "config.json"
-$was = if (Test-Path -LiteralPath $saved) { (Get-Content -LiteralPath $saved -Raw | ConvertFrom-Json).currentContext }
+$was = if (Test-Path -LiteralPath $saved) { try { (Get-Content -LiteralPath $saved -Raw | ConvertFrom-Json).currentContext } catch { $null } }
 & $docker context rm -f kiri 2>$null | Out-Null
 & $docker context create kiri --description "Kiri (WSL2)" --docker "host=npipe:////./pipe/kiri" | Out-Null
-if ($was) { & $docker context use $was | Out-Null }
+if ($was) { & $docker context use $was 2>$null | Out-Null }
 # docker build: BuildKit in a Kiri container, loading what it builds into
 # Kiri (kiri-win makes it too, if this finds the engine not up yet).
 & $docker buildx inspect kiri-build 2>$null | Out-Null
