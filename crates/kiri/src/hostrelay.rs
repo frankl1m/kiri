@@ -1342,6 +1342,8 @@ mod tests {
 
         send(&in_out, OPEN, 1, &port.to_be_bytes()).unwrap();
         let (mut conn, _) = proxy.accept().unwrap();
+        // Now: a Mac refuses it once the other end has closed.
+        conn.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
         conn.write_all(b"x").unwrap();
         assert_eq!(read_frame(&mut out_rx).unwrap(), Some((DATA, 1, b"x".to_vec())));
 
@@ -1355,7 +1357,6 @@ mod tests {
         h.join().unwrap().unwrap();
         drop(dial_out);
         // Drain any kernel-buffered bytes and confirm the socket was shut down.
-        conn.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
         let mut buf = vec![0u8; CHUNK * 4];
         loop {
             match conn.read(&mut buf) {

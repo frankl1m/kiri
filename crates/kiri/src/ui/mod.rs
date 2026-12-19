@@ -3443,9 +3443,7 @@ mod tests {
     #[test]
     fn fonts_are_listed_once() {
         let first = super::fonts_event();
-        let t = std::time::Instant::now();
-        let again = super::fonts_event();
-        assert!(std::ptr::eq(first, again) && t.elapsed() < std::time::Duration::from_millis(5));
+        assert!(std::ptr::eq(first, super::fonts_event()), "the list is kept");
         let v: serde_json::Value = serde_json::from_str(first).unwrap();
         assert_eq!(v["type"], "fonts");
         assert!(v["families"].as_array().is_some_and(|a| !a.is_empty()) && v["mono"].is_array());

@@ -22,12 +22,12 @@ kiri.on({
     { Id: "c2", Names: ["/web-2"], Image: "nginx:latest", ImageID: "sha256:" + "2".repeat(64), State: "exited", Status: "Exited (0)", Created: now - 200, Ports: [], Labels: {} },
   ],
   images: [
-    { Id: "sha256:" + "1".repeat(64), RepoTags: ["nginx:alpine"], Size: 40_000_000, Created: now - 300, Pulled: now - 10 },
-    { Id: "sha256:" + "1".repeat(64), RepoTags: ["nginx:1.27-alpine"], Size: 40_000_000, Created: now - 300, Pulled: now - 20 },
-    { Id: "sha256:" + "2".repeat(64), RepoTags: ["nginx:latest"], Size: 180_000_000, Created: now - 600, Pulled: now - 30 },
-    { Id: "sha256:" + "3".repeat(64), RepoTags: ["redis:7"], Size: 110_000_000, Created: now - 900, Pulled: now - 40 },
-    { Id: "sha256:" + "4".repeat(64), RepoTags: ["<none>:<none>"], Size: 15_000_000, Created: now - 1200, Pulled: now - 50 },
-    { Id: "sha256:" + "5".repeat(64), RepoTags: [], Size: 10_000_000, Created: now - 1300, Pulled: now - 60 },
+    { Id: "sha256:" + "1".repeat(64), RepoTags: ["nginx:alpine"], Size: 40_000_000, Created: now - 300, Pulled: now - 600 },
+    { Id: "sha256:" + "1".repeat(64), RepoTags: ["nginx:1.27-alpine"], Size: 40_000_000, Created: now - 300, Pulled: now - 1200 },
+    { Id: "sha256:" + "2".repeat(64), RepoTags: ["nginx:latest"], Size: 180_000_000, Created: now - 600, Pulled: now - 1800 },
+    { Id: "sha256:" + "3".repeat(64), RepoTags: ["redis:7"], Size: 110_000_000, Created: now - 900, Pulled: now - 2400 },
+    { Id: "sha256:" + "4".repeat(64), RepoTags: ["<none>:<none>"], Size: 15_000_000, Created: now - 1200, Pulled: now - 3000 },
+    { Id: "sha256:" + "5".repeat(64), RepoTags: [], Size: 10_000_000, Created: now - 1300, Pulled: now - 3600 },
   ],
   volumes: [],
   networks: [],
@@ -41,7 +41,7 @@ t("multi-tag repository renders collapsible group row with deduplicated total si
   eq(grp().querySelector(".r.num").textContent.trim(), size(220_000_000), "deduplicated size");
   eq(grp().querySelectorAll(".cube").length, 2, "group header shows combined used-by containers");
   eq(grp().querySelector(".col-created").textContent.trim(), shortAgo(now - 300), "group header shows latest compact Created");
-  eq(grp().cells[7].textContent.trim(), shortAgo(now - 10), "group header shows latest compact Pulled");
+  eq(grp().cells[7].textContent.trim(), shortAgo(now - 600), "group header shows latest compact Pulled");
   eq(grp().querySelector(".col-created").textContent.includes("ago"), false, "Created omits ago");
   eq(grp().cells[7].textContent.includes("ago"), false, "Pulled omits ago");
   eq(members().map((r) => r.dataset.key), ["nginx:alpine", "nginx:1.27-alpine", "nginx:latest"], "member rows");

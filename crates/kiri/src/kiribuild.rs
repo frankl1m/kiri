@@ -1281,7 +1281,9 @@ mod tests {
             let dir = f.parent().unwrap();
             assert_eq!(dir.parent().unwrap(), base);
             let name = dir.file_name().unwrap().to_str().unwrap();
-            assert!(!name.contains(&std::process::id().to_string()) && name.len() >= "kiri-build-".len() + 32, "{name}");
+            // Not "has no process id in it": random digits hold any number now and then.
+            let random = name.strip_prefix("kiri-build-").unwrap();
+            assert!(random.len() >= 32 && random.bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
             assert_eq!(std::fs::symlink_metadata(dir).unwrap().permissions().mode() & 0o777, 0o700);
             assert!(std::fs::symlink_metadata(f).unwrap().is_file());
             assert_eq!(std::fs::metadata(f).unwrap().len(), 0);
