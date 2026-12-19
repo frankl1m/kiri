@@ -52,7 +52,9 @@ const TCP_STALL: Duration = Duration::from_secs(300);
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const KEEPALIVE_PROBES: libc::c_int = 9;
-const MAX_TCP_SESSIONS: usize = 1024;
+/// Each takes two threads, and a Mac may allow a process no more than 2048
+/// (`kern.num_taskthreads`): the rest are left for the engine's API.
+const MAX_TCP_SESSIONS: usize = if cfg!(target_os = "macos") { 896 } else { 1024 };
 static TCP_SESSIONS: AtomicUsize = AtomicUsize::new(0);
 /// Connections from other machines (a port published on 0.0.0.0 is open
 /// to the LAN): each may hold this many at once, and all of them together
