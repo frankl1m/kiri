@@ -840,3 +840,4 @@ crates/kiri-init/src/linux/layers.rs::recording_a_size_neither_revives_a_marker_
 crates/kiri-init/src/linux/layers.rs::layers_left_unmeasured_are_measured_by_a_child	#1476	A layer larger than the boot's measuring budget was cut short at every boot and never measured, costing the whole budget each time
 crates/kiri-init/src/linux/layers.rs::failed_or_non_dir_layer_walk_returns_none	#1476	A failed or incomplete layer disk walk returned 0 or a partial count and would persist it permanently in the .done marker
 tests/ui/detail-terminal-complete.js	#1463	Tab in a container's Terminal prompt did nothing, so file and command names had to be typed whole
+crates/kiri/src/daemon/engine.rs::a_dropped_engine_is_freed	#1327	the engine's plugins held the engine that owns them, so each engine a unit test made kept its threads and mac-build ran out of them

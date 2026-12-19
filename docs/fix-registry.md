@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1491 Engine: an engine is freed when it is dropped (unreleased)
+- Fixes: no issue (`Engine::boot` gave the engine's own plugins a `DaemonBridge` holding a strong `Arc<Engine>`, so the two kept each other and no engine was ever freed. The daemon has one for its whole life, but each unit test that boots one left its threads running until the test process ended, and `mac-build` ran out of threads.)
+- Caused: none known
+- Caused by: #1327 (added the strong reference)
+- Check: `crates/kiri/src/daemon/engine.rs::a_dropped_engine_is_freed`
+
 ### Security: `kiri import` keeps a network's isolation (unreleased)
 - Fixes: no issue (GHSA-56m4-wq85-255j, reported privately. Import made each of a container's networks by name alone and ignored the result, so an `--internal` network, or one with ICC or masquerading off, arrived as an ordinary bridge and the container reached the internet once started. A network of that name Kiri already had was used whatever it allowed. Import now makes the network as it is on the source (internal, driver options, labels, IPv6, attachable), fails the container's import when it can't, and refuses a network Kiri has that is less closed than the source's.)
 - Caused: none known
