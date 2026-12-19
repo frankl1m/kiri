@@ -13971,12 +13971,16 @@ mod save_speed_tests {
         let before = quiet(0);
         let (threads, each) = (8, 100);
         let t = std::time::Instant::now();
+        let saved = Mutex::new(vec![t]);
         let inline: Vec<u64> = std::thread::scope(|s| {
             let saving: Vec<_> = (0..threads)
                 .map(|_| {
                     s.spawn(|| {
                         let start = kiri_image::jsonfile::syncs_here();
-                        (0..each).for_each(|_| engine.save());
+                        (0..each).for_each(|_| {
+                            engine.save();
+                            saved.lock().unwrap().push(std::time::Instant::now());
+                        });
                         kiri_image::jsonfile::syncs_here() - start
                     })
                 })
@@ -13987,9 +13991,13 @@ mod save_speed_tests {
         let during = engine.syncer_syncs.load(Ordering::SeqCst) - before;
         eprintln!("{} saves from {threads} threads in {took:?}: synced by the saves {inline:?}, by the syncer {during}", threads * each);
         assert!(inline.iter().all(|&n| n == 0), "saves synced the file themselves: {inline:?} syncs per thread");
-        // At most one a second while saves keep coming (`SYNC_AT_MOST`), one
-        // more for a gap, however slow a busy machine makes the burst.
-        assert!(during <= took.as_secs() + 2, "the syncer synced {during} times during {} saves in {took:?}", threads * each);
+        // At most one a second while saves keep coming (`SYNC_AT_MOST`), and one
+        // for each gap a busy machine leaves between them: `SYNC_QUIET` is
+        // 100 ms, halved as these times are only near the saves' own.
+        let mut saved = saved.into_inner().unwrap();
+        saved.sort();
+        let gaps = saved.windows(2).filter(|w| w[1] - w[0] >= Duration::from_millis(50)).count() as u64;
+        assert!(during <= took.as_secs() + gaps + 2, "the syncer synced {during} times during {} saves in {took:?} with {gaps} gaps", threads * each);
         // And the last save is made durable soon after the burst.
         assert!(quiet(before + during) > before + during, "the syncer never synced after the burst");
         drop(engine);
