@@ -51,11 +51,119 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Caused by: -
 - Check: `tests/ui/detail-terminal-complete.js`
 
+### #1485 BuildKit: set `[worker.oci]` `networkMode = "bridge"` in `buildkitd.toml` (unreleased)
+- Fixes: #1479 (`buildkitd.toml` omitted `networkMode = "bridge"` under `[worker.oci]`, so BuildKit's default `auto` mode fell back to the host network namespace when CNI was not configured and let parallel Docker build `RUN` steps share a network namespace and collide on bound ports. `crates/kiri/src/daemon/builder.rs` now writes `networkMode = "bridge"` under `[worker.oci]` when the builder starts)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/builder.rs::buildkit_config_sets_oci_worker_bridge_network_mode`
+
+### #1482 Setup: replace dangling CLI plugin symlinks left by uninstalled engines (unreleased)
+- Fixes: #1475 (macOS `crates/kiri/src/setup.rs` and Windows `crates/kiri/src/dockerctx.rs` preserved every non-Kiri entry in `~/.docker/cli-plugins`, including dangling symlinks left behind by uninstalled engines such as OrbStack, breaking `docker compose` and `docker buildx`. Setup now replaces confirmed `ErrorKind::NotFound` dangling symlinks while keeping live symlinks, loops, and unreadable entries intact, and Windows avoids following live foreign symlinks into its byte-comparison ownership check)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/setup.rs::replaces_dangling_plugin_links_but_preserves_live_files_and_loops`, `crates/kiri/src/dockerctx.rs::windows_repair_replaces_dangling_plugin_symlink_and_preserves_live_identical_foreign_symlink`
+
+### #1483 UI: scope pull-picker `.have` badge so completed import rows keep their grid (unreleased)
+- Fixes: #1458 (the global `.have::before` pull-picker dot rule in `crates/kiri/src/ui/index.html` bled into `.irow.have` rows after import finished, injecting an extra grid item that shifted the checkbox and wrapped the `Imported` status onto a second row. Scoping the rule to `.pp .have::before` preserves both the pull-picker badge and the Import grid layout)
+- Caused: none known
+- Caused by: -
+- Check: `tests/ui/import-result-layout.js`
+
+### #1488 CLI: show actionable Linux guidance for `kiri import` and update docs (unreleased)
+- Fixes: #1292 (`kiri import` on Linux fell through to generic usage without explaining that `kiri import` is macOS/Windows-only or how to transfer images via `docker save | kiri load`. `crates/kiri/src/main.rs` now handles `import` explicitly on Linux and docs qualify platform support)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/main.rs::every_advertised_command_dispatches_in_main`
+
+### #1484 API: drain `POST /images/load` padding and keep HTTP/1.1 connection alive (unreleased)
+- Addresses: #1478 (`POST /images/load` stopped reading at the tar EOF blocks and closed the connection instead of draining trailing tar padding and returning `Next::KeepAlive`, triggering HTTP/1.1 `EOF` failures for persistent clients such as Paketo Buildpacks and Spring Boot `build-image`; Part 2 blob-eviction handling stays open on #1478)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/api.rs::image_load_takes_gzip_archives`
+
+### #1472 Windows setup: keep kiri as docker's current context when remaking it (unreleased)
+- Fixes: no issue (the setup scripts remove the `kiri` context and create it again, and removing the current context makes docker fall back to `default`)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri-win/src/setup.rs::remaking_the_context_keeps_the_current_one`
+
+### #1416 Linux: activate the existing Kiri window on relaunch (unreleased)
+- Fixes: #1323 (each Linux `kiri ui` launch opened another window and registered a second tray icon instead of showing the existing window and forwarding `--start`/`--view`. `crates/kiri/src/ui/linux_activation.rs` claims a session D-Bus name, forwards launch options and Wayland activation tokens to the running owner, and `crates/kiri/src/ui/gtk.rs` replays acknowledged flags across fontconfig watchdog restarts)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/ui/linux_activation.rs::second_launch_forwards_options_to_the_one_window_and_release_hands_over`, `crates/kiri/src/ui/linux_activation.rs::live_owner_that_refuses_a_launch_keeps_the_one_window`, `crates/kiri/src/ui/gtk.rs::fontconfig_replacement_replays_acknowledged_launch_flags`
+
+### #1492 UI: show the What's new card only when What's new is clicked (unreleased)
+- Fixes: no issue (Settings -> About rendered the full inline `.updnotes` release-notes card by default whenever an update was available. Removing the inline card keeps About compact and opens release notes only via the `What's new` action)
+- Caused: none known
+- Caused by: -
+- Check: `tests/ui/about-whats-new.js`
+
+### #1489 Engine: protect streamed guest unpacks from concurrent `prune_layers` (unreleased)
+- Fixes: #1480 (concurrent `docker pull` operations raced `prune_layers` against unpinned streamed guest unpacks and duplicate same-digest streams, and guest `layers::retain` swept active `.tmp-*` unpack directories owned by live copy children. `StreamUnpackGuard`, `Engine::pinned_layers` before transfer, `InflightStreamDigest` dedup, `vm.has_layer` re-confirm before eviction, and live-PID `.tmp-*` checks close these races)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/engine.rs::stream_unpack_guard_defers_prune_and_deduplicates_inflight_digests`, `crates/kiri-init/src/linux/layers.rs::retain_preserves_live_tmp_dir_and_sweeps_dead_tmp_dir`
+
+### #1346 Linux: a container's Files tab lists, previews and saves its files through the engine (unreleased)
+- Fixes: #1346 (on a Linux host the window's Files tab (`list`, `read_text`, `download` in `crates/kiri/src/ui/detail.rs`) read `~/Kiri/<container>/<path>`, which only the Mac's Finder mount (`daemon::nfs`) makes, so it failed with ENOENT for every container and "Show in Finder" opened a folder that isn't there. On Linux, `crates/kiri/src/ui/containerfiles.rs` now does what kiri-win does: a folder is listed with `stat` in the running container, and a file is streamed from `GET /containers/{id}/archive` (so a stopped container's too), following links inside the container, reading past PAX and GNU long-name headers, previewing no more than 256 KiB and saving to `~/Downloads` under a free name without holding the file in memory; the page shows Save to Downloads in place of Show in Finder there)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/ui/detail.rs::live_linux_files_tab` (`tests/linux-files.sh`), `crates/kiri/src/ui/containerfiles.rs::a_listing_reads_every_kind_of_name_and_sorts_folders_first`, `crates/kiri/src/ui/containerfiles.rs::long_names_and_links_are_read_past`, `crates/kiri/src/ui/containerfiles.rs::paths_and_links_stay_in_the_container`
+
+### Security: `kiri import` keeps a network's isolation (unreleased)
+- Fixes: no issue (GHSA-56m4-wq85-255j, reported privately. Import made each of a container's networks by name alone and ignored the result, so an `--internal` network, or one with ICC or masquerading off, arrived as an ordinary bridge and the container reached the internet once started. A network of that name Kiri already had was used whatever it allowed. Import now makes the network as it is on the source (internal, driver options, labels, IPv6, attachable), fails the container's import when it can't, and refuses a network Kiri has that is less closed than the source's.)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/import.rs::an_imported_network_keeps_its_isolation`, `crates/kiri/src/import.rs::an_existing_open_network_is_not_used_for_a_closed_one`
+
+### #1471 Windows: detect a Docker Desktop installed for one user (unreleased)
+- Fixes: no issue (Kiri only looked for `Docker Desktop.exe` under `%ProgramFiles%`. With a per-user install in `%LOCALAPPDATA%\Programs\DockerDesktop`, `repair_windows_config` took the `desktop-linux` context for a dangling one and switched `currentContext` to `kiri` while Docker Desktop was running. `engine_at_path` did not know that folder either, so Kiri kept `docker_engine` and the backend of Docker Desktop crashed at startup)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/dockerctx.rs::docker_desktop_is_found_for_all_users_or_one`, `crates/kiri-win/src/serve.rs::engine_detection_requires_program_files_and_trusted_owner`
+
+### #1460 WSL: stop `kiri doctor` sending docker to Windows' named-pipe context (unreleased)
+- Fixes: #1459 (inside a WSL engine distro, `kiri doctor` suggested `docker context use kiri` even when `kiri` pointed to Windows' named-pipe endpoint that Linux `docker` cannot dial)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/doctor.rs::wsl_docker_is_not_sent_to_the_windows_named_pipe_context`
+
+### #1438 k8s: make `kiri-k8s` mounts recursively shared across restarts (unreleased)
+- Fixes: #1420 (`kiri-k8s` mounted `/`, `/sys`, `/run`, and `/var/run` privately after restarts so Cilium failed with `/sys/fs/bpf is mounted on /sys but it is not a shared mount`. Applying recursive shared propagation inside the container's private mount namespace restores shared mounts without leaking to the host)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri-init/src/linux/container.rs::rootfs_rshared_makes_sys_and_run_shared_without_leaking_to_host`, `k8s-rootfs-rshared`
+
+### #1473 Import: keep a container's swap limit and oom-score-adj (unreleased)
+- Fixes: no issue (`create_body_for` did not copy `MemorySwap` and `OomScoreAdj`, which the engine supports)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/import.rs::keeps_the_swap_limit_and_oom_score`
+
+### #1380 UI: keep empty-state command chips from running into each other (unreleased)
+- Fixes: no issue (an empty list's command chips were taller than the 16.8 px text line, so wrapped lines collided vertically)
+- Caused: none known
+- Caused by: -
+- Check: `tests/ui/empty-chips.js`
+
+### #1491 Engine: break `DaemonBridge` `Arc<Engine>` cycle on drop and stabilize `keeperlink` test (unreleased)
+- Fixes: no issue (`DaemonBridge` held a strong `Arc<Engine>` while `Engine` owned the plugin manager, so dropped test engines leaked their threads until macOS CI hit thread-limit `WouldBlock`, and `keeperlink`'s late-reply test relied on fixed sleeps)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/engine.rs::a_dropped_engine_is_freed`
+
+### #1462 Guest: fail an exec whose working directory is missing instead of creating it (unreleased)
+- Fixes: #1461 (`docker exec -w` with a missing directory created it as root and ran the command instead of failing with `ENOENT`)
+- Caused: none known
+- Caused by: -
+- Check: `exec-workdir-missing-fails`, `exec-workdir-missing-not-made`
+
 ### #1476 Engine: the boot layer inventory no longer walks every layer file each time (unreleased)
 - Fixes: #1476 (on a Linux host / WSL, every boot asks the agent for `LayerInventory`, a 30 s fast call, and `layers::inventory` in `crates/kiri-init/src/linux/layers.rs` measured each layer's disk usage by walking all of its files. With 267 layers and about 300,000 files on a cold WSL disk that walk took close to 5 minutes, and one build layer holding a `.bun` cache and `node_modules` over 30 s alone, so after a VM loss every boot timed out (`guest agent timed out`, `the VM stopped unexpectedly` every 30 s) and no container could start, across Kiri and Windows restarts. A layer's measured size is now added to its `<hex>.done` marker as an `unpacked_bytes=` line (diff_id kept on the first line) and read from there afterwards. The inventory measures for at most 2 s, a deadline the walk inside one layer also checks, and reports what is left as 0, which the host's image store never takes over a known size; a forked `kiri-measure` child (the agent stays single-threaded) measures the rest at low priority, is reaped by `agent::reap` and stopped at shutdown. On that store the first boot took 4.5 s, the child measured all 269 layers in about 5 minutes, and the next boot took 200 ms. The marker is rewritten only while it is still there, through a temporary file made with `O_EXCL`, so a layer retired meanwhile keeps no marker and a link at the temporary name is never written through)
 - Caused: none known
 - Caused by: -
-- Check: `crates/kiri-init/src/linux/layers.rs::inventory_records_each_layer_size_in_its_marker_once`, `crates/kiri-init/src/linux/layers.rs::inventory_past_its_budget_reports_unmeasured_layers_as_zero`, `crates/kiri-init/src/linux/layers.rs::recording_a_size_neither_revives_a_marker_nor_follows_a_link`, `crates/kiri-init/src/linux/layers.rs::layers_left_unmeasured_are_measured_by_a_child`
+- Check: `crates/kiri-init/src/linux/layers.rs::inventory_records_each_layer_size_in_its_marker_once`, `crates/kiri-init/src/linux/layers.rs::inventory_past_its_budget_reports_unmeasured_layers_as_zero`, `crates/kiri-init/src/linux/layers.rs::recording_a_size_neither_revives_a_marker_nor_follows_a_link`, `crates/kiri-init/src/linux/layers.rs::layers_left_unmeasured_are_measured_by_a_child`, `crates/kiri-init/src/linux/layers.rs::failed_or_non_dir_layer_walk_returns_none`
 
 ### #1449 follow-up: macOS: keep active bind-mount cache leases warm when unrelated roots retire or are deleted (unreleased)
 - Fixes: no issue (#1449 follow-up; `kiri-watch` in `crates/kiri/src/daemon/watch.rs` sent `E\t/mnt/mac` on every `roots_changed`, and `is_local_volume()` returned `false` on `ENOENT` when an unrelated container's bind directory was deleted during its 3 s `KEEP_RECENT` window. Either path bumped `fc->epoch` globally, dropping warm metadata on other active bind mounts from 3-4 ms back to 26-50 ms and flaking back-to-back `bind-fast-cache` runs. `kiri-watch` now overlaps the replacement FSEvents stream before flushing and stopping the old one, skips `E\t/mnt/mac` when a live lease and continuous stream already cover all remaining roots, preserves confirmed local volume status across `ENOENT`/`ENOTDIR` while still revoking on remote mounts or `statfs` errors, shrinks `ACTIVE_ROOTS` before re-checking live containers on retirement, and serializes `L\t/mnt/mac` against `prepare_start`'s `E\t/mnt/mac` with `LEASE_LOCK` + `START_EXPIRE_SEQ` so a stale watcher snapshot cannot re-arm a revoked lease)

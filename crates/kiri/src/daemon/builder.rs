@@ -180,13 +180,14 @@ fn native_of(settings: &Value) -> bool {
     settings["native"].as_bool().unwrap_or(true)
 }
 
-/// buildkitd.toml, written at each start: the garbage collector's limits.
+/// buildkitd.toml, written at each start: the garbage collector's limits and
+/// isolated bridge networking for OCI `RUN` steps (#1479).
 /// BuildKit 0.17+ `[worker.oci]` keys: `gc = true`, `reservedSpace`,
-/// `maxUsedSpace`, and `minFreeSpace`.
+/// `maxUsedSpace`, `minFreeSpace`, and `networkMode = "bridge"`.
 /// `registries` is the mirror's part (mirror.rs): Kiri's own images for `FROM`.
 fn config_toml(limit: u64, registries: &str) -> String {
     format!(
-        "# Written by Kiri each time its builder starts (Settings: the build cache's size).\n[worker.oci]\n  gc = true\n  reservedSpace = {}\n  maxUsedSpace = {limit}\n  minFreeSpace = \"10%\"\n{registries}",
+        "# Written by Kiri each time its builder starts (Settings: the build cache's size).\n[worker.oci]\n  gc = true\n  networkMode = \"bridge\"\n  reservedSpace = {}\n  maxUsedSpace = {limit}\n  minFreeSpace = \"10%\"\n{registries}",
         limit / 4
     )
 }
@@ -2417,12 +2418,22 @@ mod tests {
         let toml = config_toml(8 * GB, "");
         assert!(toml.contains("[worker.oci]"), "{toml}");
         assert!(toml.contains("gc = true"), "{toml}");
+        assert!(toml.contains("networkMode = \"bridge\""), "{toml}");
         assert!(toml.contains(&format!("reservedSpace = {}", 2 * GB)), "{toml}");
         assert!(toml.contains(&format!("maxUsedSpace = {}", 8 * GB)), "{toml}");
         assert!(toml.contains("minFreeSpace = \"10%\""), "{toml}");
         assert!(!toml.contains("defaultKeepStorage"), "{toml}");
         assert_eq!(failure(&["#5 ERROR: boom".into(), "error: failed to solve: boom".into()], 1), "failed to solve: boom");
         assert_eq!(failure(&[], 2), "buildctl exited with code 2");
+    }
+
+    #[test]
+    fn buildkit_config_sets_oci_worker_bridge_network_mode() {
+        let toml = config_toml(8 * GB, "[registry.\"docker.io\"]\n  http = true\n");
+        let oci_section = toml.split("[registry.").next().unwrap_or("");
+        assert!(oci_section.contains("[worker.oci]"), "{toml}");
+        assert!(oci_section.contains("networkMode = \"bridge\""), "{toml}");
+        assert!(!oci_section.contains("networkMode = \"host\""), "{toml}");
     }
 
     #[test]
