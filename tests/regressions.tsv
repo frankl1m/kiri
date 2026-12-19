@@ -833,3 +833,8 @@ crates/kiri/src/import.rs::an_existing_open_network_is_not_used_for_a_closed_one
 tests/ui/detail-terminal-complete.js	#1463	Tab in a container's Terminal prompt did nothing, so file and command names had to be typed whole
 exec-workdir-missing-fails	#1461	docker exec -w with a missing directory created it as root and ran the command instead of failing with no such file or directory
 exec-workdir-missing-not-made	#1461	docker exec -w with a missing directory left that directory behind, owned by root, in the container
+crates/kiri-init/src/linux/layers.rs::inventory_records_each_layer_size_in_its_marker_once	#1476	The boot layer inventory walked every file of every layer each time; a large store took minutes, past the host's 30 s timeout, so no VM boot ever finished
+crates/kiri-init/src/linux/layers.rs::inventory_past_its_budget_reports_unmeasured_layers_as_zero	#1476	Measuring layers not yet recorded had no time limit, even inside one layer of hundreds of thousands of files, so the inventory could outlast the host's timeout
+crates/kiri-init/src/linux/layers.rs::recording_a_size_neither_revives_a_marker_nor_follows_a_link	#1476	Recording a layer's size must not bring back the marker of a layer retired meanwhile, clobber a concurrently replaced marker inode, or write through a link at the temporary name
+crates/kiri-init/src/linux/layers.rs::layers_left_unmeasured_are_measured_by_a_child	#1476	A layer larger than the boot's measuring budget was cut short at every boot and never measured, costing the whole budget each time
+crates/kiri-init/src/linux/layers.rs::failed_or_non_dir_layer_walk_returns_none	#1476	A failed or incomplete layer disk walk returned 0 or a partial count and would persist it permanently in the .done marker
