@@ -1280,19 +1280,31 @@ fn image_load(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut BufRea
     };
     match loaded {
         Ok(images) => {
+            // Drain any trailing tar padding or unread bytes before responding
+            // so HTTP/1.1 clients (e.g. Buildpacks / Docker SDK) can reuse the
+            // keep-alive connection cleanly instead of hitting an unexpected EOF
+            // mid-upload or on the next request (#1478).
+            let drained = io::copy(&mut body, &mut io::sink()).is_ok();
             engine.prune_layers();
-            http::begin_stream_with(w, 200, "application/json", http::CLOSE)?;
+            if drained {
+                http::begin_stream(w, 200, "application/json")?;
+            } else {
+                http::begin_stream_with(w, 200, "application/json", http::CLOSE)?;
+            }
             for i in &images {
                 engine.emit_image("load", &i.config_digest, &i.name);
                 let line = if i.name.starts_with("sha256:") { format!("Loaded image ID: {}\n", i.name) } else { format!("Loaded image: {}\n", i.name) };
                 http::chunk(w, format!("{}\n", json!({"stream": line})).as_bytes())?;
             }
             http::end(w)?;
+            Ok(if drained { Next::KeepAlive } else { Next::Close })
         }
-        Err(e) => error_closing(w, Error::BadRequest(e.to_string()))?,
+        Err(e) => {
+            let _ = io::copy(&mut body, &mut io::sink());
+            error_closing(w, Error::BadRequest(e.to_string()))?;
+            Ok(Next::Close)
+        }
     }
-    // A load may leave part of the body unread (padding after the archive's end).
-    Ok(Next::Close)
 }
 
 /// `docker import`: a root filesystem tarball, the body (`fromSrc=-`) or a
@@ -8877,7 +8889,7 @@ mod tests {
                 let engine = engine.clone();
                 move || serve(server, engine, Caller::Host)
             });
-            write!(client, "POST /images/load?quiet=0 HTTP/1.1\r\nHost: docker\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+            write!(client, "POST /images/load?quiet=0 HTTP/1.1\r\nHost: docker\r\nConnection: close\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
             client.write_all(body).unwrap();
             let mut answer = String::new();
             client.read_to_string(&mut answer).unwrap();
@@ -8892,6 +8904,44 @@ mod tests {
             assert!(answer.starts_with("HTTP/1.1 200"), "{name}: {answer}");
             assert!(answer.contains("Loaded image: demo:gz"), "{name}: {answer}");
             assert_eq!(found.as_deref(), Some(cfg.as_str()), "{name}");
+        }
+        // Keep-alive after POST /images/load with trailing tar padding (#1478):
+        // both Content-Length and chunked uploads drain unread padding and keep
+        // the connection open for a subsequent GET /_ping.
+        let mut padded = plain.clone();
+        padded.extend_from_slice(&[0u8; 4096]);
+        for chunked in [false, true] {
+            let (root, engine) = engine_in(if chunked { "load-keepalive-chunked" } else { "load-keepalive-cl" }, false);
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let served = std::thread::spawn({
+                let engine = engine.clone();
+                move || serve(server, engine, Caller::Host)
+            });
+            if chunked {
+                client
+                    .write_all(b"POST /images/load?quiet=0 HTTP/1.1\r\nHost: docker\r\nContent-Type: application/x-tar\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    .unwrap();
+                write!(client, "{:x}\r\n", padded.len()).unwrap();
+                client.write_all(&padded).unwrap();
+                client.write_all(b"\r\n0\r\n\r\n").unwrap();
+            } else {
+                write!(
+                    client,
+                    "POST /images/load?quiet=0 HTTP/1.1\r\nHost: docker\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\n\r\n",
+                    padded.len()
+                )
+                .unwrap();
+                client.write_all(&padded).unwrap();
+            }
+            client.write_all(b"GET /_ping HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n").unwrap();
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).unwrap();
+            served.join().unwrap().unwrap();
+            assert_eq!(answer.matches("HTTP/1.1 200").count(), 2, "chunked={chunked}: {answer}");
+            assert!(answer.contains("Loaded image: demo:gz"), "chunked={chunked}: {answer}");
+            assert!(answer.ends_with("OK"), "chunked={chunked}: {answer}");
+            drop(engine);
+            let _ = std::fs::remove_dir_all(root);
         }
         // Formats Docker takes that Kiri doesn't yet say so, not "cksum",
         // and the client gets that answer after sending all of a big body.
@@ -8990,7 +9040,7 @@ mod tests {
                 let engine = engine.clone();
                 move || serve(server, engine, Caller::Host)
             });
-            write!(client, "POST /v1.48/images/load{query} HTTP/1.1\r\nHost: docker\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+            write!(client, "POST /v1.48/images/load{query} HTTP/1.1\r\nHost: docker\r\nConnection: close\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
             client.write_all(body).unwrap();
             let mut answer = String::new();
             client.read_to_string(&mut answer).unwrap();

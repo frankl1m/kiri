@@ -149,6 +149,9 @@ api-too-old-status	#612	an API version older than 1.24 was not a 400
 api-min-served	#612	the oldest supported API version must still be served
 api-newer-served	#612	an API version newer than the engine's must still be served
 cp-proc-by-link	#612	docker cp walked into the kernel's /proc through a link to /
+crates/kiri/src/ui/linux_activation.rs::second_launch_forwards_options_to_the_one_window_and_release_hands_over	#1323	each Linux `kiri ui` launch in a session opened another window and registered a second tray icon instead of showing the first window with its --start/--view
+crates/kiri/src/ui/linux_activation.rs::live_owner_that_refuses_a_launch_keeps_the_one_window	#1323	a later Linux `kiri ui` whose launch the open window did not answer opened a second window and tray icon
+crates/kiri/src/ui/gtk.rs::fontconfig_replacement_replays_acknowledged_launch_flags	#1323	a `--start`/`--view` handed to a Linux window stalled in fontconfig was lost when the watchdog restarted it
 cp-sys-by-link	#612	docker cp walked into the kernel's /sys through a link to /
 cp-link-still-copies	#612	the /proc and /sys fix must still copy through links
 cp-tar-mode	#612	docker cp archives put file type bits in the mode field
@@ -511,6 +514,7 @@ load-legacy-rootfs-and-layer-reuse	#1064	docker load rejected legacy uppercase R
 crates/kiri-image/src/archive.rs::loads_legacy_uppercase_rootfs_without_type_and_preserves_config_digest	#1064	archive::load failed on legacy RootFS configs and zero-byte layer placeholders, and archive fixture directories used colons invalid on Windows (#1035)
 crates/kiri/src/machine.rs::local_image_skips_pull_and_creates_container_immediately	#935	kiri machine create always pulled --image instead of probing local images first, and --systemd machines mounted /tmp and /run with noexec
 crates/kiri/src/daemon/localtime.rs::repairs_empty_localtime_directory_into_valid_tzif2_file	#938	Kiri WSL lacked /etc/localtime so `-v /etc/localtime:/etc/localtime:ro` created an empty directory there, breaking timezone bind mounts until self-healed and guarded against directory creation
+crates/kiri/src/daemon/api.rs::image_load_takes_gzip_archives	#1478	POST /images/load closed the connection without draining trailing tar padding instead of keeping the HTTP/1.1 connection alive, causing EOF failures in Buildpacks / Spring Boot build-image exports
 crates/kiri-init/src/linux/localtime.rs::repairs_empty_dir_and_refuses_non_empty_dir	#938	kiri-init on WSL did not self-heal a missing or empty-directory /etc/localtime on startup and parse_mounts could create a directory at /etc/localtime or /etc/timezone
 crates/kiri/src/daemon/localtime.rs::kiri_linux_script_populates_zoneinfo_and_valid_utc_tzif2	#938	Kiri Linux WSL rootfs omitted /usr/share/zoneinfo, /etc/localtime and /etc/timezone, preventing WSL 2 Windows-to-Linux timezone sync and leaving /etc/localtime missing on fresh installs
 crates/kiri-init/src/linux/dns.rs::ipv4_only_server_answers_external_aaaa_with_nodata_while_ipv6_forwards	#932	IPv4-only container networks forwarded external AAAA queries returning unreachable IPv6 addresses, and enterprise macOS packet-tunnel / RTF_IFSCOPE VPNs bypassed host egress relay causing TLS handshake timeouts

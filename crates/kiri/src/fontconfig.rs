@@ -345,8 +345,9 @@ pub fn watchdog_target_env() -> Option<CacheScan> {
 
 /// Records the bypass stamp and spawns a replacement `kiri-window` running
 /// with an isolated `XDG_CACHE_HOME` and the original stderr descriptor.
+/// `extra` follows the original arguments (launches handed over meanwhile).
 #[cfg(all(target_os = "linux", feature = "window"))]
-pub fn record_bypass_and_spawn(scan: &CacheScan) -> io::Result<()> {
+pub fn record_bypass_and_spawn(scan: &CacheScan, extra: &[std::ffi::OsString]) -> io::Result<()> {
     use std::process::Stdio;
     let sd = crate::diag::state_dir().ok_or_else(|| io::Error::other("HOME is not set"))?;
     let isolated = record_bypass(&sd, scan)?;
@@ -360,7 +361,7 @@ pub fn record_bypass_and_spawn(scan: &CacheScan) -> io::Result<()> {
     let exe = std::env::current_exe()?;
     let orig = std::env::var_os("XDG_CACHE_HOME");
     let mut cmd = Command::new(exe);
-    cmd.args(std::env::args_os().skip(1)).stdin(Stdio::null());
+    cmd.args(std::env::args_os().skip(1)).args(extra).stdin(Stdio::null());
     if let Some(stderr) = crate::diag::dup_original_stderr() {
         cmd.stderr(Stdio::from(stderr));
     }
