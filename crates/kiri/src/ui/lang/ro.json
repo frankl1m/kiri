@@ -1321,7 +1321,6 @@
   "What to import": "Ce să imporți",
   "What's new": "Noutăți",
   "What's new in Kiri {version}": "Noutăți în Kiri {version}",
-  "What's new in {version}": "Noutăți în {version}",
   "When part of Kiri crashes, the stack trace and the last 200 log lines before it go to Kiri Cloud, with Kiri's and the system's versions, the computer's model and a random ID for this install. Never your Kiri Cloud account, and nothing from inside your containers. Your home folder, image and container names, tokens and passwords are taken out.": "Când o parte din Kiri se blochează, stack trace-ul și ultimele 200 de linii de jurnal dinaintea blocării ajung în Kiri Cloud, împreună cu versiunile Kiri și ale sistemului, modelul computerului și un ID aleatoriu pentru această instalare. Niciodată contul tău Kiri Cloud și nimic din interiorul containerelor. Dosarul personal, numele imaginilor și ale containerelor, tokenurile și parolele sunt eliminate.",
   "When the pod restarts, it gets a new name and the link ends.": "Când pod-ul repornește, primește un nume nou și linkul se încheie.",
   "Where should your containers run?": "Unde să ruleze containerele?",

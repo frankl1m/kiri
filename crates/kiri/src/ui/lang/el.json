@@ -1321,7 +1321,6 @@
   "What to import": "Τι θα εισαχθεί",
   "What's new": "Τι νέο υπάρχει",
   "What's new in Kiri {version}": "Τι νέο υπάρχει στο Kiri {version}",
-  "What's new in {version}": "Τι νέο υπάρχει στην {version}",
   "When part of Kiri crashes, the stack trace and the last 200 log lines before it go to Kiri Cloud, with Kiri's and the system's versions, the computer's model and a random ID for this install. Never your Kiri Cloud account, and nothing from inside your containers. Your home folder, image and container names, tokens and passwords are taken out.": "Όταν ένα μέρος του Kiri καταρρέει, το stack trace και οι τελευταίες 200 γραμμές καταγραφής πριν από αυτό πηγαίνουν στο Kiri Cloud, μαζί με τις εκδόσεις του Kiri και του συστήματος, το μοντέλο του υπολογιστή και ένα τυχαίο ID για αυτή την εγκατάσταση. Ποτέ ο λογαριασμός σας στο Kiri Cloud και τίποτα από το εσωτερικό των κοντέινερ σας. Ο φάκελος χρήστη, τα ονόματα εικόνων και κοντέινερ, τα διακριτικά και οι κωδικοί αφαιρούνται.",
   "When the pod restarts, it gets a new name and the link ends.": "Όταν το pod επανεκκινείται, παίρνει νέο όνομα και ο σύνδεσμος λήγει.",
   "Where should your containers run?": "Πού θέλετε να εκτελούνται τα κοντέινερ σας;",

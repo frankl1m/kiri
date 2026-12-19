@@ -1321,7 +1321,6 @@
   "What to import": "Co importować",
   "What's new": "Nowości",
   "What's new in Kiri {version}": "Nowości w Kiri {version}",
-  "What's new in {version}": "Nowości w {version}",
   "When part of Kiri crashes, the stack trace and the last 200 log lines before it go to Kiri Cloud, with Kiri's and the system's versions, the computer's model and a random ID for this install. Never your Kiri Cloud account, and nothing from inside your containers. Your home folder, image and container names, tokens and passwords are taken out.": "Gdy część Kiri ulegnie awarii, stos wywołań i ostatnie 200 wierszy logu przed nią trafiają do Kiri Cloud, razem z wersją Kiri i systemu, modelem komputera i losowym ID tej instalacji. Nigdy konto Kiri Cloud i nic z wnętrza kontenerów. Folder domowy, nazwy obrazów i kontenerów, tokeny i hasła są usuwane.",
   "When the pod restarts, it gets a new name and the link ends.": "Po restarcie pod dostaje nową nazwę i link wygasa.",
   "Where should your containers run?": "Gdzie mają działać kontenery?",

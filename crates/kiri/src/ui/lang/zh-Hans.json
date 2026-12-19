@@ -1321,7 +1321,6 @@
   "What to import": "要导入的内容",
   "What's new": "新功能",
   "What's new in Kiri {version}": "Kiri {version} 新功能",
-  "What's new in {version}": "{version} 新功能",
   "When part of Kiri crashes, the stack trace and the last 200 log lines before it go to Kiri Cloud, with Kiri's and the system's versions, the computer's model and a random ID for this install. Never your Kiri Cloud account, and nothing from inside your containers. Your home folder, image and container names, tokens and passwords are taken out.": "Kiri 的某个部分崩溃时，堆栈跟踪和崩溃前最后 200 行日志会发送到 Kiri Cloud，同时附上 Kiri 和系统的版本、电脑型号以及此安装的随机 ID。绝不包含你的 Kiri Cloud 账户，也不包含容器内的任何内容。主目录、镜像和容器名称、令牌和密码都会被去除。",
   "When the pod restarts, it gets a new name and the link ends.": "Pod 重启后会得到新名称，链接随之失效。",
   "Where should your containers run?": "容器要在哪里运行？",

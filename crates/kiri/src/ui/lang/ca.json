@@ -1321,7 +1321,6 @@
   "What to import": "Què vols importar",
   "What's new": "Novetats",
   "What's new in Kiri {version}": "Novetats de Kiri {version}",
-  "What's new in {version}": "Novetats de la {version}",
   "When part of Kiri crashes, the stack trace and the last 200 log lines before it go to Kiri Cloud, with Kiri's and the system's versions, the computer's model and a random ID for this install. Never your Kiri Cloud account, and nothing from inside your containers. Your home folder, image and container names, tokens and passwords are taken out.": "Quan una part de Kiri falla, la traça de la pila i les últimes 200 línies del registre d'abans s'envien a Kiri Cloud, amb les versions de Kiri i del sistema, el model de l'ordinador i un ID aleatori per a aquesta instal·lació. Mai el teu compte de Kiri Cloud, ni res de dins dels contenidors. La carpeta personal, els noms d'imatges i contenidors, els testimonis i les contrasenyes s'eliminen.",
   "When the pod restarts, it gets a new name and the link ends.": "Quan el pod es reinicia, rep un nom nou i l'enllaç s'acaba.",
   "Where should your containers run?": "On s'han d'executar els contenidors?",
