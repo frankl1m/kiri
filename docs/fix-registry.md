@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1499 Published ports: survive a burst of connections through the VM's relay (unreleased)
+- Fixes: no issue (with 600 requests at once on an Intel Mac whose NAT network was unreachable, about 39% failed on 0.3.3: the guest agent kept the kernel's limit of 1024 open files at two for each connection, its vsock queue held 128, and one refused dial set `NO_FRAMED_RELAY` for good. 1024 connections could also use up the 2048 threads a Mac may allow a process, leaving none for the engine's API. Also here: an image build session ends alone when out of threads, the containerd bridge listens for pipe dials before its hello, and unit tests that failed on Intel or busy Macs)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/ports.rs::a_busy_vm_is_dialled_again_and_never_taken_for_an_older_one`, `crates/kiri-init/src/linux/hostopts.rs::the_agent_may_open_files_for_every_relayed_connection`, `crates/kiri/src/daemon/ports.rs::out_of_threads_closes_the_connection_and_frees_its_permit`, `crates/kiri/src/daemon/grpc.rs::out_of_threads_ends_only_that_session`, `crates/kiri/src/bridge.rs::dialling_a_pipe`
+
 ### #1485 BuildKit: set `[worker.oci]` `networkMode = "bridge"` in `buildkitd.toml` (unreleased)
 - Fixes: #1479 (`buildkitd.toml` omitted `networkMode = "bridge"` under `[worker.oci]`, so BuildKit's default `auto` mode fell back to the host network namespace when CNI was not configured and let parallel Docker build `RUN` steps share a network namespace and collide on bound ports. `crates/kiri/src/daemon/builder.rs` now writes `networkMode = "bridge"` under `[worker.oci]` when the builder starts)
 - Caused: none known
