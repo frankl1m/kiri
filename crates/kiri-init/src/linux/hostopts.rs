@@ -671,8 +671,16 @@ pub fn apply_sysctls(pid: libc::pid_t, netns: Option<&fs::File>, sysctls: &[Sysc
 /// processes in the whole VM, never root's; what holds a fork bomb back is
 /// a container's pids limit (`--pids-limit`), unset by default as with
 /// Docker.
+///
+/// Open files, as many as a container gets: the kernel gives PID 1 1024, and
+/// each connection to a published port holds two, so some 500 at once used
+/// them up and the rest were closed unanswered.
 pub fn agent_rlimits() -> Vec<(u32, u64, u64)> {
-    vec![(libc::RLIMIT_NPROC as u32, u64::MAX, u64::MAX), (libc::RLIMIT_CORE as u32, u64::MAX, u64::MAX)]
+    vec![
+        (libc::RLIMIT_NPROC as u32, u64::MAX, u64::MAX),
+        (libc::RLIMIT_CORE as u32, u64::MAX, u64::MAX),
+        (libc::RLIMIT_NOFILE as u32, 1_048_576, 1_048_576),
+    ]
 }
 
 /// Sets the resource limits in the child, before it drops capabilities
@@ -794,7 +802,13 @@ mod tests {
         // PID 1 a process limit from the memory (32142 in an 8 GiB VM) and a
         // soft core size of 0.
         const INF: u64 = u64::MAX;
-        assert_eq!(agent_rlimits(), [(libc::RLIMIT_NPROC as u32, INF, INF), (libc::RLIMIT_CORE as u32, INF, INF)]);
+        assert_eq!(agent_rlimits()[..2], [(libc::RLIMIT_NPROC as u32, INF, INF), (libc::RLIMIT_CORE as u32, INF, INF)]);
+    }
+
+    #[test]
+    fn the_agent_may_open_files_for_every_relayed_connection() {
+        let (_, soft, _) = agent_rlimits().into_iter().find(|l| l.0 == libc::RLIMIT_NOFILE as u32).expect("a limit on open files");
+        assert!(soft >= 2 * 1024 + 1024, "{soft}: two for each of 1024 connections, and the agent's own");
     }
 
     #[test]

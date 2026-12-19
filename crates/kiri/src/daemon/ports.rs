@@ -37,6 +37,10 @@ const UDP_RELAY_PORT: u32 = 1029;
 /// sometimes drops; agents before it have only `RELAY_PORT`.
 const RELAY_FRAMED_PORT: u32 = 1030;
 static NO_FRAMED_RELAY: AtomicBool = AtomicBool::new(false);
+static FRAMED_RELAY_SEEN: AtomicBool = AtomicBool::new(false);
+/// The VM also refuses a dial when a burst fills its queue: the waits before
+/// trying again. Nothing has been sent by then, so nothing is sent twice.
+const REFUSED_WAITS: [Duration; 5] = [Duration::from_millis(5), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(40), Duration::from_millis(80)];
 /// A UDP client quiet this long has its session closed, as conntrack does.
 const UDP_IDLE: Duration = Duration::from_secs(60);
 /// Port-53 DNS queries churn many short-lived client ports, so reap faster
@@ -52,7 +56,9 @@ const TCP_STALL: Duration = Duration::from_secs(300);
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const KEEPALIVE_PROBES: libc::c_int = 9;
-const MAX_TCP_SESSIONS: usize = 1024;
+/// Each takes two threads, and a Mac may allow a process no more than 2048
+/// (`kern.num_taskthreads`): the rest are left for the engine's API.
+const MAX_TCP_SESSIONS: usize = if cfg!(target_os = "macos") { 896 } else { 1024 };
 static TCP_SESSIONS: AtomicUsize = AtomicUsize::new(0);
 /// Connections from other machines (a port published on 0.0.0.0 is open
 /// to the LAN): each may hold this many at once, and all of them together
@@ -348,6 +354,17 @@ impl Throttled {
 
 static NO_PERMIT: Throttled = Throttled::new();
 static RELAY_FAILED: Throttled = Throttled::new();
+static NO_THREAD: Throttled = Throttled::new();
+
+/// Runs one connection on its own thread. Out of threads, `f` is dropped,
+/// which closes that connection and frees its permit; this says why.
+fn spawn_relay(name: &str, f: impl FnOnce() + Send + 'static) {
+    if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(f)
+        && let Some(skipped) = NO_THREAD.due(Instant::now())
+    {
+        crate::diag::warn!("a connection was closed: no thread could be started for it", relay = name, error = e, also_closed = skipped);
+    }
+}
 
 /// A connection turned away at a session limit is closed at once; this
 /// says why, since the client sees only a reset. `open` is the count the
@@ -1922,7 +1939,7 @@ fn accept_loop(listener: &TcpListener, wake: &OwnedFd, vm: &Arc<VmLink>, ip: [u8
                 continue;
             };
             let vm = vm.clone();
-            let _ = std::thread::Builder::new().name("kiri-conn".into()).spawn(move || {
+            spawn_relay("kiri-conn", move || {
                 // Held until the connection is done.
                 let _permit = permit;
                 if let Err(e) = relay(client, &vm, ip, port, nat) {
@@ -1945,24 +1962,44 @@ pub fn open_relay(vm: &VmLink, ip: [u8; 4], port: u16) -> io::Result<kiri_vmm::V
     Ok(guest)
 }
 
-/// `open_relay` on the agent's framed port, where it has one; true if so.
-fn open_framed_relay(vm: &VmLink, ip: [u8; 4], port: u16) -> io::Result<(kiri_vmm::VsockStream, bool)> {
-    check_open_endpoint(ip, false, &current_internal_subnets())?;
-    if !NO_FRAMED_RELAY.load(Ordering::Relaxed) {
-        match vm.connect(RELAY_FRAMED_PORT) {
+/// Dials the agent's framed port. `None` for an older agent, which has none:
+/// one that refuses every try and never took one. An agent that has taken one
+/// is only busy, and is never left for the port that can lose a reply's end.
+fn dial_framed<T>(seen: &AtomicBool, none: &AtomicBool, mut connect: impl FnMut() -> io::Result<T>) -> io::Result<Option<T>> {
+    if none.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let mut waits = REFUSED_WAITS.iter();
+    loop {
+        match connect() {
             Ok(guest) => {
-                let mut header = [0u8; 6];
-                header[..4].copy_from_slice(&ip);
-                header[4..].copy_from_slice(&port.to_be_bytes());
-                std::fs::File::from(guest.fd.try_clone()?).write_all(&header)?;
-                return Ok((guest, true));
+                seen.store(true, Ordering::Relaxed);
+                return Ok(Some(guest));
             }
-            // An older agent: nothing listens there.
-            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => NO_FRAMED_RELAY.store(true, Ordering::Relaxed),
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => match waits.next() {
+                Some(wait) => std::thread::sleep(*wait),
+                None if seen.load(Ordering::Relaxed) => return Err(e),
+                None => {
+                    none.store(true, Ordering::Relaxed);
+                    return Ok(None);
+                }
+            },
             Err(e) => return Err(e),
         }
     }
-    Ok((open_relay(vm, ip, port)?, false))
+}
+
+/// `open_relay` on the agent's framed port, where it has one; true if so.
+fn open_framed_relay(vm: &VmLink, ip: [u8; 4], port: u16) -> io::Result<(kiri_vmm::VsockStream, bool)> {
+    check_open_endpoint(ip, false, &current_internal_subnets())?;
+    let Some(guest) = dial_framed(&FRAMED_RELAY_SEEN, &NO_FRAMED_RELAY, || vm.connect(RELAY_FRAMED_PORT))? else {
+        return Ok((open_relay(vm, ip, port)?, false));
+    };
+    let mut header = [0u8; 6];
+    header[..4].copy_from_slice(&ip);
+    header[4..].copy_from_slice(&port.to_be_bytes());
+    std::fs::File::from(guest.fd.try_clone()?).write_all(&header)?;
+    Ok((guest, true))
 }
 
 #[derive(Debug)]
@@ -2280,7 +2317,7 @@ pub fn serve_host_bound(stream: kiri_vmm::VsockStream) {
         drop(stream);
         return;
     };
-    let _ = std::thread::Builder::new().name("kiri-host-bound".into()).spawn(move || {
+    spawn_relay("kiri-host-bound", move || {
         let _permit = permit;
         let _ = host_bound(stream);
     });
@@ -2451,7 +2488,7 @@ pub fn serve_egress(stream: kiri_vmm::VsockStream) {
         drop(stream);
         return;
     };
-    let _ = std::thread::Builder::new().name("kiri-egress".into()).spawn(move || {
+    spawn_relay("kiri-egress", move || {
         let _permit = permit;
         let _ = egress(stream);
     });
@@ -3891,7 +3928,7 @@ pub fn serve_ssh_agent(stream: kiri_vmm::VsockStream) {
         drop(stream);
         return;
     };
-    let _ = std::thread::Builder::new().name("kiri-ssh-agent".into()).spawn(move || {
+    spawn_relay("kiri-ssh-agent", move || {
         let _permit = permit;
         let guest_fd = stream.fd.as_raw_fd();
         if let Some(agent) = ssh_auth_sock_candidates_for(true)
@@ -3916,7 +3953,7 @@ pub fn serve_engine_api(stream: kiri_vmm::VsockStream, engine: std::sync::Weak<s
         drop(stream);
         return;
     };
-    let _ = std::thread::Builder::new().name("kiri-engine-api".into()).spawn(move || {
+    spawn_relay("kiri-engine-api", move || {
         let _permit = permit;
         // Served here rather than through the daemon's socket, so the API
         // knows these requests are a container's (caller.rs).
@@ -6452,6 +6489,52 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         assert_eq!(parse_macos_routes_with_tunnels(&[], |_| None, &[sub]), vec![([100, 64, 0, 0], 10)]);
     }
 
+    /// Runs again in a process of its own whose threads ask for a stack no
+    /// machine has, so every one fails to start, as when out of threads.
+    #[test]
+    fn out_of_threads_closes_the_connection_and_frees_its_permit() {
+        use std::io::Read as _;
+        if std::env::var_os("KIRI_TEST_NO_THREADS").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "daemon::ports::tests::out_of_threads_closes_the_connection_and_frees_its_permit", "--test-threads=1"])
+                .env("KIRI_TEST_NO_THREADS", "1")
+                .env("RUST_MIN_STACK", (1u64 << 60).to_string())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"), "the test did not run again");
+            return;
+        }
+        assert!(std::thread::Builder::new().spawn(|| ()).is_err(), "threads still start");
+        let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        ours.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let permit = tcp_permit(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)).unwrap();
+        super::spawn_relay("kiri-test", move || drop((theirs, permit)));
+        assert_eq!(ours.read(&mut [0u8; 1]).unwrap(), 0, "the connection is closed");
+        assert_eq!(TCP_SESSIONS.load(std::sync::atomic::Ordering::SeqCst), 0, "its permit is freed");
+    }
+
+    #[test]
+    fn a_busy_vm_is_dialled_again_and_never_taken_for_an_older_one() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let refused = || std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        // Refused twice in a burst, then taken.
+        let (seen, none, mut tries) = (AtomicBool::new(false), AtomicBool::new(false), 0);
+        let got = super::dial_framed(&seen, &none, || {
+            tries += 1;
+            if tries < 3 { Err(refused()) } else { Ok(tries) }
+        });
+        assert_eq!(got.unwrap(), Some(3));
+        // Refused every time later: that connection fails, the next is framed.
+        assert_eq!(super::dial_framed::<()>(&seen, &none, || Err(refused())).unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
+        assert!(!none.load(Ordering::Relaxed));
+        assert_eq!(super::dial_framed(&seen, &none, || Ok(1)).unwrap(), Some(1));
+        // An agent that never took one is an older one, and isn't asked again.
+        let seen = AtomicBool::new(false);
+        assert_eq!(super::dial_framed::<()>(&seen, &none, || Err(refused())).unwrap(), None);
+        assert_eq!(super::dial_framed::<()>(&seen, &none, || panic!("asked again")).unwrap(), None);
+    }
+
     fn open_fd_count_for_test() -> usize {
         #[cfg(target_os = "macos")]
         let dir = "/dev/fd";
@@ -6630,7 +6713,7 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
             assert_eq!(Sha256::digest(&got_down), down_want);
         }
 
-        // 5. Burst of 64 host-closes-first connections returns open fd count to baseline.
+        // 5. 64 host-closes-first connections, in bursts of 8, return open fd count to baseline.
         {
             let srv = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = srv.local_addr().unwrap().port();
