@@ -1966,7 +1966,8 @@ pub fn open_relay(vm: &VmLink, ip: [u8; 4], port: u16) -> io::Result<kiri_vmm::V
 /// one that refuses every try and never took one. An agent that has taken one
 /// is only busy, and is never left for the port that can lose a reply's end.
 fn dial_framed<T>(seen: &AtomicBool, none: &AtomicBool, mut connect: impl FnMut() -> io::Result<T>) -> io::Result<Option<T>> {
-    if none.load(Ordering::Relaxed) {
+    // `seen` wins: in a first burst, one dial can give up just before another is taken.
+    if none.load(Ordering::Relaxed) && !seen.load(Ordering::Relaxed) {
         return Ok(None);
     }
     let mut waits = REFUSED_WAITS.iter();
@@ -6533,6 +6534,9 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         let seen = AtomicBool::new(false);
         assert_eq!(super::dial_framed::<()>(&seen, &none, || Err(refused())).unwrap(), None);
         assert_eq!(super::dial_framed::<()>(&seen, &none, || panic!("asked again")).unwrap(), None);
+        // Unless one dialling beside it was taken just after: the agent was busy.
+        seen.store(true, Ordering::Relaxed);
+        assert_eq!(super::dial_framed(&seen, &none, || Ok(1)).unwrap(), Some(1));
     }
 
     fn open_fd_count_for_test() -> usize {
