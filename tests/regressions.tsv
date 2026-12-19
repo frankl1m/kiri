@@ -906,3 +906,5 @@ crates/kiri/src/daemon/daemon_json.rs::a_save_syncs_the_file_to_disk	#1498	daemo
 crates/kiri/src/bridge.rs::dialling_a_pipe	#1365	The containerd bridge said it was ready before it took pipe dials, so one made at once was refused
 crates/kiri/src/daemon/ports.rs::out_of_threads_closes_the_connection_and_frees_its_permit	#1490	A published port, or a container reaching the host, closes one connection when no thread can start for it, and frees its place
 crates/kiri/src/daemon/grpc.rs::out_of_threads_ends_only_that_session	#1490	An image build session ended the engine when no thread could start for it
+crates/kiri/src/daemon/ports.rs::a_busy_vm_is_dialled_again_and_never_taken_for_an_older_one	#1499	One dial the VM refused in a burst closed that connection and moved every later one to the port that can lose a reply's end
+crates/kiri-init/src/linux/hostopts.rs::the_agent_may_open_files_for_every_relayed_connection	#1499	Some 500 connections at once to published ports used up the VM agent's 1024 open files, and the rest were closed unanswered
