@@ -4433,12 +4433,6 @@ function finishExec(e) {
     output = output.slice(0, at).replace(/\n$/, "");
     setPrompt();
   }
-  const c = ui.detail.term.completing;
-  if (c?.path === e.cmd) {
-    ui.detail.term.completing = null;
-    if (e.code === 0) finishComplete(c, output);
-    return;
-  }
   const out = $("term-out") ?? termEl.querySelector("#term-out");
   const block = [...out.querySelectorAll("[data-pending]")].find((b) => b.dataset.pending === e.cmd);
   // The opening probe has no block of its own.
