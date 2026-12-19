@@ -3327,7 +3327,7 @@ impl Engine {
             on_keeper_closed: Mutex::new(None),
         });
         let _ = engine.me.set(Arc::downgrade(&engine));
-        engine.plugins.set_bridge(Arc::new(crate::plugins::api::DaemonBridge(Arc::clone(&engine))));
+        engine.plugins.set_bridge(Arc::new(crate::plugins::api::DaemonBridge(Arc::downgrade(&engine))));
         engine.start_syncer();
         engine.load()?;
         *engine.retained_layers_known.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -14055,6 +14055,22 @@ mod start_wait_tests {
         let id = engine.create(Some(name.into()), spec, &image).unwrap();
         engine.lock().containers.get_mut(&id).unwrap().status = Status::Running;
         (engine, id, dir)
+    }
+
+    /// Nothing the engine owns may hold it: each one kept alive keeps its
+    /// background threads, and a test run of hundreds ran macOS out of them.
+    #[test]
+    fn a_dropped_engine_is_freed() {
+        let (engine, _, dir) = engine("freed");
+        let weak = Arc::downgrade(&engine);
+        drop(engine);
+        // A background thread may hold it for a moment.
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while weak.strong_count() > 0 && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(weak.strong_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A task's container is found again after its start by its task key

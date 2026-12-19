@@ -6605,27 +6605,33 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
             });
 
             let fd_before = open_fd_count_for_test();
-            let mut handles = Vec::with_capacity(64);
-            for _ in 0..64 {
-                handles.push(std::thread::spawn(move || {
-                    let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
-                    let relay = std::thread::spawn(move || {
-                        super::host_bound_fd(guest_server.as_raw_fd(), |_| false, true, |_| false).unwrap();
-                        super::shutdown_fd(guest_server.as_raw_fd(), libc::SHUT_RDWR);
-                        drop(guest_server);
-                    });
-                    let mut hdr = [127, 0, 0, 1, 0, 0];
-                    hdr[4..].copy_from_slice(&port.to_be_bytes());
-                    guest_client.write_all(&hdr).unwrap();
-                    guest_client.write_all(b"hi\n").unwrap();
-                    relay.join().unwrap();
-                    let mut out = String::new();
-                    guest_client.read_to_string(&mut out).unwrap();
-                    assert_eq!(out, "done\n");
-                }));
-            }
-            for h in handles {
-                h.join().unwrap();
+            // Run the 64 concurrent relays in 8 waves of 8 (16 threads peak instead
+            // of 128) so parallel `cargo test` runs on macOS CI runners do not hit
+            // per-user thread limits (EAGAIN / WouldBlock) while still exercising
+            // 64 total host-closes-first relays before checking fd growth.
+            for _ in 0..8 {
+                let mut handles = Vec::with_capacity(8);
+                for _ in 0..8 {
+                    handles.push(std::thread::spawn(move || {
+                        let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
+                        let relay = std::thread::spawn(move || {
+                            super::host_bound_fd(guest_server.as_raw_fd(), |_| false, true, |_| false).unwrap();
+                            super::shutdown_fd(guest_server.as_raw_fd(), libc::SHUT_RDWR);
+                            drop(guest_server);
+                        });
+                        let mut hdr = [127, 0, 0, 1, 0, 0];
+                        hdr[4..].copy_from_slice(&port.to_be_bytes());
+                        guest_client.write_all(&hdr).unwrap();
+                        guest_client.write_all(b"hi\n").unwrap();
+                        relay.join().unwrap();
+                        let mut out = String::new();
+                        guest_client.read_to_string(&mut out).unwrap();
+                        assert_eq!(out, "done\n");
+                    }));
+                }
+                for h in handles {
+                    h.join().unwrap();
+                }
             }
             srv_t.join().unwrap();
             let mut fd_after = open_fd_count_for_test();
