@@ -100,6 +100,7 @@ fn leave(procs: &mut HashMap<libc::pid_t, Proc>, host_process: bool) {
         }
     }
     super::rmtree::stop_trash_reaper();
+    super::layers::stop_measuring();
 }
 
 fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::DaemonExe>, procs: &mut HashMap<libc::pid_t, Proc>) -> io::Result<()> {
@@ -1646,6 +1647,7 @@ fn reap(procs: &mut HashMap<libc::pid_t, Proc>) {
         super::copy::exited(pid);
         super::relay::exited(pid);
         super::rmtree::exited(pid);
+        super::layers::measurer_exited(pid);
         if let Some(p) = procs.get_mut(&pid) {
             // A build step's ssh agent relays last as long as its process.
             super::stepssh::forget(&p.run.id);

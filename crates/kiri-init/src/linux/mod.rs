@@ -1227,6 +1227,7 @@ fn meminfo() -> (u64, u64) {
 fn power_off() -> ! {
     if std::process::id() == 1 && !transport::is_host_process() {
         rmtree::stop_trash_reaper();
+        layers::stop_measuring();
         // Reap any remaining children (`kiri-trim`, stopped container helpers),
         // release PID 1's `/var/lib/kiri/layers` cwd, disable swap, and unmount
         // `/var/lib/kiri` cleanly so ext4 records `EXT4_VALID_FS` (#1118).
