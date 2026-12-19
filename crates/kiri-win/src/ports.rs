@@ -212,7 +212,9 @@ fn wake_connect_addr(bound: SocketAddr) -> SocketAddr {
     }
 }
 
-type TcpConnMap = Mutex<HashMap<u64, (TcpStream, Option<TcpStream>)>>;
+/// Each connection's two sockets: shared, never `try_clone`d, because on Windows `shutdown` on a
+/// duplicate of a socket from `connect_timeout` can fail with `WSAENOTCONN`, losing the end of stream.
+type TcpConnMap = Mutex<HashMap<u64, (Arc<TcpStream>, Option<Arc<TcpStream>>)>>;
 
 pub struct TcpForwarder {
     #[cfg_attr(not(test), allow(dead_code))]
@@ -257,7 +259,7 @@ impl TcpForwarder {
 
     fn stop_inner(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        let active: Vec<(TcpStream, Option<TcpStream>)> = self
+        let active: Vec<(Arc<TcpStream>, Option<Arc<TcpStream>>)> = self
             .conns
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -364,10 +366,7 @@ fn tcp_accept_loop(
         }
         let _ = client.set_nonblocking(false);
         enable_tcp_keepalive(&client);
-        let Ok(client_ctrl) = client.try_clone() else {
-            let _ = client.shutdown(Shutdown::Both);
-            continue;
-        };
+        let client = Arc::new(client);
         let id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
         {
             let mut active = conns.lock().unwrap_or_else(PoisonError::into_inner);
@@ -375,7 +374,7 @@ fn tcp_accept_loop(
                 let _ = client.shutdown(Shutdown::Both);
                 continue;
             }
-            active.insert(id, (client_ctrl, None));
+            active.insert(id, (client.clone(), None));
         }
         let guard = TcpConnGuard { id, conns: conns.clone() };
         let stop_conn = stop.clone();
@@ -394,14 +393,14 @@ fn tcp_accept_loop(
 }
 
 fn relay_tcp_conn(
-    client: TcpStream,
+    client: Arc<TcpStream>,
     target_addr: SocketAddr,
     id: u64,
     stop: &AtomicBool,
     conns: &TcpConnMap,
 ) -> io::Result<()> {
     let backend = match TcpStream::connect_timeout(&target_addr, TCP_CONNECT_TIMEOUT) {
-        Ok(b) => b,
+        Ok(b) => Arc::new(b),
         Err(e) => {
             let _ = client.shutdown(Shutdown::Both);
             return Err(e);
@@ -410,7 +409,7 @@ fn relay_tcp_conn(
     enable_tcp_keepalive(&backend);
     let _ = client.set_nodelay(true);
     let _ = backend.set_nodelay(true);
-    if let Ok(backend_ctrl) = backend.try_clone() {
+    {
         let mut active = conns.lock().unwrap_or_else(PoisonError::into_inner);
         if stop.load(Ordering::SeqCst) {
             let _ = client.shutdown(Shutdown::Both);
@@ -418,36 +417,33 @@ fn relay_tcp_conn(
             return Ok(());
         }
         if let Some(entry) = active.get_mut(&id) {
-            entry.1 = Some(backend_ctrl);
+            entry.1 = Some(backend.clone());
         } else {
             let _ = client.shutdown(Shutdown::Both);
             let _ = backend.shutdown(Shutdown::Both);
             return Ok(());
         }
     }
-    let mut client_read = client.try_clone()?;
-    let mut backend_write = backend.try_clone()?;
+    let (client_read, backend_write) = (client.clone(), backend.clone());
     let up = std::thread::Builder::new().name("kiri-win-tcp-up".into()).spawn(move || {
-        let how = if copy_stream(&mut client_read, &mut backend_write).is_ok() {
+        let how = if copy_stream(&client_read, &backend_write).is_ok() {
             Shutdown::Write
         } else {
             Shutdown::Both
         };
         let _ = backend_write.shutdown(how);
     })?;
-    let mut backend_read = backend;
-    let mut client_write = client;
-    let how = if copy_stream(&mut backend_read, &mut client_write).is_ok() {
+    let how = if copy_stream(&backend, &client).is_ok() {
         Shutdown::Write
     } else {
         Shutdown::Both
     };
-    let _ = client_write.shutdown(how);
+    let _ = client.shutdown(how);
     let _ = up.join();
     Ok(())
 }
 
-fn copy_stream(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
+fn copy_stream(mut from: &TcpStream, mut to: &TcpStream) -> io::Result<()> {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = from.read(&mut buf)?;
@@ -1358,6 +1354,44 @@ mod tests {
         // Port is immediately free to bind again after stop().
         let rebound = TcpListener::bind(fwd_addr);
         assert!(rebound.is_ok(), "port should be released after TcpForwarder::stop()");
+    }
+
+    #[test]
+    fn tcp_forwarder_passes_on_every_end_of_stream() {
+        const CONNS: usize = 8;
+        const ROUNDS: usize = 40;
+        let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        // Echoes as it reads, and closes only when the client's end of stream arrives.
+        std::thread::spawn(move || {
+            for s in backend.incoming() {
+                let Ok(s) = s else { break };
+                std::thread::spawn(move || {
+                    let _ = copy_stream(&s, &s);
+                });
+            }
+        });
+        let fwd = TcpForwarder::start("127.0.0.1:0".parse().unwrap(), backend_addr).unwrap();
+        let fwd_addr = fwd.local_addr();
+        let sent = vec![7u8; 100 * 1024];
+        for round in 0..ROUNDS {
+            std::thread::scope(|s| {
+                for _ in 0..CONNS {
+                    s.spawn(|| {
+                        let mut client = TcpStream::connect(fwd_addr).unwrap();
+                        client.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+                        client.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+                        client.write_all(&sent).unwrap();
+                        client.shutdown(Shutdown::Write).unwrap();
+                        let mut got = Vec::new();
+                        let end = client.read_to_end(&mut got);
+                        assert!(end.is_ok(), "round {round}: no end of stream after {} bytes: {end:?}", got.len());
+                        assert_eq!(got, sent);
+                    });
+                }
+            });
+        }
+        fwd.stop();
     }
 
     #[test]

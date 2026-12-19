@@ -5877,8 +5877,9 @@ fn exec_start(req: &Request, engine: &Arc<Engine>, id: &str, w: &mut UnixStream,
         }
     };
     if detach {
-        // Nobody will read the output; let it drain on its own thread.
-        std::thread::spawn(move || for _ in rx {});
+        // Nobody will read the output; let it drain on its own thread. Out of
+        // threads, `rx` is dropped and the engine stops sending it.
+        let _ = std::thread::Builder::new().spawn(move || for _ in rx {});
         // 200 with no body, as Docker answers a detached start.
         http::empty(w, 200)?;
         return Ok(Next::KeepAlive);

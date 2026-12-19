@@ -4341,6 +4341,50 @@ function probePrompt() {
   send("exec", { id: d.id, path: d.term.probed });
 }
 
+/* Tab: no shell waits behind the prompt, so the container is asked what the word before the caret can become:
+   a command on PATH for a command's own name, a file anywhere else. A word with $ or ~, or inside quotes, is left as typed. */
+function completeTerm(input) {
+  const d = ui.detail, at = input.selectionStart;
+  if (!d || at !== input.selectionEnd) return;
+  const raw = input.value.slice(0, at).match(/(?:\\.|[^\s\\;|&<>()])*$/)[0], before = input.value.slice(0, at - raw.length);
+  const name = /(^|[;|&(])\s*$/.test(before) && !raw.includes("/");
+  // A quote still open once the closed ones are gone: the word began before its last space.
+  const open = /['"`]/.test(before.replace(/\\./g, "").replace(/'[^']*'|"[^"]*"|`[^`]*`/g, ""));
+  if (open || /['"`$~]/.test(raw.replace(/\\./g, "")) || (name && !raw)) return;
+  const word = raw.replace(/\\(.)/g, "$1");
+  // Not `wrapped`: an answer that comes late must not bring back the folder it was asked in.
+  const path = (d.term.cwd ? `cd -- ${shq(d.term.cwd)} 2>/dev/null\n` : "") + `p=${shq(word)}\n` + (name
+    ? `(IFS=:; for d in $PATH; do for f in "$d/$p"*; do if [ -f "$f" ] && [ -x "$f" ]; then printf '%s \\n' "\${f##*/}"; fi; done; done)`
+    : `for f in "$p"*; do if [ -d "$f" ]; then printf '%s/\\n' "$f"; elif [ -e "$f" ] || [ -L "$f" ]; then printf '%s \\n' "$f"; fi; done`) + "\n:";
+  const pending = d.term.completing || (d.term.completing = []);
+  pending.push({ path, word, raw, at, value: input.value });
+  send("exec", { id: d.id, path });
+}
+function finishComplete(c, output) {
+  const input = termEl.querySelector("#term-in");
+  // Typed on since: the answer is for a line that is gone.
+  if (input.value !== c.value || input.selectionStart !== c.at || input.selectionEnd !== c.at) return;
+  const found = [...new Set(output.split("\n"))].filter((f) => f.length > c.word.length && f.startsWith(c.word));
+  if (!found.length) return;
+  // Each line ends in what follows the name: a space, or a folder's slash.
+  const names = found.map((f) => f.replace(/ $/, "")), end = found.length === 1 && found[0].endsWith(" ") ? " " : "";
+  let common = names[0];
+  for (const f of names) while (!f.startsWith(common)) common = common.slice(0, -1);
+  common = common.replace(/[\uD800-\uDBFF]$/, ""); // Never half an emoji.
+  if (common.length + end.length > c.word.length) {
+    const text = common.replace(/[\s\\'"`$&|;<>()*?[\]{}!#~]/g, "\\$&") + end;
+    input.setRangeText(text, c.at - c.raw.length, c.at, "end");
+    return;
+  }
+  const block = document.createElement("div");
+  block.innerHTML = `<div class="cmd"><span class="ps1"></span><span class="typed"></span></div><div class="body"></div>`;
+  block.querySelector(".ps1").textContent = ps1(ui.detail.term, ui.detail.info);
+  block.querySelector(".typed").textContent = c.value;
+  block.querySelector(".body").textContent = names.slice(0, 200).join("\n") + (found.length > 200 ? "\n…" : "");
+  termEl.querySelector("#term-out").append(block);
+  scrollTermToPrompt();
+}
+
 function runCommand(cmd) {
   const d = ui.detail, out = $("term-out") ?? termEl.querySelector("#term-out");
   termHistories.set(d.id, d.term.history);
@@ -4375,8 +4419,15 @@ function streamExec(e) {
 }
 
 function finishExec(e) {
-  // Split off what the shell reported (user, host, directory) and keep it for the prompt.
   let output = e.output.replace(/\r\n/g, "\n");
+  const pending = ui.detail.term.completing;
+  const idx = Array.isArray(pending) ? pending.findIndex((c) => c.path === e.cmd) : -1;
+  if (idx >= 0) {
+    const [c] = pending.splice(idx, 1);
+    if (e.code === 0) finishComplete(c, output);
+    return;
+  }
+  // Split off what the shell reported (user, host, directory) and keep it for the prompt.
   const at = output.lastIndexOf(PS1_MARK);
   if (at >= 0) {
     const [user, host, cwd] = output.slice(at + 1).split("\x1f");
@@ -4417,6 +4468,7 @@ termEl.querySelector("#term-in").addEventListener("input", scrollTermToPrompt);
 termEl.querySelector("#term-in").addEventListener("keydown", (ev) => {
   if (ev.key === "Tab" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
     ev.preventDefault();
+    if (!ev.shiftKey && !ev.repeat) completeTerm(ev.target);
     return;
   }
   if (ev.key === "Escape" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
