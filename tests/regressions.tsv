@@ -248,6 +248,8 @@ user-boundaries	#664	a numeric user not in /etc/passwd did not get group 0
 ncpu-engine-cpus	#659	on a Linux host docker info's NCPU was the Mac VM's default of 2, not the CPUs the engine may run on
 ncpu-affinity	#659	an engine under a three-CPU affinity mask must say NCPU 3 (the old count said 2)
 auth-null-fields	#654	POST /auth with JSON null fields (docker-java) was refused as invalid JSON
+crates/kiri/src/dockerctx.rs::docker_desktop_is_found_for_all_users_or_one	#1471	a Docker Desktop installed for one user was not found, so Kiri switched the docker context from desktop-linux to kiri
+crates/kiri-win/src/serve.rs::engine_detection_requires_program_files_and_trusted_owner	#1471	Kiri did not know a Docker Desktop installed for one user, kept docker_engine, and Docker Desktop crashed at startup
 auth-null-fields-wrong	#654	a wrong password with null fields must still say incorrect username or password
 pull-auth-null-fields	#654	X-Registry-Auth with JSON null fields (Testcontainers) was dropped, so a private pull went anonymous and got 401
 pull-auth-null-std-b64	#654	X-Registry-Auth with null fields in standard padded base64 must sign in too
@@ -283,6 +285,7 @@ layer-retype-across-layers	#716	a path named again as another kind in a later la
 layer-retype-whiteout	#716	a retyped path removed by a whiteout in the next layer, and a path given a whiteout then a new kind
 layer-retype-deep	#716	a retyped path deep in a tree, and a parent folder retyped over its subtree
 layer-retype-hardlink	#716	hard links to a retyped path
+crates/kiri-win/src/setup.rs::remaking_the_context_keeps_the_current_one	#1472	running the Windows setup again left docker on the default context instead of kiri
 rename-dns-reused-name	#467	a container renamed to a name an earlier container had held did not get that name
 rename-dns-reused-name-extra-net	#467	the same on a network the container was connected to
 dns-user-net-three-refused-servfail-at-once	#455	with three refusing --dns servers on a user network the lookup was not answered until the client gave up
@@ -318,6 +321,7 @@ exec-detach-missing-fails	#1121	docker exec -d with a missing or non-executable 
 crates/kiri/src/daemon/api.rs::exec_start_detached_returns_400_and_attached_streams_oci_refusal	#1121	exec_start needed HTTP 400 for detached command refusals while upgrading and streaming the refusal once for attached docker exec clients
 crates/kiri/src/daemon/engine.rs::exec_pause_wait_times_out_cleanly_when_container_stays_paused	#311	Engine::exec_start waited indefinitely on changed.wait when a container paused during wait_for_start was never unpaused, leaking a kiri-api thread instead of timing out with HTTP 409
 crates/kiri-init/src/linux/rmtree.rs::drain_trash_for_space_skips_ample_disk_and_drains_when_low_or_forced	#1113	background .trash reaping after removing a large volume or layer could hold disk blocks while an immediate layer unpack hit a false ENOSPC when free space was below 2 GiB
+crates/kiri/src/import.rs::keeps_the_swap_limit_and_oom_score	#1473	an imported container got the default swap limit and lost its oom-score-adj
 crates/kiri-init/src/linux/layers.rs::layer_unpack_drains_pending_trash_before_hitting_enospc	#1113	layers::receive and copy::layer_unpack did not synchronously drain pending .trash/reap-* entries when disk space was low or on ENOSPC
 import-empty-numbers	#618	a layer whose header left size, uid or gid empty did not unpack: "numeric field was not a number" (servicebus-emulator)
 cp-in-keeps-owner	#594	PUT /containers/{id}/archive and docker cp without -a gave files to root instead of keeping the archive's owners, so a mode-0600 file uploaded for a non-root user (DDEV's mkcert CA key) was unreadable to that user
@@ -388,6 +392,8 @@ network-ipv6-subnet-ignored-when-disabled	#433	POST /networks/create with Enable
 absolute-form-ping	#757	an RFC 9112 §3.2.2 absolute-form request-target over the Docker socket left the scheme and authority in the path and answered 404
 absolute-form-containers	#757	docker-modem requests such as GET http://127.0.0.1:2376/containers/json HTTP/1.1 over the Docker socket answered 404 instead of routing /containers/json
 import-host-mnt-container	#411	importing a container with a Docker Desktop /host_mnt bind-mount source did not translate the path to the host path
+crates/kiri/src/import.rs::an_imported_network_keeps_its_isolation	#1474	kiri import made a container's networks by name alone, so an --internal network (or one with ICC or masquerading off) became an ordinary bridge and the container reached the internet
+crates/kiri/src/import.rs::an_existing_open_network_is_not_used_for_a_closed_one	#1474	kiri import put a container from an internal network on a network of the same name Kiri already had, though that one reached the internet
 import-host-mnt-binds	#411	imported container HostConfig.Binds kept the /host_mnt prefix or dropped bind mount options instead of stripping /host_mnt
 import-host-mnt-reads	#411	a container imported with a /host_mnt bind source mounted an empty VM directory instead of the host files
 upper-import-accepted	#410	kiri import had no way to bring a container's writable layer into Kiri, so files it wrote outside its volumes were lost
@@ -405,6 +411,7 @@ leave-first-running-reconnect	#789	reconnecting a running container after leavin
 leave-first-running-promote	#789	disconnecting a running container's first network when attached to a second network failed to isolate the left network, promote the default route, or rebind published ports
 crates/kiri/src/hostrelay.rs::dial_side_with_host_allows_dynamic_ipv4_and_ipv6_ports_and_rejects_port_zero	#550	on Windows (WSL 2), host.docker.internal resolved to the WSL bridge gateway (172.17.0.1) instead of 192.168.65.254 relayed to Windows 127.0.0.1 and [::1]
 crates/kiri-win/src/ports.rs::plans_udp_and_non_loopback_tcp_forwards	#640	WSL 2's localhostForwarding only forwards loopback TCP, so published UDP container ports and non-loopback Windows host-IP or 0.0.0.0 LAN TCP bindings were unreachable on Windows (#218)
+crates/kiri-win/src/ports.rs::tcp_forwarder_passes_on_every_end_of_stream	#218	the Windows TCP forwarder ignored WSAENOTCONN from shutdown on a try_clone of its connect_timeout socket, so a client's end of stream sometimes never reached the container and the connection hung
 crates/kiri/src/daemon/ports.rs::ipconfig_parser_extracts_windows_interface_ips_and_excludes_gateways_and_masks	#218	publishing a container port on a Windows host interface IP (-p IP:port:port) failed inside WSL 2 with EADDRNOTAVAIL (os error 99) instead of binding WSL's eth0 address for kiri-win to forward, and macOS lacked KIRI_HOST_LOOPBACK=off to block untrusted containers from reaching host loopback services (#995)
 crates/kiri/src/daemon/ports.rs::a_list_from_windows_answers_without_running_ipconfig	#1109	starting a container with a published port on Windows waited 10 s on ipconfig.exe because WSL's NAT eth0 address was not in kiri-win's host IP list
 crates/kiri/src/daemon/ports.rs::persisted_windows_host_ips_round_trip_without_running_ipconfig	#1109	restarting the WSL daemon lost the authoritative kiri-win flag on win-host-ips.json and fell back to spawning ipconfig.exe
@@ -818,19 +825,13 @@ inotify-instances	#1454	containers in the VM shared the kernel's 128 inotify ins
 inotify-watches	#1454	containers in the VM shared an inotify watch limit set by its memory (64,793 with 8 GB), which many containers watching many files went over
 bind-watch-retire	#1043	retiring or deleting an unrelated FSEvents bind root evicted warm metadata on other mounts and flaked bind-fast-cache
 crates/kiri/src/daemon/watch.rs::retiring_a_root_or_deleting_a_local_dir_keeps_active_lease_without_expire	#1043	retiring a continuously covered FSEvents root or deleting a local root during KEEP_RECENT must not send E\t/mnt/mac while new uncovered roots and remote mounts still expire
-crates/kiri/src/import.rs::keeps_the_swap_limit_and_oom_score	#1473	an imported container got the default swap limit and lost its oom-score-adj
-crates/kiri/src/dockerctx.rs::docker_desktop_is_found_for_all_users_or_one	#1471	a Docker Desktop installed for one user was not found, so Kiri switched the docker context from desktop-linux to kiri
-crates/kiri-win/src/serve.rs::engine_detection_requires_program_files_and_trusted_owner	#1471	Kiri did not know a Docker Desktop installed for one user, kept docker_engine, and Docker Desktop crashed at startup
-crates/kiri-win/src/setup.rs::remaking_the_context_keeps_the_current_one	#1472	running the Windows setup again left docker on the default context instead of kiri
+crates/kiri/src/dockerctx.rs::a_mac_app_is_found_for_all_users_or_one	#1471	an engine in ~/Applications was not found on macOS, so Kiri became docker's default beside it
 crates/kiri/src/ui/compose.rs::an_env_file_alias_is_read_as_its_anchors_files	#1373	the Compose view read an env_file YAML alias (*shared) and anchor (&shared) as file paths, so Windows warned that an env file was not a local regular file and the anchored list's files were never read
 crates/kiri/src/ui/compose.rs::the_secrets_of_an_anchored_env_file_list_are_hidden	#1373	secrets in the env files of an anchored env_file list showed unhidden in the Compose view's resolved config
 crates/kiri/src/ui/compose.rs::env_file_aliases_bind_at_use_and_find_nested_mappings	#1373	An env_file inside a named list could be skipped, and reusing an anchor name could turn an earlier path into a port
 crates/kiri/src/ui/compose.rs::env_file_aliases_visit_shared_nodes_once	#1373	Nested YAML aliases could expand the same env_file billions of times or point back to themselves
 crates/kiri/src/ui/compose.rs::env_file_drafts_hide_both_readings_and_stamp_included_files	#1373	A draft could reveal secrets from newly referenced env files, and changes to an included service's env file could leave a stale model
 crates/kiri/src/ui/compose.rs::env_file_alias_in_a_draft_or_include_refuses_a_pipe_before_compose	#1373	An env_file alias in a draft or included file could hold Compose reading a pipe
-crates/kiri/src/import.rs::an_imported_network_keeps_its_isolation	#1474	kiri import made a container's networks by name alone, so an --internal network (or one with ICC or masquerading off) became an ordinary bridge and the container reached the internet
-crates/kiri/src/import.rs::an_existing_open_network_is_not_used_for_a_closed_one	#1474	kiri import put a container from an internal network on a network of the same name Kiri already had, though that one reached the internet
-tests/ui/detail-terminal-complete.js	#1463	Tab in a container's Terminal prompt did nothing, so file and command names had to be typed whole
 exec-workdir-missing-fails	#1461	docker exec -w with a missing directory created it as root and ran the command instead of failing with no such file or directory
 exec-workdir-missing-not-made	#1461	docker exec -w with a missing directory left that directory behind, owned by root, in the container
 crates/kiri-init/src/linux/layers.rs::inventory_records_each_layer_size_in_its_marker_once	#1476	The boot layer inventory walked every file of every layer each time; a large store took minutes, past the host's 30 s timeout, so no VM boot ever finished
@@ -838,3 +839,4 @@ crates/kiri-init/src/linux/layers.rs::inventory_past_its_budget_reports_unmeasur
 crates/kiri-init/src/linux/layers.rs::recording_a_size_neither_revives_a_marker_nor_follows_a_link	#1476	Recording a layer's size must not bring back the marker of a layer retired meanwhile, clobber a concurrently replaced marker inode, or write through a link at the temporary name
 crates/kiri-init/src/linux/layers.rs::layers_left_unmeasured_are_measured_by_a_child	#1476	A layer larger than the boot's measuring budget was cut short at every boot and never measured, costing the whole budget each time
 crates/kiri-init/src/linux/layers.rs::failed_or_non_dir_layer_walk_returns_none	#1476	A failed or incomplete layer disk walk returned 0 or a partial count and would persist it permanently in the .done marker
+tests/ui/detail-terminal-complete.js	#1463	Tab in a container's Terminal prompt did nothing, so file and command names had to be typed whole

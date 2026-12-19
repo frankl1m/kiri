@@ -386,12 +386,17 @@ pub fn other_engine() -> Option<&'static str> {
         return Some(name(s));
     }
     // Installed, though not running now.
-    let apps: &[(&str, &str)] = if cfg!(target_os = "macos") {
-        &[("/Applications/OrbStack.app", "OrbStack"), ("/Applications/Docker.app", "Docker Desktop"), ("/Applications/Rancher Desktop.app", "Rancher Desktop")]
-    } else {
-        &[("/usr/bin/dockerd", "Docker"), ("/opt/docker-desktop", "Docker Desktop"), ("/opt/rancher-desktop", "Rancher Desktop")]
-    };
-    apps.iter().find(|(p, _)| Path::new(p).exists()).map(|(_, n)| *n)
+    #[cfg(target_os = "macos")]
+    let found = [("OrbStack.app", "OrbStack"), ("Docker.app", "Docker Desktop"), ("Rancher Desktop.app", "Rancher Desktop")]
+        .iter()
+        .find(|(app, _)| crate::dockerctx::mac_app_installed(&home, app))
+        .map(|(_, n)| *n);
+    #[cfg(not(target_os = "macos"))]
+    let found = [("/usr/bin/dockerd", "Docker"), ("/opt/docker-desktop", "Docker Desktop"), ("/opt/rancher-desktop", "Rancher Desktop")]
+        .iter()
+        .find(|(p, _)| Path::new(p).exists())
+        .map(|(_, n)| *n);
+    found
 }
 
 /// The engine besides Kiri on this PC, by name, if there is one.

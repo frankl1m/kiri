@@ -2052,6 +2052,20 @@ mod tests {
                 let said = String::from_utf8_lossy(&out.stdout);
                 assert!(said.contains(&format!("now={current}")), "{name}, from {current}: {said}{}", String::from_utf8_lossy(&out.stderr));
             }
+            // Corrupt or empty config.json must not abort setup when reading currentContext.
+            for bad in ["", "{not json"] {
+                std::fs::write(config.join("config.json"), bad).unwrap();
+                let out = crate::win::tool("powershell.exe")
+                    .creation_flags(super::CREATE_NO_WINDOW)
+                    .stdin(std::process::Stdio::null())
+                    .args(crate::win::PS_FILE)
+                    .arg(&driver)
+                    .arg("default")
+                    .env("DOCKER_CONFIG", &config)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{name}, bad config {bad:?}: {}", String::from_utf8_lossy(&out.stderr));
+            }
             let _ = std::fs::remove_file(&driver);
             let _ = std::fs::remove_dir_all(&config);
         }

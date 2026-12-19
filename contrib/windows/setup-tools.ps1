@@ -216,7 +216,7 @@ if ($out -match "Error parsing config") { throw "docker cannot read $dockerConfi
 # after. Read from the file, as DOCKER_CONTEXT and DOCKER_HOST change what
 # `docker context show` says.
 $saved = Join-Path $(if ($env:DOCKER_CONFIG) { $env:DOCKER_CONFIG } else { "$env:USERPROFILE\.docker" }) "config.json"
-$was = if (Test-Path -LiteralPath $saved) { (Get-Content -LiteralPath $saved -Raw | ConvertFrom-Json).currentContext }
+$was = if (Test-Path -LiteralPath $saved) { try { (Get-Content -LiteralPath $saved -Raw | ConvertFrom-Json).currentContext } catch { $null } }
 Docker context rm -f kiri | Out-Null
 $out = Docker context create kiri --description "Kiri (WSL2)" --docker "host=$Pipe"
 if ($LASTEXITCODE -ne 0) { throw "could not create the kiri docker context: $out" }

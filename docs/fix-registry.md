@@ -13,36 +13,17 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
-### Security: `kiri import` keeps a network's isolation (unreleased)
-- Fixes: no issue (GHSA-56m4-wq85-255j, reported privately. Import made each of a container's networks by name alone and ignored the result, so an `--internal` network, or one with ICC or masquerading off, arrived as an ordinary bridge and the container reached the internet once started. A network of that name Kiri already had was used whatever it allowed. Import now makes the network as it is on the source (internal, driver options, labels, IPv6, attachable), fails the container's import when it can't, and refuses a network Kiri has that is less closed than the source's.)
-- Caused: none known
-- Caused by: -
-- Check: `crates/kiri/src/import.rs::an_imported_network_keeps_its_isolation`, `crates/kiri/src/import.rs::an_existing_open_network_is_not_used_for_a_closed_one`
-### #1473 Import: keep a container's swap limit and oom-score-adj (unreleased)
-- Fixes: no issue (`create_body_for` did not copy `MemorySwap` and `OomScoreAdj`, which the engine supports)
-- Caused: none known
-- Caused by: -
-- Check: `crates/kiri/src/import.rs::keeps_the_swap_limit_and_oom_score`
-### #1471 Windows: detect a Docker Desktop installed for one user (unreleased)
-- Fixes: no issue (Kiri only looked for `Docker Desktop.exe` under `%ProgramFiles%`. With a per-user install in `%LOCALAPPDATA%\Programs\DockerDesktop`, `repair_windows_config` took the `desktop-linux` context for a dangling one and switched `currentContext` to `kiri` while Docker Desktop was running. `engine_at_path` did not know that folder either, so Kiri kept `docker_engine` and the backend of Docker Desktop crashed at startup)
-- Caused: none known
-- Caused by: -
-- Check: `crates/kiri/src/dockerctx.rs::docker_desktop_is_found_for_all_users_or_one`, `crates/kiri-win/src/serve.rs::engine_detection_requires_program_files_and_trusted_owner`
-### #1472 Windows setup: keep kiri as docker's current context when remaking it (unreleased)
-- Fixes: no issue (the setup scripts remove the `kiri` context and create it again, and removing the current context makes docker fall back to `default`)
-- Caused: none known
-- Caused by: -
-- Check: `crates/kiri-win/src/setup.rs::remaking_the_context_keeps_the_current_one`
-### #1463 UI: Tab completes in the container Terminal prompt (unreleased)
-- Fixes: #1463 (Tab in a container's Terminal prompt did nothing since #1372 kept it from moving the focus: each command runs on its own, so no shell waits behind the prompt to complete a name. Tab now asks the container which files, or commands on PATH, the word before the caret can become, fills in what they share, and lists them when they part there)
-- Caused: none known
-- Caused by: -
-- Check: `tests/ui/detail-terminal-complete.js`
 ### #1476 Engine: the boot layer inventory no longer walks every layer file each time (unreleased)
 - Fixes: #1476 (on a Linux host / WSL, every boot asks the agent for `LayerInventory`, a 30 s fast call, and `layers::inventory` in `crates/kiri-init/src/linux/layers.rs` measured each layer's disk usage by walking all of its files. With 267 layers and about 300,000 files on a cold WSL disk that walk took close to 5 minutes, and one build layer holding a `.bun` cache and `node_modules` over 30 s alone, so after a VM loss every boot timed out (`guest agent timed out`, `the VM stopped unexpectedly` every 30 s) and no container could start, across Kiri and Windows restarts. A layer's measured size is now added to its `<hex>.done` marker as an `unpacked_bytes=` line (diff_id kept on the first line) and read from there afterwards. The inventory measures for at most 2 s, a deadline the walk inside one layer also checks, and reports what is left as 0, which the host's image store never takes over a known size; a forked `kiri-measure` child (the agent stays single-threaded) measures the rest at low priority, is reaped by `agent::reap` and stopped at shutdown. On that store the first boot took 4.5 s, the child measured all 269 layers in about 5 minutes, and the next boot took 200 ms. The marker is rewritten only while it is still there, through a temporary file made with `O_EXCL`, so a layer retired meanwhile keeps no marker and a link at the temporary name is never written through)
 - Caused: none known
 - Caused by: -
 - Check: `crates/kiri-init/src/linux/layers.rs::inventory_records_each_layer_size_in_its_marker_once`, `crates/kiri-init/src/linux/layers.rs::inventory_past_its_budget_reports_unmeasured_layers_as_zero`, `crates/kiri-init/src/linux/layers.rs::recording_a_size_neither_revives_a_marker_nor_follows_a_link`, `crates/kiri-init/src/linux/layers.rs::layers_left_unmeasured_are_measured_by_a_child`
+
+### #1463 UI: Tab completes in the container Terminal prompt (unreleased)
+- Fixes: #1463 (Tab in a container's Terminal prompt did nothing since #1372 kept it from moving the focus: each command runs on its own, so no shell waits behind the prompt to complete a name. Tab now asks the container which files, or commands on PATH, the word before the caret can become, fills in what they share, and lists them when they part there)
+- Caused: none known
+- Caused by: -
+- Check: `tests/ui/detail-terminal-complete.js`
 
 ### #1449 follow-up: macOS: keep active bind-mount cache leases warm when unrelated roots retire or are deleted (unreleased)
 - Fixes: no issue (#1449 follow-up; `kiri-watch` in `crates/kiri/src/daemon/watch.rs` sent `E\t/mnt/mac` on every `roots_changed`, and `is_local_volume()` returned `false` on `ENOENT` when an unrelated container's bind directory was deleted during its 3 s `KEEP_RECENT` window. Either path bumped `fc->epoch` globally, dropping warm metadata on other active bind mounts from 3-4 ms back to 26-50 ms and flaking back-to-back `bind-fast-cache` runs. `kiri-watch` now overlaps the replacement FSEvents stream before flushing and stopping the old one, skips `E\t/mnt/mac` when a live lease and continuous stream already cover all remaining roots, preserves confirmed local volume status across `ENOENT`/`ENOTDIR` while still revoking on remote mounts or `statfs` errors, shrinks `ACTIVE_ROOTS` before re-checking live containers on retirement, and serializes `L\t/mnt/mac` against `prepare_start`'s `E\t/mnt/mac` with `LEASE_LOCK` + `START_EXPIRE_SEQ` so a stale watcher snapshot cannot re-arm a revoked lease)

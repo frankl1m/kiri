@@ -486,6 +486,17 @@ fn docker_desktop_in(program_files: Option<&Path>, local_app_data: Option<&Path>
         || local_app_data.is_some_and(|d| d.join("Programs/DockerDesktop/Docker Desktop.exe").is_file())
 }
 
+/// Whether the Mac app `name` (`Docker.app`) is installed, for all users or only the one whose home is `home`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn mac_app_installed(home: &Path, name: &str) -> bool {
+    mac_app_in(Path::new("/Applications"), home, name)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mac_app_in(all_users: &Path, home: &Path, name: &str) -> bool {
+    all_users.join(name).exists() || home.join("Applications").join(name).exists()
+}
+
 /// Whether `dir` is one of Kiri's Windows `cli-plugins` folders (`our_plugins`,
 /// standard `%LOCALAPPDATA%\Kiri\...` paths, or an earlier/portable Kiri folder).
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -994,6 +1005,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         assert!(!none);
         assert_eq!(found, [true, true]);
+    }
+
+    #[test]
+    fn a_mac_app_is_found_for_all_users_or_one() {
+        let root = std::env::temp_dir().join(format!("kiri-mac-app-{}", std::process::id()));
+        let (all, home) = (root.join("Applications"), root.join("home"));
+        let none = mac_app_in(&all, &home, "Docker.app");
+        let mut found = Vec::new();
+        for dir in [all.clone(), home.join("Applications")] {
+            std::fs::create_dir_all(dir.join("Docker.app")).unwrap();
+            found.push((mac_app_in(&all, &home, "Docker.app"), mac_app_in(&all, &home, "OrbStack.app")));
+            std::fs::remove_dir(dir.join("Docker.app")).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!none);
+        assert_eq!(found, [(true, false), (true, false)]);
     }
 
     const OURS: &str = "kiri";

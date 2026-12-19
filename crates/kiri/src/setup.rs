@@ -372,9 +372,9 @@ pub fn docker_sock_event() -> Value {
 /// or not: their socket is missing only until they start.
 fn other_engine_dirs() -> Vec<PathBuf> {
     let Ok(h) = home() else { return Vec::new() };
-    [("/Applications/Docker.app", ".docker"), ("/Applications/OrbStack.app", ".orbstack"), ("/Applications/Rancher Desktop.app", ".rd")]
+    [("Docker.app", ".docker"), ("OrbStack.app", ".orbstack"), ("Rancher Desktop.app", ".rd")]
         .iter()
-        .filter(|(app, _)| Path::new(app).exists())
+        .filter(|(app, _)| crate::dockerctx::mac_app_installed(&h, app))
         .map(|(_, dir)| h.join(dir))
         .collect()
 }
@@ -1650,8 +1650,7 @@ fn default_context() -> io::Result<()> {
     let system = !matches!(docker_sock_at_ours(&ours), Endpoint::Kiri) && Path::new(DOCKER_SOCK).exists();
     let other = system
         || [h.join(".orbstack/run/docker.sock"), h.join(".docker/run/docker.sock")].iter().any(|p| p.exists())
-        || Path::new("/Applications/OrbStack.app").exists()
-        || Path::new("/Applications/Docker.app").exists();
+        || ["OrbStack.app", "Docker.app"].iter().any(|app| crate::dockerctx::mac_app_installed(&h, app));
     let path = docker_dir()?.join("config.json");
     let mut cfg = read_json(&path)?;
     if !cfg.is_object() {
