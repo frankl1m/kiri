@@ -618,6 +618,10 @@ code exec-missing-127 127 $D exec web no-such-binary
 t exec-detach-missing-fails "1 Error response from daemon" bash -c "out=\$($D exec -d web no-such-binary 2>&1); rc=\$?; echo \"\$out\" | grep -q 'Error response from daemon' && echo \"\$rc Error response from daemon\" || echo \"\$rc \$out\""
 t exec-workdir "/etc" $D exec -w /etc web pwd
 t exec-workdir-leaked-fd "started 0" bash -c "s=0; for n in \$(seq 3 25); do $D exec -w /proc/self/fd/\$n web true >/dev/null 2>&1 && s=\$((s+1)); done; echo started \$s"
+# An exec never makes its working directory: a missing one fails the exec
+# with ENOENT and the command does not run, as runc exec does (#1461).
+t exec-workdir-missing-fails "no such file or directory" bash -c "$D exec -w /kiri-1461/missing web pwd 2>&1 | tr A-Z a-z"
+t exec-workdir-missing-not-made "failed absent" bash -c "r=failed; $D exec -w /kiri-1461/missing web true >/dev/null 2>&1 && r=ran; echo \"\$r \$($D exec web sh -c 'test -e /kiri-1461 && echo made || echo absent')\""
 t exec-stdin "into exec" bash -c "echo 'into exec' | $D exec -i web cat"
 needs tty t exec-tty "/dev/pts" bash -c "$PTY $D exec -it web tty < /dev/null"
 t exec-sees-pid1 "nginx" $D exec web sh -c 'cat /proc/1/comm'
