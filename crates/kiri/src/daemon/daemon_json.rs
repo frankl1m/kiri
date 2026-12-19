@@ -498,6 +498,15 @@ fn save_at(path: &std::path::Path, body: &Value) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("{}: {e}", path.display()));
     }
+    // fsync the parent directory so the rename is durable across crashes:
+    // without it, the directory entry for the new name may be lost after a
+    // power loss, silently reverting daemon.json to an older state.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        if let Ok(f) = std::fs::File::open(dir) {
+            let _ = f.sync_all();
+        }
+    }
     Ok(())
 }
 
@@ -640,6 +649,22 @@ mod tests {
             write_private(&tmp, b"{}", Some(0o400)).unwrap();
             assert_eq!(mode(&tmp), 0o400);
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// After `save_at`, the renamed file is present, no temp file lingers,
+    // and the parent directory fsync does not error (crash durability for
+    // the rename).
+    #[test]
+    fn a_save_dir_fsync_leaves_no_temp_file() {
+        let d = scratch("dir-fsync");
+        let f = d.join("daemon.json");
+        save_at(&f, &json!({INSECURE: ["registry.lan:5000"], MIRRORS: ["https://m.example.com"]})).unwrap();
+        assert!(f.exists(), "daemon.json written");
+        assert!(!d.join("daemon.json.tmp").exists(), "no temp file left");
+        let p = parse_all(&std::fs::read(&f).unwrap());
+        assert!(p.is_insecure("registry.lan:5000"));
+        assert_eq!(p.mirrors.iter().map(Mirror::as_url).collect::<Vec<_>>(), ["https://m.example.com"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 
