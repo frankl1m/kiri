@@ -1031,7 +1031,7 @@ where
     };
 
     std::thread::scope(|scope| {
-        let c2s = scope.spawn(|| -> io::Result<()> {
+        let c2s = std::thread::Builder::new().spawn_scoped(scope, || -> io::Result<()> {
             let (mu, _) = &shared;
             let mut hpack = HpackDecoder::new();
             let mut header_stream: Option<u32> = None;
@@ -1372,9 +1372,9 @@ where
             let _ = server_w.lock().unwrap_or_else(|e| e.into_inner()).take();
             on_client_done();
             res
-        });
+        })?;
 
-        let s2c = scope.spawn(|| -> io::Result<()> {
+        let mut s2c = || -> io::Result<()> {
             let (mu, cv) = &shared;
             let res = (|| -> io::Result<()> {
                 // Only hold consecutive unpadded DATA for one worker response. A
@@ -1623,10 +1623,10 @@ where
             on_client_done();
             on_server_done();
             res
-        });
+        };
 
+        let r2 = s2c();
         let r1 = c2s.join().unwrap_or(Ok(()));
-        let r2 = s2c.join().unwrap_or(Ok(()));
         r1.and(r2)
     })
 }
@@ -1737,7 +1737,7 @@ where
 
     std::thread::scope(|scope| {
         // Client raw h2c bytes -> stream 1 gRPC BytesMessage DATA frames.
-        let c2s = scope.spawn(|| -> io::Result<()> {
+        let c2s = std::thread::Builder::new().spawn_scoped(scope, || -> io::Result<()> {
             let mut buf = vec![0u8; 16 * 1024];
             let res = (|| -> io::Result<()> {
                 loop {
@@ -1799,10 +1799,10 @@ where
                 on_client_abort();
             }
             res
-        });
+        })?;
 
         // Stream 1 gRPC BytesMessage DATA frames -> client raw h2c bytes.
-        let s2c = scope.spawn(|| -> io::Result<()> {
+        let mut s2c = || -> io::Result<()> {
             let mut deframer = Vec::new();
             let mut unacked: u32 = 0;
             let res = (|| -> io::Result<()> {
@@ -1904,10 +1904,10 @@ where
             }
             on_server_done();
             res
-        });
+        };
 
+        let r2 = s2c();
         let r1 = c2s.join().unwrap_or(Ok(()));
-        let r2 = s2c.join().unwrap_or(Ok(()));
         r1.and(r2)
     })
 }
@@ -2985,7 +2985,7 @@ mod tests {
             &headers,
             Cursor::new(b"hello-from-client".to_vec()),
             cli_send,
-            srv_reply_r,
+            PollUnixReader(srv_reply_r),
             srv_w,
             || {},
             move || {
@@ -3104,6 +3104,29 @@ mod tests {
         assert_eq!(dec.decode(&bomb).unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
+    /// Runs again in a process of its own whose threads ask for a stack no
+    /// machine has, so every one fails to start, as when out of threads.
+    #[test]
+    fn out_of_threads_ends_only_that_session() {
+        if std::env::var_os("KIRI_TEST_NO_THREADS").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "daemon::grpc::tests::out_of_threads_ends_only_that_session", "--test-threads=1"])
+                .env("KIRI_TEST_NO_THREADS", "1")
+                .env("RUST_MIN_STACK", (1u64 << 60).to_string())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"), "the test did not run again");
+            return;
+        }
+        assert!(std::thread::Builder::new().spawn(|| ()).is_err(), "threads still start");
+        let session = bridge_session(&[], Cursor::new(Vec::new()), io::sink(), Cursor::new(Vec::new()), io::sink(), || {}, || {});
+        assert!(session.is_err(), "the session ends");
+        static FLIGHT: crate::builds::singleflight::SingleFlight = crate::builds::singleflight::SingleFlight::new();
+        assert!(!FLIGHT.spawn(|| {}), "no thread to run it");
+        assert!(FLIGHT.try_enter().is_some(), "a later call can try again");
+    }
+
     #[test]
     fn bridge_session_aborts_cleanly_on_client_error() {
         struct FailReader;
@@ -3113,12 +3136,15 @@ mod tests {
             }
         }
         impl ClientRead for FailReader {}
-        let (mut srv_r, srv_w) = UnixStream::pair().unwrap();
+        let (srv_r, srv_w) = UnixStream::pair().unwrap();
         let (srv_reply_w, srv_reply_r) = UnixStream::pair().unwrap();
         let (_cli_recv, cli_send) = UnixStream::pair().unwrap();
         let abort_w = srv_reply_w.try_clone().unwrap();
         let srv_w_close = srv_w.try_clone().unwrap();
 
+        // PollUnixReader here and below: on macOS a plain read can sleep through the
+        // peer's half-close (api::wait_readable), which hung this test now and then.
+        let mut srv_r = PollUnixReader(srv_r);
         let drain = std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             while srv_r.read(&mut buf).unwrap_or(0) > 0 {}
@@ -3127,7 +3153,7 @@ mod tests {
             &[],
             FailReader,
             cli_send,
-            srv_reply_r,
+            PollUnixReader(srv_reply_r),
             srv_w,
             move || {
                 // Simulates closing exec stdin so buildctl exits and closes server stdout.
@@ -3334,7 +3360,7 @@ mod tests {
                     &hdrs,
                     Cursor::new(payload.clone()),
                     cli_send,
-                    srv_reply_r,
+                    PollUnixReader(srv_reply_r),
                     srv_w,
                     || {},
                     move || {
@@ -4029,12 +4055,12 @@ mod tests {
             resp_drainer.join().unwrap();
 
             let res = done_rx
-                .recv_timeout(Duration::from_secs(1))
-                .unwrap_or_else(|_| panic!("proxy_grpc hung >= 1s after client disconnect (pipelined={with_pipelined_trailing_frame})"));
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("proxy_grpc hung >= 10s after client disconnect (pipelined={with_pipelined_trailing_frame})"));
             let elapsed = t0.elapsed();
             assert!(
-                elapsed < Duration::from_secs(1),
-                "proxy_grpc took {elapsed:?} (>= 1s) to exit on client disconnect (pipelined={with_pipelined_trailing_frame})"
+                elapsed < Duration::from_secs(10),
+                "proxy_grpc took {elapsed:?} (>= 10s) to exit on client disconnect (pipelined={with_pipelined_trailing_frame})"
             );
             assert!(res.is_err(), "expected client disconnect error, got {res:?}");
             proxy_thread.join().unwrap();

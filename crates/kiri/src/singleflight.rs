@@ -75,20 +75,22 @@ impl SingleFlight {
     }
 
     /// Spawns a background thread running `work` if idle, or marks one re-run
-    /// if a query is already in flight.
+    /// if a query is already in flight. False when it was, or when no thread
+    /// could be started; a later call then tries again.
     pub fn spawn(&'static self, mut work: impl FnMut() + Send + 'static) -> bool {
         let Some(mut guard) = self.try_enter() else {
             return false;
         };
-        std::thread::spawn(move || {
-            loop {
-                work();
-                if !guard.rerun_or_finish() {
-                    break;
+        std::thread::Builder::new()
+            .spawn(move || {
+                loop {
+                    work();
+                    if !guard.rerun_or_finish() {
+                        break;
+                    }
                 }
-            }
-        });
-        true
+            })
+            .is_ok()
     }
 }
 

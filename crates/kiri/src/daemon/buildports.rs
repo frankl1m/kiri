@@ -1532,10 +1532,13 @@ impl Ports {
                     }
                     _ => {
                         let writer_c = Arc::clone(&writer);
-                        scope.spawn(move || {
+                        let started = std::thread::Builder::new().spawn_scoped(scope, move || {
                             let res = self.handle_rpc(req_id, &method, &params, fds, &writer_c);
                             send_rpc_reply(&writer_c, req_id, res);
                         });
+                        if let Err(e) = started {
+                            send_rpc_reply(&writer, req_id, Err(e.into()));
+                        }
                     }
                 }
             }
