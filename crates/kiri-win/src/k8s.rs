@@ -1021,7 +1021,9 @@ mod tests {
 
     #[test]
     fn a_busy_port_moves_the_api_to_the_next_free_one() {
-        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // Below the ports the system hands out: `port_free` connects to the next ones,
+        // which could be other tests' listeners, and near 65535 there are none.
+        let held = (28100..28900).find_map(|p| std::net::TcpListener::bind(("127.0.0.1", p)).ok()).unwrap();
         let port = held.local_addr().unwrap().port();
         assert!(!super::port_free(port, false));
         let got = super::pick_port(port, false).unwrap();
