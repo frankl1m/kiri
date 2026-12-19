@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1493 Windows: every close goes through the port and host relays; out of threads closes one connection (unreleased)
+- Fixes: no issue (kiri-win's port forwarder and the Windows end of the host relay duplicated each connection's socket with `try_clone`. On Windows, `shutdown(Write)` on such a duplicate can fail with `WSAENOTCONN`, which was ignored, so the end of stream never arrived and the connection hung after all its data had. Each connection now shares one socket through an `Arc`. Also, `thread::spawn` panics when no thread can start and release builds abort on a panic, so one connection too many ended the whole process; now only that connection closes)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri-win/src/ports.rs::tcp_forwarder_passes_on_every_end_of_stream`, `crates/kiri/src/hostrelay.rs::every_end_of_stream_reaches_the_host`, `crates/kiri/src/hostrelay.rs::out_of_threads_closes_only_that_connection`, `crates/kiri-init/src/linux/stepssh.rs::out_of_threads_closes_only_that_relay`
+
 ### #1463 UI: Tab completes in the container Terminal prompt (unreleased)
 - Fixes: #1463 (Tab in a container's Terminal prompt did nothing since #1372 kept it from moving the focus: each command runs on its own, so no shell waits behind the prompt to complete a name. Tab now asks the container which files, or commands on PATH, the word before the caret can become, fills in what they share, and lists them when they part there)
 - Caused: none known
