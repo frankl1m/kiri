@@ -498,6 +498,10 @@ fn save_at(path: &std::path::Path, body: &Value) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("{}: {e}", path.display()));
     }
+    // Or a power loss may bring the old file back.
+    if let Some(dir) = path.parent() {
+        kiri_image::jsonfile::sync_dir(dir);
+    }
     Ok(())
 }
 
@@ -525,7 +529,10 @@ fn write_private(path: &std::path::Path, bytes: &[u8], existing_mode: Option<u32
         use std::os::unix::fs::OpenOptionsExt;
         let mode = existing_mode.map(|m| m & 0o600).filter(|m| *m != 0).unwrap_or(0o600);
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(path)?;
-        f.write_all(bytes)
+        f.write_all(bytes)?;
+        // On disk before it is renamed into place: after a power loss the
+        // file is the old one or the new one, never an empty one.
+        kiri_image::jsonfile::synced(&f)
     }
     #[cfg(not(unix))]
     {
@@ -640,6 +647,18 @@ mod tests {
             write_private(&tmp, b"{}", Some(0o400)).unwrap();
             assert_eq!(mode(&tmp), 0o400);
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_save_syncs_the_file_to_disk() {
+        let d = scratch("durable");
+        let f = d.join("daemon.json");
+        let before = kiri_image::jsonfile::syncs_here();
+        save_at(&f, &json!({INSECURE: ["registry.lan:5000"]})).unwrap();
+        assert_eq!(kiri_image::jsonfile::syncs_here() - before, 1);
+        assert!(!d.join("daemon.json.tmp").exists());
+        assert!(parse_all(&std::fs::read(&f).unwrap()).config.is_insecure("registry.lan:5000"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

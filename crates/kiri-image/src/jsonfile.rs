@@ -31,7 +31,8 @@ pub fn syncs_here() -> u64 {
     SYNCS.with(std::cell::Cell::get)
 }
 
-fn synced(f: &File) -> io::Result<()> {
+/// Syncs `f` to disk, counted by [`syncs_here`].
+pub fn synced(f: &File) -> io::Result<()> {
     SYNCS.with(|n| n.set(n.get() + 1));
     f.sync_all()
 }
@@ -117,9 +118,10 @@ fn parent(path: &Path) -> &Path {
     path.parent().unwrap_or(Path::new("."))
 }
 
-/// Best effort: not every system can open a folder as a file, and the
-/// file's own contents are synced either way.
-fn sync_dir(dir: &Path) {
+/// Syncs a folder, so a rename in it is on disk. Best effort: not every
+/// system can open a folder as a file, and the file's own contents are
+/// synced either way.
+pub fn sync_dir(dir: &Path) {
     if let Ok(d) = File::open(dir) {
         let _ = d.sync_all();
     }
