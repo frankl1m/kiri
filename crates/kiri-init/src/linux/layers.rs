@@ -711,9 +711,29 @@ fn sync_fs(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether a `.tmp-<hex>-<pid>-<nonce>` or `.tmp-mark-<hex>-<pid>` entry still
+/// belongs to a live unpack process so `retain` never deletes an in-flight
+/// streamed unpack directory (#1480).
+fn tmp_owner_alive(name: &str) -> bool {
+    let pid_str = if let Some(rest) = name.strip_prefix(".tmp-mark-") {
+        rest.rsplit_once('-').map(|(_, p)| p)
+    } else if let Some(rest) = name.strip_prefix(".tmp-") {
+        let mut parts = rest.split('-');
+        let _hex = parts.next();
+        parts.next()
+    } else {
+        None
+    };
+    let Some(pid) = pid_str.and_then(|s| s.parse::<libc::pid_t>().ok()).filter(|&p| p > 0) else {
+        return false;
+    };
+    // SAFETY: `kill(pid, 0)` only probes process existence.
+    unsafe { libc::kill(pid, 0) == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+}
+
 /// Deletes every layer not in `keep` (blob digests), every layer without
-/// its marker, and whatever an unpack left half-done. Anything that isn't
-/// one of those names is left alone.
+/// its marker, and whatever a dead unpack left half-done. Anything that isn't
+/// one of those names, or a `.tmp-*` owned by a live process, is left alone.
 ///
 /// The `.done` marker is removed before the layer directory so a layer
 /// stops counting as present immediately, even if deleting its directory is
@@ -727,7 +747,13 @@ pub fn retain<'a>(root: &Path, keep: impl Iterator<Item = &'a str>) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if name.starts_with(".tmp-") || name.starts_with(".stale-") {
+        if name.starts_with(".tmp-") {
+            if !tmp_owner_alive(name) {
+                leftovers.push(entry.path());
+            }
+            continue;
+        }
+        if name.starts_with(".stale-") {
             leftovers.push(entry.path());
             continue;
         }
@@ -3843,6 +3869,35 @@ mod tests {
             fs::set_permissions(&secret, fs::Permissions::from_mode(0o755)).unwrap();
             assert_eq!(got, None, "partial walk with unreadable dir must return None");
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `retain` must never delete a `.tmp-<hex>-<pid>-<nonce>` directory owned
+    /// by a live unpack process, while still sweeping dead-PID `.tmp-*` and `.stale-*` (#1480).
+    #[test]
+    fn retain_preserves_live_tmp_dir_and_sweeps_dead_tmp_dir() {
+        let root = scratch("retain-live-tmp");
+        let hex = "a".repeat(64);
+        let live_pid = std::process::id();
+        // Spawn and immediately reap a short-lived child to guarantee a non-running PID.
+        let child = std::process::Command::new("/bin/true").spawn().unwrap();
+        let dead_pid = child.id();
+        let _ = child.wait_with_output();
+
+        let live_tmp = root.join(format!(".tmp-{hex}-{live_pid}-0000000000000001"));
+        let dead_tmp = root.join(format!(".tmp-{hex}-{dead_pid}-0000000000000002"));
+        let stale = root.join(format!(".stale-{hex}-1"));
+        fs::create_dir_all(&live_tmp).unwrap();
+        fs::write(live_tmp.join("file"), b"in-progress").unwrap();
+        fs::create_dir_all(&dead_tmp).unwrap();
+        fs::create_dir_all(&stale).unwrap();
+
+        retain(&root, std::iter::empty());
+
+        assert!(live_tmp.is_dir() && live_tmp.join("file").is_file(), "live unpack .tmp dir must survive retain");
+        assert!(!dead_tmp.exists(), "dead-PID .tmp dir must be swept");
+        assert!(!stale.exists(), ".stale dir must be swept");
 
         let _ = fs::remove_dir_all(&root);
     }

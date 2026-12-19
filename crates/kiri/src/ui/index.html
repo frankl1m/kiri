@@ -4655,8 +4655,8 @@ function filesView(d) {
     }).join("")}</tbody></table>`;
   const pv = f.preview;
   const preview = f.selected ? `<div class="preview-pane"><div class="filebar"><span class="mono clip" style="flex:1">${esc(f.selected)}</span>${btn(tr("Save to Downloads"), `data-save="${esc(f.selected)}"`)}</div>
-    <div class="console">${!pv ? `<span class="quiet">${tr("Loading…")}</span>` : pv.error ? `<span class="err">${esc(pv.error)}</span>` : pv.binary ? `<span class="quiet">${tr("This file is binary or larger than 256 KB.")} ${WIN ? tr("Use Save to Downloads to open it.") : tr("Use Show in Finder to open it.")}</span>` : esc(pv.text)}</div></div>` : "";
-  return `<div class="filebar"><div class="crumbs">${crumbs}</div><span style="flex:1"></span>${WIN ? "" : btn(tr("Show in Finder"), `data-reveal="${esc(f.selected || f.path)}"`)}</div>
+    <div class="console">${!pv ? `<span class="quiet">${tr("Loading…")}</span>` : pv.error ? `<span class="err">${esc(pv.error)}</span>` : pv.binary ? `<span class="quiet">${tr("This file is binary or larger than 256 KB.")} ${WIN || LINUX ? tr("Use Save to Downloads to open it.") : tr("Use Show in Finder to open it.")}</span>` : esc(pv.text)}</div></div>` : "";
+  return `<div class="filebar"><div class="crumbs">${crumbs}</div><span style="flex:1"></span>${WIN || LINUX ? "" : btn(tr("Show in Finder"), `data-reveal="${esc(f.selected || f.path)}"`)}</div>
     <div class="fileview${f.selected ? " with-preview" : ""}"><div>${table}</div>${preview}</div>`;
 }
 

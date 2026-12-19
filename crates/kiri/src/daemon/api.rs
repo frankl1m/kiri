@@ -2137,8 +2137,8 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, wanted: &Plat
     if _pull_awake.is_some() {
         let _ = engine.vm();
     }
-    let tee = engine.pull_tee(!loopback);
-    let tee = tee.as_ref().map(|t| t as &dyn kiri_image::registry::LayerTee);
+    let tee_owner = engine.pull_tee(!loopback);
+    let tee = tee_owner.as_ref().map(|t| t as &dyn kiri_image::registry::LayerTee);
     let mut result = client.pull_tee(&engine.store, reference, wanted, &on_progress, &job.cancel, tee);
     // An image built only for amd64 runs through Rosetta, as on Docker Desktop.
     if let Err(kiri_image::registry::Error::NoPlatform { available, .. }) = &result {
@@ -2148,6 +2148,9 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, wanted: &Plat
             result = client.pull_tee(&engine.store, reference, &amd64, &on_progress, &job.cancel, tee);
         }
     }
+    // Release stream-unpack guards and layer pins right after `pull_tee` has
+    // published the image and run `finish_pull`, before `prune_layers` below (#1480).
+    drop(tee_owner);
     match result {
         Ok(image) => {
             engine.prune_layers();

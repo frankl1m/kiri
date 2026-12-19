@@ -49,6 +49,10 @@ mod compose;
 mod composetech;
 mod recheck;
 mod detail;
+// A container's files through the engine, for the Files tab where they aren't
+// on the host (Linux, #1346); its tests run on the Mac too.
+#[cfg(any(target_os = "linux", test))]
+mod containerfiles;
 mod hub;
 mod k8s;
 mod lastlogs;
