@@ -831,3 +831,4 @@ crates/kiri-init/src/linux/layers.rs::inventory_past_its_budget_reports_unmeasur
 crates/kiri-init/src/linux/layers.rs::recording_a_size_neither_revives_a_marker_nor_follows_a_link	#1476	Recording a layer's size must not bring back the marker of a layer retired meanwhile, clobber a concurrently replaced marker inode, or write through a link at the temporary name
 crates/kiri-init/src/linux/layers.rs::layers_left_unmeasured_are_measured_by_a_child	#1476	A layer larger than the boot's measuring budget was cut short at every boot and never measured, costing the whole budget each time
 crates/kiri-init/src/linux/layers.rs::failed_or_non_dir_layer_walk_returns_none	#1476	A failed or incomplete layer disk walk returned 0 or a partial count and would persist it permanently in the .done marker
+tests/ui/detail-terminal-complete.js	#1463	Tab in a container's Terminal prompt did nothing, so file and command names had to be typed whole

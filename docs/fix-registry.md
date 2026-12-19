@@ -19,6 +19,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Caused by: -
 - Check: `crates/kiri-init/src/linux/layers.rs::inventory_records_each_layer_size_in_its_marker_once`, `crates/kiri-init/src/linux/layers.rs::inventory_past_its_budget_reports_unmeasured_layers_as_zero`, `crates/kiri-init/src/linux/layers.rs::recording_a_size_neither_revives_a_marker_nor_follows_a_link`, `crates/kiri-init/src/linux/layers.rs::layers_left_unmeasured_are_measured_by_a_child`
 
+### #1463 UI: Tab completes in the container Terminal prompt (unreleased)
+- Fixes: #1463 (Tab in a container's Terminal prompt did nothing since #1372 kept it from moving the focus: each command runs on its own, so no shell waits behind the prompt to complete a name. Tab now asks the container which files, or commands on PATH, the word before the caret can become, fills in what they share, and lists them when they part there)
+- Caused: none known
+- Caused by: -
+- Check: `tests/ui/detail-terminal-complete.js`
+
 ### #1449 follow-up: macOS: keep active bind-mount cache leases warm when unrelated roots retire or are deleted (unreleased)
 - Fixes: no issue (#1449 follow-up; `kiri-watch` in `crates/kiri/src/daemon/watch.rs` sent `E\t/mnt/mac` on every `roots_changed`, and `is_local_volume()` returned `false` on `ENOENT` when an unrelated container's bind directory was deleted during its 3 s `KEEP_RECENT` window. Either path bumped `fc->epoch` globally, dropping warm metadata on other active bind mounts from 3-4 ms back to 26-50 ms and flaking back-to-back `bind-fast-cache` runs. `kiri-watch` now overlaps the replacement FSEvents stream before flushing and stopping the old one, skips `E\t/mnt/mac` when a live lease and continuous stream already cover all remaining roots, preserves confirmed local volume status across `ENOENT`/`ENOTDIR` while still revoking on remote mounts or `statfs` errors, shrinks `ACTIVE_ROOTS` before re-checking live containers on retirement, and serializes `L\t/mnt/mac` against `prepare_start`'s `E\t/mnt/mac` with `LEASE_LOCK` + `START_EXPIRE_SEQ` so a stale watcher snapshot cannot re-arm a revoked lease)
 - Caused: none known
