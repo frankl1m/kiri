@@ -372,7 +372,7 @@ fn accept(hub: &Arc<Hub>, first: Pipe, mode: Mode) {
             log(&format!("{name} connect: {e}"));
         } else {
             let hub = hub.clone();
-            thread::spawn(move || serve(&hub, pipe));
+            crate::win::spawn_logged("kiri-pipe-conn", move || serve(&hub, pipe));
         }
         // Every instance in use: wait for a client to go.
         let mut warned = false;
@@ -1933,7 +1933,10 @@ impl Bridge {
             }
             if kind == DIAL {
                 let b = self.clone();
-                thread::spawn(move || dialled(&b, id, &String::from_utf8_lossy(&data)));
+                if !crate::win::spawn_logged("kiri-dial", move || dialled(&b, id, &String::from_utf8_lossy(&data))) {
+                    // An empty answer is a refusal; `send` could block this thread.
+                    self.send_ctl(DIAL, id);
+                }
                 continue;
             }
             if kind == NOTE {
@@ -2568,11 +2571,16 @@ fn dialled(bridge: &Arc<Bridge>, id: u32, name: &str) {
     }
     let done = Arc::new(AtomicBool::new(false));
     let (p, b, w, d) = (pipe.clone(), bridge.clone(), window.clone(), done.clone());
-    let writer = thread::spawn(move || {
+    let writer = crate::win::spawn_thread("kiri-dial-write", move || {
         to_pipe(&p, &rx, &queued, (&b, id, &w));
         d.store(true, Ordering::SeqCst);
         p.cancel();
     });
+    let Ok(writer) = writer else {
+        bridge.conns.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+        let _ = bridge.send(CLOSE, id, &[]);
+        return;
+    };
     let mut buf = vec![0u8; 64 * 1024];
     let end = loop {
         if done.load(Ordering::SeqCst) {

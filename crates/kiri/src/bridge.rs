@@ -381,7 +381,11 @@ fn frames(input: &mut impl Read, out: &Out, starter: &Arc<Starter>, conns: &Arc<
                     continue;
                 };
                 if data.first() == Some(&b'+') && s.write_all(b"+\n").is_ok() {
-                    relay_dialled(id, s, out, starter, conns)?;
+                    // Out of threads or descriptors: only this connection ends.
+                    if relay_dialled(id, s, out, starter, conns).is_err() {
+                        conns.close(id);
+                        send(out, CLOSE, id, &[])?;
+                    }
                 } else {
                     let why = String::from_utf8_lossy(data.get(1..).unwrap_or_default()).replace('\n', " ");
                     let _ = s.write_all(format!("-{why}\n").as_bytes());
