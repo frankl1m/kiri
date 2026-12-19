@@ -242,10 +242,11 @@ fn serve_with(listener: &UnixListener, alive: &OwnedFd, line: &[u8], dial: Dial,
 fn relay(c: UnixStream, mut host: UnixStream, line: &[u8]) -> io::Result<()> {
     host.write_all(line)?;
     let (mut c2, mut host2) = (c.try_clone()?, host.try_clone()?);
-    let up = std::thread::spawn(move || {
+    // Not `thread::spawn`, which panics when out of threads: only this connection ends.
+    let up = std::thread::Builder::new().spawn(move || {
         let _ = io::copy(&mut c2, &mut host2);
         let _ = host2.shutdown(std::net::Shutdown::Write);
-    });
+    })?;
     let (mut c, mut host) = (c, host);
     let _ = io::copy(&mut host, &mut c);
     let _ = c.shutdown(std::net::Shutdown::Write);
