@@ -242,10 +242,11 @@ fn serve_with(listener: &UnixListener, alive: &OwnedFd, line: &[u8], dial: Dial,
 fn relay(c: UnixStream, mut host: UnixStream, line: &[u8]) -> io::Result<()> {
     host.write_all(line)?;
     let (mut c2, mut host2) = (c.try_clone()?, host.try_clone()?);
-    let up = std::thread::spawn(move || {
+    // Not `thread::spawn`, which panics (and so ends every relay of the step) when out of threads.
+    let up = std::thread::Builder::new().name("ssh-relay".into()).spawn(move || {
         let _ = io::copy(&mut c2, &mut host2);
         let _ = host2.shutdown(std::net::Shutdown::Write);
-    });
+    })?;
     let (mut c, mut host) = (c, host);
     let _ = io::copy(&mut host, &mut c);
     let _ = c.shutdown(std::net::Shutdown::Write);
@@ -293,6 +294,27 @@ mod tests {
         drop(w);
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Runs again in a process of its own whose threads ask for a stack no
+    /// machine has, so every one fails to start, as when out of threads.
+    #[test]
+    fn out_of_threads_closes_only_that_relay() {
+        if std::env::var_os("KIRI_TEST_NO_THREADS").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "linux::stepssh::tests::out_of_threads_closes_only_that_relay", "--test-threads=1"])
+                .env("KIRI_TEST_NO_THREADS", "1")
+                .env("RUST_MIN_STACK", (1u64 << 60).to_string())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"), "the test did not run again");
+            return;
+        }
+        let (mut client, c) = UnixStream::pair().unwrap();
+        let (host, _agent) = UnixStream::pair().unwrap();
+        assert!(relay(c, host, b"token\n").is_err());
+        assert_eq!(client.read(&mut [0u8; 1]).unwrap(), 0, "the connection is closed");
     }
 
     /// An accept that fails (out of descriptors) on a listener that

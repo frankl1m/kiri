@@ -1934,7 +1934,8 @@ impl Bridge {
             if kind == DIAL {
                 let b = self.clone();
                 if !crate::win::spawn_logged("kiri-dial", move || dialled(&b, id, &String::from_utf8_lossy(&data))) {
-                    let _ = self.send(DIAL, id, b"-out of threads");
+                    // An empty answer is a refusal; `send` could block this thread.
+                    self.send_ctl(DIAL, id);
                 }
                 continue;
             }

@@ -18,7 +18,7 @@ setTimeout(() => {
     input.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
     return execs().length > n ? execs().at(-1).path : null;
   };
-  const answer = (cmd, lines, code = 0) => kiri.on({ type: "exec", id: container.Id, cmd, code, output: lines.map((l) => l + "\r\n").join("") + "\n\x1eroot\x1fredis\x1f/data" });
+  const answer = (cmd, lines, code = 0) => kiri.on({ type: "exec", id: container.Id, cmd, code, output: lines.map((l) => l + "\r\n").join("") });
   const complete = (value, lines, code) => { const cmd = tab(value); check(cmd, "Tab asked the container nothing"); answer(cmd, lines, code); return input.value; };
   const is = (got, want) => check(got === want, `got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
 
@@ -42,7 +42,8 @@ setTimeout(() => {
     is(complete("cat it\\'", ["it's "]), "cat it\\'s ");
   });
   test("a word with a quote or $ in it asks nothing", () => {
-    check(tab("cat 'a") === null && tab("cat $HO") === null && tab("") === null, "Tab asked for a word it can't complete");
+    for (const line of ["cat 'a", "cat $HO", "", 'cat "my f', "echo 'a; gr"]) check(tab(line) === null, `Tab asked about ${line}`);
+    check(tab("cat 'a b' it\\'s f"), "Tab asked nothing after quotes that were closed");
   });
   test("an answer for a line since changed, or a failed one, changes nothing", () => {
     const cmd = tab("cat a");
@@ -50,6 +51,22 @@ setTimeout(() => {
     answer(cmd, ["abc "]);
     is(input.value, "cat b");
     is(complete("cat a", ["abc "], 126), "cat a");
+  });
+  test("a late answer does not bring back the folder it was asked in", () => {
+    const cmd = tab("cat a");
+    check(!cmd.includes("$PWD"), "the completion reports a folder");
+    kiri.on({ type: "exec", id: container.Id, cmd: "cd /tmp", code: 0, output: "\n\x1eroot\x1fredis\x1f/tmp" });
+    answer(cmd, ["abc "]);
+    is(ui.detail.term.cwd, "/tmp");
+  });
+  test("a name with the prompt's marker in it is only a name", () => {
+    const { user, host, cwd } = ui.detail.term;
+    complete("cat a", ["a\x1emallory\x1fh\x1f/x "]);
+    complete("cat a", ["a\x1eb "]);
+    is(JSON.stringify([ui.detail.term.user, ui.detail.term.host, ui.detail.term.cwd]), JSON.stringify([user, host, cwd]));
+  });
+  test("half an emoji is never filled in", () => {
+    is(complete("cat a", ["a\u{1F600} ", "a\u{1F601} "]), "cat a");
   });
   report(results);
 }, 20);
