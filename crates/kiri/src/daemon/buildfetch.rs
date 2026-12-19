@@ -479,7 +479,8 @@ impl Write for Bounded<'_> {
 fn while_not_cancelled<T>(agent: &ureq::Agent, cancel: &Cancel, f: impl FnOnce() -> T) -> T {
     let done = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|s| {
-        let watcher = s.spawn(|| {
+        // Out of threads the request still runs; only a cancel takes longer.
+        let watcher = std::thread::Builder::new().spawn_scoped(s, || {
             while !done.load(std::sync::atomic::Ordering::SeqCst) {
                 if cancel.is_cancelled() {
                     agent.clone().shutdown();
@@ -490,7 +491,9 @@ fn while_not_cancelled<T>(agent: &ureq::Agent, cancel: &Cancel, f: impl FnOnce()
         });
         let r = f();
         done.store(true, std::sync::atomic::Ordering::SeqCst);
-        watcher.thread().unpark();
+        if let Ok(w) = watcher {
+            w.thread().unpark();
+        }
         r
     })
 }

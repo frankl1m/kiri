@@ -970,7 +970,8 @@ impl Plugins {
         }
         let me = Arc::clone(self);
         let ev = event.to_owned();
-        std::thread::spawn(move || {
+        // Out of threads, the plugins miss this event and the daemon goes on.
+        let _ = std::thread::Builder::new().spawn(move || {
             for id in targets {
                 let _ = me.run_job(&id, json!({ "kind": "event", "event": ev, "data": data }));
             }
