@@ -5561,7 +5561,9 @@ fn switched_to(uid: libc::uid_t, gid: libc::gid_t, groups: &[libc::gid_t]) -> io
     Ok(())
 }
 
-fn enter_cwd(cwd: &CStr) -> io::Result<()> {
+/// Enters the working directory. `create` makes a missing one first, as
+/// a run does; an exec never does (see `finish_child`).
+fn enter_cwd(cwd: &CStr, create: bool) -> io::Result<()> {
     // After pivot_root / setns(mnt), `/` is already the container's rootfs.
     // Call `chdir(2)` directly without opening directory descriptors (an
     // `inroot::open` walk would materialize its own dir fds at /proc/self/fd/3..7
@@ -5569,7 +5571,7 @@ fn enter_cwd(cwd: &CStr) -> io::Result<()> {
     // SAFETY: `cwd` is a valid NUL-terminated path.
     if unsafe { libc::chdir(cwd.as_ptr()) } != 0 {
         let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ENOENT) {
+        if create && err.raw_os_error() == Some(libc::ENOENT) {
             let path = Path::new(std::ffi::OsStr::from_bytes(cwd.to_bytes()));
             if fs::create_dir_all(path).is_ok() {
                 // SAFETY: `cwd` is a valid NUL-terminated path.
@@ -5789,7 +5791,12 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool, rlimits_applied: b
     // whose WorkingDir is 0700 for another uid (e.g. distroless /home/nonroot
     // overridden with runAsUser: 1000) succeed; if root itself gets EACCES
     // (e.g. root-squashed mount), retry after switching user.
-    let cwd_res = enter_cwd(&p.cwd);
+    // Only a run creates a missing working directory. Docker's exec (runc
+    // exec) fails with ENOENT and never runs the command, so an exec here
+    // must not mkdir it, least of all as root before the switch to the
+    // exec's user (#1461). Only `exec_setup` passes `console = false`.
+    let create_cwd = console;
+    let cwd_res = enter_cwd(&p.cwd, create_cwd);
     // SAFETY: plain id-setting syscalls; `groups` outlives setgroups.
     unsafe {
         if libc::setgroups(groups.len() as _, groups.as_ptr()) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
@@ -5806,7 +5813,7 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool, rlimits_applied: b
     // fails the start, as runc 1.1.12 does.
     if let Err(e) = cwd_res {
         if e.kind() == io::ErrorKind::PermissionDenied && uid != 0 {
-            enter_cwd(&p.cwd).unwrap_or_else(|e| fail("working directory", e));
+            enter_cwd(&p.cwd, create_cwd).unwrap_or_else(|e| fail("working directory", e));
         } else {
             fail("working directory", e);
         }

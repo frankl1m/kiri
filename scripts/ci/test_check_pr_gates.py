@@ -230,6 +230,28 @@ class ClosingIssuesGateTests(unittest.TestCase):
             )
             self.assertEqual(rc_ok, 0)
 
+    def test_rejects_ai_coauthor_and_session_trailers_even_with_skip_issue_check(self):
+        bad_msgs = [
+            "Fix bug\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\n",
+            "Fix bug\n\nCo-authored-by: Claude <noreply@anthropic.com>\n",
+            "Fix bug\n\nClaude-Session: https://claude.ai/code/session_123\n",
+            "Fix bug\n\nCo-authored-by: Codex <noreply@openai.com>\n",
+            "Fix bug\n\nCo-authored-by: GitHub Copilot <copilot@github.com>\n",
+            "Fix bug\n\nCo-authored-by: Gemini 4 Neon <gemini@google.com>\n",
+            "Fix bug\n\nGenerated with [Claude Code](https://claude.ai/code)\n",
+        ]
+        for msg in bad_msgs:
+            errs = gates.check_ai_commit_trailers([msg])
+            self.assertEqual(len(errs), 1, f"expected rejection for {msg!r}, got {errs}")
+
+        # Human co-authors (including a human named Jean-Claude) remain allowed.
+        good_msgs = [
+            "Fix bug\n\nCo-authored-by: Jane Doe <jane@example.com>\n",
+            "Fix bug\n\nCo-authored-by: Jean-Claude Dupont <jc@example.com>\n",
+            "Fix bug\n\nMentions Claude in normal prose without a trailer.\n",
+        ]
+        self.assertEqual(gates.check_ai_commit_trailers(good_msgs), [])
+
 
 class CheckRegressionsTableTests(unittest.TestCase):
     def test_real_repository_regressions_table_is_clean(self):
