@@ -37,6 +37,10 @@ const UDP_RELAY_PORT: u32 = 1029;
 /// sometimes drops; agents before it have only `RELAY_PORT`.
 const RELAY_FRAMED_PORT: u32 = 1030;
 static NO_FRAMED_RELAY: AtomicBool = AtomicBool::new(false);
+static FRAMED_RELAY_SEEN: AtomicBool = AtomicBool::new(false);
+/// The VM also refuses a dial when a burst fills its queue: the waits before
+/// trying again. Nothing has been sent by then, so nothing is sent twice.
+const REFUSED_WAITS: [Duration; 5] = [Duration::from_millis(5), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(40), Duration::from_millis(80)];
 /// A UDP client quiet this long has its session closed, as conntrack does.
 const UDP_IDLE: Duration = Duration::from_secs(60);
 /// Port-53 DNS queries churn many short-lived client ports, so reap faster
@@ -1930,24 +1934,44 @@ pub fn open_relay(vm: &VmLink, ip: [u8; 4], port: u16) -> io::Result<kiri_vmm::V
     Ok(guest)
 }
 
-/// `open_relay` on the agent's framed port, where it has one; true if so.
-fn open_framed_relay(vm: &VmLink, ip: [u8; 4], port: u16) -> io::Result<(kiri_vmm::VsockStream, bool)> {
-    check_open_endpoint(ip, false, &current_internal_subnets())?;
-    if !NO_FRAMED_RELAY.load(Ordering::Relaxed) {
-        match vm.connect(RELAY_FRAMED_PORT) {
+/// Dials the agent's framed port. `None` for an older agent, which has none:
+/// one that refuses every try and never took one. An agent that has taken one
+/// is only busy, and is never left for the port that can lose a reply's end.
+fn dial_framed<T>(seen: &AtomicBool, none: &AtomicBool, mut connect: impl FnMut() -> io::Result<T>) -> io::Result<Option<T>> {
+    if none.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let mut waits = REFUSED_WAITS.iter();
+    loop {
+        match connect() {
             Ok(guest) => {
-                let mut header = [0u8; 6];
-                header[..4].copy_from_slice(&ip);
-                header[4..].copy_from_slice(&port.to_be_bytes());
-                std::fs::File::from(guest.fd.try_clone()?).write_all(&header)?;
-                return Ok((guest, true));
+                seen.store(true, Ordering::Relaxed);
+                return Ok(Some(guest));
             }
-            // An older agent: nothing listens there.
-            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => NO_FRAMED_RELAY.store(true, Ordering::Relaxed),
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => match waits.next() {
+                Some(wait) => std::thread::sleep(*wait),
+                None if seen.load(Ordering::Relaxed) => return Err(e),
+                None => {
+                    none.store(true, Ordering::Relaxed);
+                    return Ok(None);
+                }
+            },
             Err(e) => return Err(e),
         }
     }
-    Ok((open_relay(vm, ip, port)?, false))
+}
+
+/// `open_relay` on the agent's framed port, where it has one; true if so.
+fn open_framed_relay(vm: &VmLink, ip: [u8; 4], port: u16) -> io::Result<(kiri_vmm::VsockStream, bool)> {
+    check_open_endpoint(ip, false, &current_internal_subnets())?;
+    let Some(guest) = dial_framed(&FRAMED_RELAY_SEEN, &NO_FRAMED_RELAY, || vm.connect(RELAY_FRAMED_PORT))? else {
+        return Ok((open_relay(vm, ip, port)?, false));
+    };
+    let mut header = [0u8; 6];
+    header[..4].copy_from_slice(&ip);
+    header[4..].copy_from_slice(&port.to_be_bytes());
+    std::fs::File::from(guest.fd.try_clone()?).write_all(&header)?;
+    Ok((guest, true))
 }
 
 #[derive(Debug)]
@@ -6449,6 +6473,27 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         super::spawn_relay("kiri-test", move || drop((theirs, permit)));
         assert_eq!(ours.read(&mut [0u8; 1]).unwrap(), 0, "the connection is closed");
         assert_eq!(TCP_SESSIONS.load(std::sync::atomic::Ordering::SeqCst), 0, "its permit is freed");
+    }
+
+    #[test]
+    fn a_busy_vm_is_dialled_again_and_never_taken_for_an_older_one() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let refused = || std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        // Refused twice in a burst, then taken.
+        let (seen, none, mut tries) = (AtomicBool::new(false), AtomicBool::new(false), 0);
+        let got = super::dial_framed(&seen, &none, || {
+            tries += 1;
+            if tries < 3 { Err(refused()) } else { Ok(tries) }
+        });
+        assert_eq!(got.unwrap(), Some(3));
+        // Refused every time later: that connection fails, the next is framed.
+        assert_eq!(super::dial_framed::<()>(&seen, &none, || Err(refused())).unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
+        assert!(!none.load(Ordering::Relaxed));
+        assert_eq!(super::dial_framed(&seen, &none, || Ok(1)).unwrap(), Some(1));
+        // An agent that never took one is an older one, and isn't asked again.
+        let seen = AtomicBool::new(false);
+        assert_eq!(super::dial_framed::<()>(&seen, &none, || Err(refused())).unwrap(), None);
+        assert_eq!(super::dial_framed::<()>(&seen, &none, || panic!("asked again")).unwrap(), None);
     }
 
     fn open_fd_count_for_test() -> usize {
