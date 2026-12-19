@@ -1139,6 +1139,23 @@ t layer-gc-container-keeps-layer "KEPT-THEN-FREED" '
     echo "kept=$kept base=$base after=$after"
   fi
 '
+# Kiri Kubernetes node container (`kiri-k8s` with `dev.kiri.k8s` label) keeps
+# `/`, `/sys`, `/run`, and `/var/run` as shared mounts across starts and
+# restarts so CNIs like Cilium can use bidirectional mount propagation on
+# `/sys/fs/bpf`, while ordinary privileged containers stay private (#1420).
+t k8s-rootfs-rshared "start=4 restart=4 other=0" '
+  docker rm -f kiri-k8s >/dev/null 2>&1
+  count_shared() {
+    docker exec "$1" awk '\''$5=="/"||$5=="/sys"||$5=="/run"||$5=="/var/run"{sub(/ - .*/,""); if(/ shared:/)n++} END{print n+0}'\'' /proc/self/mountinfo
+  }
+  docker run -d --name kiri-k8s --privileged --label dev.kiri.k8s=1 --tmpfs /run --tmpfs /var/run alpine sleep 60 >/dev/null
+  s1=$(count_shared kiri-k8s)
+  docker restart kiri-k8s >/dev/null
+  s2=$(count_shared kiri-k8s)
+  o=$(docker run --rm --privileged --tmpfs /run --tmpfs /var/run alpine awk '\''$5=="/"||$5=="/sys"||$5=="/run"||$5=="/var/run"{sub(/ - .*/,""); if(/ shared:/)n++} END{print n+0}'\'' /proc/self/mountinfo)
+  docker rm -f kiri-k8s >/dev/null 2>&1
+  echo "start=$s1 restart=$s2 other=$o"
+'
 $D rm -f "$N" >/dev/null
 # An engine in a user namespace (nested Docker, Sysbox, Coder, CI; #597),
 # where the kernel refuses mknod of a device and raising nofile past the

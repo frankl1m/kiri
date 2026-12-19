@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use self::manifest::{Gate, Manifest, TONES, url_host};
+use self::manifest::{Gate, Manifest, url_host};
 use self::runtime::{CallReply, PluginProc, Spawner};
 
 const ACTIVITY_MAX: usize = 500;
@@ -1919,11 +1919,6 @@ fn copy_dir_all(src: &Path, dst: &Path, files: &mut usize, bytes: &mut u64) -> i
 /// Check if a `url` is allowed for an external open (https only, host in sites or homepage).
 pub fn is_safe_url(url: &str) -> bool {
     url_host(url).is_some()
-}
-
-/// Validate that a `TONE` string is in the contract's vocabulary.
-pub fn is_valid_tone(t: &str) -> bool {
-    TONES.contains(&t)
 }
 
 const SCREENSHOT_MAX_BYTES: usize = 512 << 10;

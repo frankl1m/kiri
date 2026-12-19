@@ -576,6 +576,14 @@ tr.pulling td { color: var(--muted); }
 .pill.failed::before { background: var(--red); }
 .pill.killed { color: var(--sun-text); }
 .pill.killed::before { background: var(--sun); }
+/* A health check's state (#1312): yellow while it starts, red once it fails. */
+.pill.h-starting::before { background: var(--sun); }
+.pill.h-unhealthy::before { background: var(--red); }
+/* Its word goes under the uptime, as the image does under the name: a narrow State column has no room beside it. */
+.health { color: var(--muted); font-size: var(--fs-small); }
+.health.h-starting { color: var(--sun-text); }
+.health.h-unhealthy, .card .pill.h-unhealthy { color: var(--red-text); }
+.col-state .health { display: block; margin-inline-start: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 a.port { color: var(--blue-light); text-decoration: none; cursor: pointer; }
 a.port:hover { text-decoration: underline; }
 .nowrap { white-space: nowrap; }
@@ -1147,8 +1155,8 @@ tr[data-rowopen] .sel, .sel { cursor: text; -webkit-user-select: text; user-sele
 .empty { display: grid; place-items: center; text-align: center; height: 100%; min-height: 300px; }
 .empty .art { width: 64px; height: 64px; margin: 0 auto 14px; color: var(--faint); }
 .empty h3 { font-size: var(--fs-head); margin-bottom: 6px; }
-.empty p { color: var(--muted); max-width: 340px; margin: 0 auto 16px; }
-.empty code { white-space: nowrap; font: var(--fs-mono) var(--mono-font); background: var(--raised); border: 1px solid var(--line); padding: 2px 7px; border-radius: 6px; color: var(--text); }
+.empty p { color: var(--muted); max-width: 340px; margin: 0 auto 16px; line-height: 1.75; }
+.empty code { white-space: nowrap; font: var(--fs-mono) var(--mono-font); background: var(--raised); border: 1px solid var(--line); padding: 1px 7px; border-radius: 6px; color: var(--text); }
 
 /* Row actions: always visible in their own column, never over the data. */
 td.actions { width: 1%; white-space: nowrap; text-align: var(--end); }
@@ -3281,6 +3289,10 @@ function exitWord(code) {
 }
 // Ended by the VM stopping, or by a stop or kill (an app often exits 143 on SIGTERM); 137 still reads Killed.
 const stoppedNotFailed = (c) => c.KiriVmStopped || (c.KiriStoppedByUser && exitCode(c) !== 137);
+/* A running container's health check, as the engine puts it in Status: `Up 2 minutes (health: starting)`. */
+const health = (c) => (c.State === "running" && c.KiriStartedAt && /\((?:health: )?(starting|healthy|unhealthy)\)$/.exec(c.Status || "")?.[1]) || "";
+const healthClass = (c) => (health(c) ? ` h-${health(c)}` : "");
+const healthWord = (c) => ({ starting: tr("starting"), healthy: tr("healthy"), unhealthy: tr("unhealthy") })[health(c)] || "";
 function statusText(c) {
   if (c.State === "exited" && c.KiriOOMKilled) return tr("Out of memory");
   if (c.State === "running" && c.KiriStartedAt) return tr("Up {time}", { time: since(c.KiriStartedAt) });
@@ -3290,7 +3302,7 @@ function statusText(c) {
 }
 /* The hover text: when it stopped, and Docker's own words for a failure. */
 function statusTitle(c) {
-  if (c.State !== "exited") return statusText(c);
+  if (c.State !== "exited") return [statusText(c), healthWord(c)].filter(Boolean).join(" · ");
   const when = c.KiriFinishedAt ? tr("{time} ago", { time: since(c.KiriFinishedAt) }) : shortStatus(c.Status).replace(/^Exited \(-?\d+\) /, "");
   const code = exitCode(c);
   if (c.KiriOOMKilled) return ui.mem?.ceiling ? tr("Stopped {when}: its memory ran out (the VM has {mem})", { when, mem: memText(ui.mem.ceiling) }) : tr("Stopped {when}: its memory ran out", { when });
@@ -3309,7 +3321,7 @@ function exitClass(c) {
    stopped: the Containers tabs and Images' Used by. */
 const ctrState = (c) => (c.State === "running" || c.State === "paused" ? "running" : c.State === "dead" || exitClass(c) === " failed" ? "failed" : "stopped");
 /* The status pill, marked so the ticker below can redraw its text alone. */
-const statusPill = (c) => `<span class="pill ${esc(c.State)}${exitClass(c)}" data-live="${esc(c.Id)}" title="${esc(statusTitle(c))}">${esc(statusText(c))}</span>`;
+const statusPill = (c) => `<span class="pill ${esc(c.State)}${exitClass(c)}${healthClass(c)}" data-live="${esc(c.Id)}" title="${esc(statusTitle(c))}">${esc(statusText(c))}</span>${health(c) ? `<span class="health${healthClass(c)}" title="${esc(healthWord(c))}">${esc(healthWord(c))}</span>` : ""}`;
 /* Every second, the live pills' text: nothing else is redrawn. */
 setInterval(() => {
   let refit = false;
@@ -6553,8 +6565,9 @@ function cmpSvcPill(p, svc) {
   const c = ui.containers.find((x) => x.Id === m.id);
   // On a map card the state stays readable beside a long name: its short form, the whole of it in the title.
   const state = c?.State || m.state, full = c ? statusTitle(c) : m.status;
-  const word = state === "restarting" ? tr("Restarting") : c ? statusText(c) : m.status;
-  return `<span class="pill ${esc(state)}${c ? exitClass(c) : ""}"${c && state !== "restarting" ? ` data-live="${esc(c.Id)}"` : ""} title="${esc(full)}">${esc(word)}</span>`;
+  const ill = c && state !== "restarting" && health(c) !== "healthy" ? healthWord(c) : "";
+  const word = state === "restarting" ? tr("Restarting") : ill || (c ? statusText(c) : m.status);
+  return `<span class="pill ${esc(state)}${c ? exitClass(c) + healthClass(c) : ""}"${c && state !== "restarting" && !ill ? ` data-live="${esc(c.Id)}"` : ""} title="${esc(full)}">${esc(word)}</span>`;
 }
 // A project's warning (a file Kiri can't check with its secrets hidden): the project's page says it in full, its row in the list too.
 // A secret used in a container name or image (namewarn) says so too, with the other warning or alone.
@@ -7467,9 +7480,16 @@ $("content").addEventListener("scroll", closeMenu);
    pointer. Closing one near the end of the list leaves less to scroll, so the
    browser would pull the list down and the header away from the pointer;
    instead a gap holds the bottom, gone once the list is scrolled back up past it. */
+function isComposeCollapseKey(k) {
+  return typeof k === "string" && k.length > 0 && !k.startsWith("img:") && !k.startsWith("ns:");
+}
 function toggleGroup(el) {
   const g = el.dataset.group, c = $("content"), before = el.getBoundingClientRect().top;
   ui.collapsed.has(g) ? ui.collapsed.delete(g) : ui.collapsed.add(g);
+  if (ui.view === "compose" && isComposeCollapseKey(g)) {
+    prefs.composeCollapsed = [...ui.collapsed].filter(isComposeCollapseKey);
+    send("setpref", { name: "composeCollapsed", value: prefs.composeCollapsed });
+  }
   render();
   const now = c.querySelector(`tr.group[data-group="${CSS.escape(g)}"]`);
   if (!now) return;
@@ -10648,7 +10668,7 @@ window.kiri = {
       case "vmrestarted": if (e.ok) { ui.resSaved = false; ui.vmNetSaved = false; } if (ui.restarting?.kind === "vm") stopRestartOverlay(); if (ui.view === "settings") render(); break;
       case "enginerestarted": if (ui.restarting?.kind === "engine") stopRestartOverlay(); if (!e.error) engineToast(e); break;
       case "view": if (empty[e.view] || e.view === "settings") show(e.view); break;
-      case "prefs": { const was = prefs.lang; Object.assign(prefs, e.prefs || {}); const first = !prefsIn; prefsIn = true; if (prefs.lang !== was) relang(); window.KIRI_PLUGINS?.syncEnabled?.(); applyPrefs(); render(); paintEngine(); renderStatus(); if (first) starUse(); break; }
+      case "prefs": { const was = prefs.lang; Object.assign(prefs, e.prefs || {}); const first = !prefsIn; prefsIn = true; if (first && Array.isArray(prefs.composeCollapsed)) { for (const k of prefs.composeCollapsed) if (isComposeCollapseKey(k)) ui.collapsed.add(k); } if (prefs.lang !== was) relang(); window.KIRI_PLUGINS?.syncEnabled?.(); applyPrefs(); render(); paintEngine(); renderStatus(); if (first) starUse(); break; }
       case "star": if (e.ask) starAsked(e); else if ("starred" in e) starStarred(!!e.starred); break;
       case "domains": ui.suffix = e.suffix; ui.domainsOn = e.on; ui.https = !!e.https; render(); break;
       case "langpick": langPick(); break;

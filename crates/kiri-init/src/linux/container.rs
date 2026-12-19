@@ -556,6 +556,9 @@ struct Prepared {
     userns_root: Option<(u32, u32)>,
     /// Timer slack in nanoseconds for the container's PID 1 (`timerslack_ns`).
     timer_slack_ns: Option<u64>,
+    /// Remount the container's mount tree recursively shared after `pivot_root`
+    /// (`rootfs_prop\trshared`), used for the privileged K3s node container (#1420).
+    rootfs_rshared: bool,
     /// Ulimits, groups and device nodes from the `opts` lines.
     host: HostApplied,
     /// The child's end of the pipe that says its root is in place (mounts
@@ -1041,6 +1044,7 @@ pub fn spawn_with_rootfs(
         prepared.domainname = None;
     }
     prepared.timer_slack_ns = host.timer_slack_ns;
+    prepared.rootfs_rshared = host.rootfs_rshared;
     prepared.host = HostApplied {
         rlimits: host.rlimits.clone(),
         groups: host.groups.clone(),
@@ -1093,7 +1097,7 @@ pub fn spawn_with_rootfs(
         undo_now(&undo, remove);
         e
     };
-    if !prepared.privileged && prepared.mounts.iter().filter_map(|m| m.propagation).any(Propagation::is_shared) {
+    if !prepared.privileged && (host.rootfs_rshared || prepared.mounts.iter().filter_map(|m| m.propagation).any(Propagation::is_shared)) {
         return Err(cleanup(io::Error::new(
             io::ErrorKind::InvalidInput,
             "shared mount propagation requires a privileged container",
@@ -1802,11 +1806,6 @@ static VOLATILE_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::At
 #[allow(dead_code)]
 pub(super) fn mount_rootfs(paths: &Paths, id: &str, image_layers: &[&str], writable: bool) -> io::Result<PathBuf> {
     mount_rootfs_opts_labeled(paths, id, image_layers, writable, false, None)
-}
-
-#[allow(dead_code)]
-pub(super) fn mount_rootfs_opts(paths: &Paths, id: &str, image_layers: &[&str], writable: bool, volatile: bool) -> io::Result<PathBuf> {
-    mount_rootfs_opts_labeled(paths, id, image_layers, writable, volatile, None)
 }
 
 pub(super) fn mount_rootfs_opts_labeled(
@@ -2580,6 +2579,7 @@ fn prepare(argv: StrList<'_>, env: StrList<'_>, cwd: &str, user: &str, hostname:
         userns_join: None,
         userns_root: None,
         timer_slack_ns: None,
+        rootfs_rshared: false,
         step: flags & run_flags::STEP != 0,
         host: HostApplied::default(),
         root_ready: None,
@@ -3108,6 +3108,24 @@ fn pivot_with_propagation(rootfs: &CStr, rootfs_prop: Option<Propagation>) -> Re
     drop(newroot);
     if let Some(prop) = rootfs_prop {
         sys::remount(c"/", prop.non_recursive_flag()).map_err(|e| ("rootfs propagation", e))?;
+    }
+    Ok(())
+}
+
+/// Makes the container's own mount tree recursively shared after `pivot_root`
+/// so nested Kubernetes CNIs such as Cilium find shared mounts on `/`, `/sys`,
+/// `/run`, and `/var/run` persistently across restarts without leaking mounts
+/// back to the host (#1420).
+fn apply_rootfs_rshared(rootfs_prop: Option<Propagation>) -> Result<(), (&'static str, io::Error)> {
+    if rootfs_prop.is_none() {
+        return sys::remount(c"/", libc::MS_REC | libc::MS_SHARED).map_err(|e| ("make rootfs rshared", e));
+    }
+    for mp in [c"/sys", c"/run", c"/var/run"] {
+        if let Err(e) = sys::remount(mp, libc::MS_REC | libc::MS_SHARED)
+            && !matches!(e.raw_os_error(), Some(libc::ENOENT | libc::EINVAL))
+        {
+            return Err(("make system mount rshared", e));
+        }
     }
     Ok(())
 }
@@ -4838,6 +4856,7 @@ fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
         userns_join,
         userns_root: _,
         timer_slack_ns: _,
+        rootfs_rshared: _,
         // Paths, numbers and names only.
         host: HostApplied {
             rlimits: _,
@@ -5137,6 +5156,9 @@ fn container_child(p: &mut Prepared, rootfs: &CStr, io: &ChildStdio, close_first
 
     if !joining_userns {
         pivot_with_propagation(rootfs, rootfs_prop).unwrap_or_else(|(what, e)| fail(what, e));
+        if p.rootfs_rshared && p.privileged {
+            apply_rootfs_rshared(rootfs_prop).unwrap_or_else(|(what, e)| fail(what, e));
+        }
         // Docker creates a missing working directory (mkdir -p) as root, 0755,
         // before it switches user and before the root goes read-only, so both
         // `-u 1000 -w /missing` and `--read-only -w /missing` start (#370).
@@ -9495,6 +9517,128 @@ mod tests {
         assert!(!priv_saw_host, "default private container must not see later host mounts");
 
         unsafe { libc::umount2(host_shared_c.as_ptr(), libc::MNT_DETACH) };
+        let _ = fs::remove_dir_all(&base);
+        unsafe { libc::_exit(0) };
+    }
+
+    /// Regression test for #1420: `apply_rootfs_rshared(None)` after `pivot_with_propagation`
+    /// makes `/`, `/sys`, `/run`, and `/var/run` shared mounts inside the container
+    /// (so Cilium's `/sys/fs/bpf` and `/run` propagation checks pass after restarts)
+    /// without sharing any peer group with the host mount namespace.
+    #[test]
+    fn rootfs_rshared_makes_sys_and_run_shared_without_leaking_to_host() {
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let harness = unsafe { libc::fork() };
+        assert!(harness >= 0);
+        if harness > 0 {
+            let mut st = 0;
+            unsafe { libc::waitpid(harness, &mut st, 0) };
+            assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0, "rootfs_rshared harness failed (status {st})");
+            return;
+        }
+        use std::fs;
+        use std::io::{self, Read, Write};
+        use std::os::fd::AsFd;
+        use std::path::Path;
+
+        super::sys::unshare(libc::CLONE_NEWNS).unwrap();
+        super::sys::remount(c"/", libc::MS_REC | libc::MS_PRIVATE).unwrap();
+
+        let base = std::env::temp_dir().join(format!("kiri-1420-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let host_dir = base.join("host_shared");
+        let rootfs = base.join("rootfs");
+        fs::create_dir_all(&host_dir).unwrap();
+        fs::create_dir_all(&rootfs).unwrap();
+        let host_dir_c = super::sys::cstr(&host_dir).unwrap();
+        let rootfs_c = super::sys::cstr(&rootfs).unwrap();
+        super::sys::mount(&host_dir_c, &host_dir_c, c"none", libc::MS_BIND | libc::MS_REC, None).unwrap();
+        super::sys::remount(&host_dir_c, libc::MS_REC | libc::MS_SHARED).unwrap();
+        super::sys::mount(c"tmpfs", &rootfs_c, c"tmpfs", 0, Some(c"size=4m")).unwrap();
+        for d in ["proc", "sys", "run", "var/run", "host"] {
+            fs::create_dir_all(rootfs.join(d)).unwrap();
+        }
+
+        let (p2c_r, p2c_w) = super::sys::pipe().unwrap();
+        let (c2p_r, c2p_w) = super::sys::pipe().unwrap();
+        let mount_lines = [
+            format!("{}\t/host\trw", host_dir.display()),
+            "tmpfs\t/run\ttmpfs".to_owned(),
+            "tmpfs\t/var/run\ttmpfs".to_owned(),
+        ];
+        let mounts = super::parse_mount_lines(mount_lines.iter().map(String::as_str)).unwrap();
+        let rprop = super::rootfs_propagation(&mounts);
+        assert_eq!(rprop, None);
+
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            drop(p2c_w);
+            drop(c2p_r);
+            let mut pr = fs::File::from(p2c_r);
+            let mut cw = fs::File::from(c2p_w);
+            let ok = (|| -> io::Result<()> {
+                super::sys::unshare(libc::CLONE_NEWNS)?;
+                super::sys::remount(c"/", libc::MS_REC | libc::MS_PRIVATE)?;
+                if unsafe { libc::chdir(rootfs_c.as_ptr()) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                super::sys::mount(c"proc", c"proc", c"proc", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC, None)?;
+                super::sys::mount(c"sysfs", c"sys", c"sysfs", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC, None)?;
+                let root = super::inroot::open_root(Path::new("."))?;
+                for m in &mounts {
+                    super::apply_mount_with_prop(root.as_fd(), None, m, true, rprop)?;
+                }
+                super::pivot_with_propagation(&rootfs_c, rprop).map_err(|(_, e)| e)?;
+                super::apply_rootfs_rshared(rprop).map_err(|(_, e)| e)?;
+
+                let mi = fs::read_to_string("/proc/self/mountinfo")?;
+                let is_shared = |mp: &str| {
+                    mi.lines().any(|line| {
+                        let Some((before, _)) = line.split_once(" - ") else { return false };
+                        let cols: Vec<&str> = before.split(' ').collect();
+                        cols.get(4) == Some(&mp) && cols[6..].iter().any(|opt| opt.starts_with("shared:"))
+                    })
+                };
+                if !["/", "/sys", "/run", "/var/run"].into_iter().all(is_shared) {
+                    return Err(io::Error::other(format!("expected shared mounts in:\n{mi}")));
+                }
+                // Mount a tmpfs inside the bound /host dir to verify it does NOT leak to the host.
+                fs::create_dir_all("/host/from_k8s")?;
+                super::sys::mount(c"tmpfs", c"/host/from_k8s", c"tmpfs", 0, Some(c"size=1m"))?;
+                fs::write("/host/from_k8s/marker", "k8s-only")?;
+                cw.write_all(b"O")?;
+                let mut b = [0u8; 1];
+                let _ = pr.read_exact(&mut b);
+                Ok(())
+            })();
+            if ok.is_err() {
+                let _ = cw.write_all(b"E");
+            }
+            unsafe { libc::_exit(if ok.is_ok() { 0 } else { 1 }) };
+        }
+        drop(p2c_r);
+        drop(c2p_w);
+        let mut pw = fs::File::from(p2c_w);
+        let mut cr = fs::File::from(c2p_r);
+        let mut res = [0u8; 1];
+        cr.read_exact(&mut res).expect("child result");
+        assert_eq!(res[0], b'O', "expected /, /sys, /run, /var/run to be shared inside container");
+        assert!(
+            fs::read_to_string(host_dir.join("from_k8s/marker")).is_err(),
+            "submount inside rootfs_rshared container must never leak to host"
+        );
+        let _ = pw.write_all(b"Q");
+        let mut st = 0;
+        unsafe { libc::waitpid(pid, &mut st, 0) };
+        assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0, "child status {st}");
+
+        unsafe {
+            libc::umount2(rootfs_c.as_ptr(), libc::MNT_DETACH);
+            libc::umount2(host_dir_c.as_ptr(), libc::MNT_DETACH);
+        }
         let _ = fs::remove_dir_all(&base);
         unsafe { libc::_exit(0) };
     }

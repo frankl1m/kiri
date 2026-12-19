@@ -86,6 +86,7 @@ struct Read {
     /// registry mirror remove` can take one out.
     listed: Vec<Mirror>,
     builder_keep_storage: Option<u64>,
+    network_collision_avoidance: bool,
     problems: Vec<String>,
 }
 
@@ -94,6 +95,7 @@ struct Parsed {
     problems: Vec<String>,
     listed: Vec<Mirror>,
     builder_keep_storage: Option<u64>,
+    network_collision_avoidance: bool,
 }
 
 static READ: Mutex<Option<Read>> = Mutex::new(None);
@@ -109,6 +111,14 @@ pub fn builder_keep_storage() -> Option<u64> {
     with_current(|r| r.builder_keep_storage)
 }
 
+/// Whether Kiri avoids host-interface and Docker subnet collisions on Linux
+/// (`"network-collision-avoidance"` in `~/.kiri/daemon.json`, default `true`,
+/// #1203).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn network_collision_avoidance() -> bool {
+    with_current(|r| r.network_collision_avoidance)
+}
+
 fn with_current<T>(f: impl FnOnce(&Read) -> T) -> T {
     let path = path();
     let stamp = path.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|m| stamp_of(&m));
@@ -122,6 +132,7 @@ fn with_current<T>(f: impl FnOnce(&Read) -> T) -> T {
                     problems: vec![format!("{} could not be read: {e}", p.display())],
                     listed: Vec::new(),
                     builder_keep_storage: None,
+                    network_collision_avoidance: true,
                 },
             },
             _ => Parsed {
@@ -129,6 +140,7 @@ fn with_current<T>(f: impl FnOnce(&Read) -> T) -> T {
                 problems: Vec::new(),
                 listed: Vec::new(),
                 builder_keep_storage: None,
+                network_collision_avoidance: true,
             },
         };
         for p in &parsed.problems {
@@ -139,6 +151,7 @@ fn with_current<T>(f: impl FnOnce(&Read) -> T) -> T {
             config: Arc::new(parsed.config),
             listed: parsed.listed,
             builder_keep_storage: parsed.builder_keep_storage,
+            network_collision_avoidance: parsed.network_collision_avoidance,
             problems: parsed.problems,
         });
     }
@@ -171,6 +184,7 @@ fn parse_all(bytes: &[u8]) -> Parsed {
                 problems: vec!["daemon.json is not a JSON object".into()],
                 listed: Vec::new(),
                 builder_keep_storage: None,
+                network_collision_avoidance: true,
             };
         }
         Err(e) => {
@@ -179,6 +193,7 @@ fn parse_all(bytes: &[u8]) -> Parsed {
                 problems: vec![format!("daemon.json is not valid JSON: {e}")],
                 listed: Vec::new(),
                 builder_keep_storage: None,
+                network_collision_avoidance: true,
             };
         }
     };
@@ -208,7 +223,21 @@ fn parse_all(bytes: &[u8]) -> Parsed {
     }
     config.mirrors = usable;
     let builder_keep_storage = parse_keep_storage(&v, &mut problems);
-    Parsed { config, problems: problems.into_list(), listed, builder_keep_storage }
+    let network_collision_avoidance = parse_network_collision_avoidance(&v, &mut problems);
+    Parsed { config, problems: problems.into_list(), listed, builder_keep_storage, network_collision_avoidance }
+}
+
+const NETWORK_COLLISION_AVOIDANCE: &str = "network-collision-avoidance";
+
+fn parse_network_collision_avoidance(v: &Value, problems: &mut Problems) -> bool {
+    match v.get(NETWORK_COLLISION_AVOIDANCE) {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(other) => {
+            problems.push(|| format!("{NETWORK_COLLISION_AVOIDANCE} must be a boolean, not {}", kind(other)));
+            true
+        }
+    }
 }
 
 fn parse_keep_storage(v: &Value, problems: &mut Problems) -> Option<u64> {
@@ -785,6 +814,35 @@ mod tests {
         save_at(&f, &json!({INSECURE: ["registry.lan:5000"]})).unwrap();
         let p = parse_all(&std::fs::read(&f).unwrap());
         assert_eq!(p.builder_keep_storage, Some(12 * (1 << 30)));
+        assert!(p.config.is_insecure("registry.lan:5000"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn network_collision_avoidance_is_parsed_and_preserved() {
+        let p = parse_all(b"{}");
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        assert!(p.network_collision_avoidance);
+
+        let p = parse_all(br#"{"network-collision-avoidance": false}"#);
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        assert!(!p.network_collision_avoidance);
+
+        let p = parse_all(br#"{"network-collision-avoidance": true}"#);
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        assert!(p.network_collision_avoidance);
+
+        let p = parse_all(br#"{"network-collision-avoidance": "no"}"#);
+        assert!(p.network_collision_avoidance);
+        assert_eq!(p.problems.len(), 1, "{:?}", p.problems);
+
+        // Unrelated saves keep network-collision-avoidance intact.
+        let d = scratch("collision-avoidance");
+        let f = d.join("daemon.json");
+        std::fs::write(&f, br#"{"network-collision-avoidance": false}"#).unwrap();
+        save_at(&f, &json!({INSECURE: ["registry.lan:5000"]})).unwrap();
+        let p = parse_all(&std::fs::read(&f).unwrap());
+        assert!(!p.network_collision_avoidance);
         assert!(p.config.is_insecure("registry.lan:5000"));
         let _ = std::fs::remove_dir_all(&d);
     }

@@ -113,6 +113,11 @@ pub struct HostOpts {
     /// Timer slack (`timerslack_ns`, in nanoseconds) applied to the container's
     /// init process so high-frequency background pollers coalesce cleanly (#989).
     pub timer_slack_ns: Option<u64>,
+    /// Make the container's own mount tree recursively shared (`MS_REC | MS_SHARED`)
+    /// after `pivot_root` so nested workloads like Cilium in `kiri-k8s` see
+    /// shared propagation on `/`, `/sys`, `/run`, and `/var/run` across
+    /// restarts without sharing peer groups with the host (#1420).
+    pub rootfs_rshared: bool,
     /// Keep `/dev/loopN` and `/dev/loopNpM` block nodes in the machine's `/dev`
     /// tmpfs synced with `/sys/class/block` on kernel uevents (#977).
     pub devsync_loop: bool,
@@ -254,6 +259,7 @@ pub fn parse(list: StrList<'_>) -> io::Result<HostOpts> {
                 o.timer_slack_ns = Some(ns);
             }
             ["devsync", "loop"] => o.devsync_loop = true,
+            ["rootfs_prop", "rshared"] => o.rootfs_rshared = true,
             ["apparmor", p] if valid_profile(p) => o.apparmor = Some((*p).to_owned()),
             ["selinux", c] if super::selinux::valid_context(c) => o.selinux = Some((*c).to_owned()),
             ["selinux-mount", c] if super::selinux::valid_context(c) => o.selinux_mount = Some((*c).to_owned()),
@@ -860,9 +866,11 @@ mod tests {
         assert_eq!(o.readonly, Some(vec![c"/proc/sys".to_owned(), c"/data".to_owned()]));
         assert!(o.cgroupns_host);
         assert_eq!(o.timer_slack_ns, None);
+        assert!(!o.rootfs_rshared);
         let buf = list(&[
             "timerslack\t10000000",
             "devsync\tloop",
+            "rootfs_prop\trshared",
             "apparmor\tkiri-default",
             "selinux\tsystem_u:system_r:container_t:s0:c1,c2",
             "selinux-mount\tsystem_u:object_r:container_file_t:s0:c1,c2",
@@ -874,6 +882,7 @@ mod tests {
         let o = parse(l).unwrap();
         assert_eq!(o.timer_slack_ns, Some(10_000_000));
         assert!(o.devsync_loop);
+        assert!(o.rootfs_rshared);
         assert_eq!(o.apparmor.as_deref(), Some("kiri-default"));
         assert_eq!(o.selinux.as_deref(), Some("system_u:system_r:container_t:s0:c1,c2"));
         assert_eq!(o.selinux_mount.as_deref(), Some("system_u:object_r:container_file_t:s0:c1,c2"));
@@ -886,7 +895,7 @@ mod tests {
         let buf = list(&["group\tvideo"]);
         let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
         assert_eq!(parse(l).unwrap().apparmor, None);
-        for bad_path in ["masked\tproc/kcore", "masked\t/../etc", "readonly\t/proc/../etc"] {
+        for bad_path in ["masked\tproc/kcore", "masked\t/../etc", "readonly\t/proc/../etc", "rootfs_prop\trprivate"] {
             let buf = list(&[bad_path]);
             let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
             assert!(parse(l).is_err(), "{bad_path}");

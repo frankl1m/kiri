@@ -389,17 +389,6 @@ fn etc_stack(ctx: &Ctx, layers: &[String]) -> Result<Vec<layerfs::EtcLayer>, Err
     Ok(stack)
 }
 
-/// Refuses an image whose /etc/passwd or /etc/group is over containerd's
-/// 10 MiB cap on user database files, before a container is made from it
-/// (the guest would refuse it only at start). `layers`: blob digests,
-/// bottom first.
-pub fn check_user_db(ctx: &Ctx, layers: &[String]) -> Result<(), Error> {
-    match layerfs::oversized_user_db(&etc_stack(ctx, layers)?) {
-        Some((file, size)) => Err(Error::Invalid(format!("the image's {file} is {size} bytes: user database files over {} bytes are refused", layerfs::MAX_USER_DB))),
-        None => Ok(()),
-    }
-}
-
 /// Checks the 10 MiB cap on `/etc/passwd` and `/etc/group` and returns their
 /// merged bytes across `layers` (bottom first), used by CRI to compute the
 /// container's effective `ContainerStatus.User.Linux` (KEP-3619).

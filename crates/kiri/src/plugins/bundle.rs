@@ -30,9 +30,8 @@ pub const SIG_FILE: &str = "kiri-plugin.sig";
 /// File extension for distributed Kiri plugin bundles.
 pub const KPKG_EXT: &str = "kpkg";
 
-/// Canonical Plugin Directory feed and hosted root public key URLs.
+/// Canonical Plugin Directory feed URL.
 pub const DIRECTORY_INDEX_URL: &str = "https://runkiri.com/plugins/index.json";
-pub const DIRECTORY_PUBKEY_URL: &str = "https://runkiri.com/.well-known/kiri-plugins.pub";
 
 /// Kiri Directory root Ed25519 public keys pinned in the binary (active + standby).
 pub const DIRECTORY_ROOT_PUBKEYS: &[&str] = &[

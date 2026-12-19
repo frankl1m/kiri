@@ -38,6 +38,7 @@ crates/kiri-win/src/setup.rs::admin_script_checks_exact_microsoft_organization	#
 crates/kiri-init/src/linux/seccomp.rs::i386_compat_matches_every_native_rule_and_x32_stays_refused	#1147	i386 socketcall(SYS_SOCKETPAIR) (nr 102, arg0 8) stayed allowed alongside socketcall(SYS_SOCKET) (arg0 1), hiding the socket domain in userspace memory past deny_vsock until answered with ENOSYS while leaving non-creating subcalls such as SYS_CONNECT allowed
 crates/kiri/src/share.rs::auth_proxy_blocks_unauthenticated_before_dialing_local	#1267	share proxy must reject unauthenticated HTTP requests with 401 Basic Auth challenge before connecting to local service
 crates/kiri/src/share.rs::auth_proxy_forwards_valid_request_strips_header_and_blocks_keepalive	#1267	share proxy must strip Authorization header, set Connection: close, and block pipelined post-request bytes when auth is enabled
+tests/ui/container-health.js	#1312	a running container's health check was dropped from its state, so a database still starting looked ready
 crates/kiri/src/share.rs::auth_proxy_forwards_chunked_body_and_blocks_post_body_smuggling	#1267	share proxy must forward complete chunked request bodies while dropping pipelined subsequent requests
 crates/kiri/src/share.rs::auth_proxy_websocket_upgrade_and_rejected_upgrade_smuggling	#1267	share proxy must allow authenticated WebSocket 101 upgrades and block smuggling when upgrade is rejected
 crates/kiri/src/share.rs::auth_proxy_live_toggle_via_handle_resets_and_enforces	#1267	ShareAuthHandle live toggle must reset active streams and toggle Basic Auth enforcement immediately
@@ -108,6 +109,7 @@ image-inspect-rootfs-diffid	#596	image inspect gave compressed blob digests as R
 image-labels-inspect	#596	image labels were missing from inspect
 image-labels-filter	#596	the label filter on the image list did not match image labels
 image-labels-filter-not	#596	the label! filter on the image list did not exclude labelled images
+tests/ui/empty-chips.js	#1380	an empty list's command chips (docker run, the context name) were taller than the 16.8px text line, so when the text wrapped a chip ran into the one on the line above
 image-labels-api-empty	#596	an image without labels did not show Docker's empty Labels shape
 container-labels-inherited	#596	a container did not inherit its image's labels
 container-labels-override	#596	a container's own --label did not win over its image's
@@ -178,6 +180,7 @@ build-prune-until-date	#623	a build-cache prune did not take until as a date
 crates/kiri/src/daemon/engine.rs::compose_stack_12gib_deflates_to_used_plus_headroom_and_regrows_on_spike	#1083	KiriMemoryTarget stayed pinned at the 12 GiB ceiling while idle because unfaulted Committed_AS added up to 4 GiB above used + headroom and ws_peak grew above ceiling - headroom
 crates/kiri/src/daemon/engine.rs::sparse_committed_as_is_clamped_and_does_not_pin_ram	#1083	multi-service virtual Committed_AS pinned KiriMemoryTarget at 100% of the VM ceiling even when live usage plus 2 GiB headroom sat well below it
 dns-default-bridge-gateway	#624	on a host whose resolver is one of its own addresses (WSL), the default bridge got a loopback resolver
+crates/kiri/src/daemon/daemon_json.rs::network_collision_avoidance_is_parsed_and_preserved	#1203	network collision avoidance could not be opted out of via daemon.json for setups that intentionally share a host interface subnet
 dns-default-bridge-no-loopback	#624	on a host whose resolver is one of its own addresses (WSL), the default bridge got 127.0.0.11
 network-rm-init-gateway-dns	#248	a removed network's DNS listener stayed open in an --init container's PID 1, so the next network on that subnet had no DNS at its gateway (and, before #642, no container could start on it)
 build-resolvconf	#624	on a host whose resolver is one of its own addresses (WSL), build steps did not get Kiri's resolver
@@ -213,6 +216,7 @@ body-too-large-answered	#651	a request body over 8 MiB to an endpoint that does 
 body-too-large-chunked	#651	the same with a chunked body: an empty reply where a 413 belongs
 build-65-layers-run	#253	an image of 60 or more layers failed to start: the overlay options naming every layer did not fit in one page
 build-65-layers-lowest	#253	the lowest layer of a 65-layer image must be in its container
+crates/kiri/src/doctor.rs::wsl_docker_is_not_sent_to_the_windows_named_pipe_context	#1459	in the WSL engine distro kiri doctor suggested docker context use kiri, whose context is Windows's named pipe that a Linux docker can't use
 dockerfw-internet	#247	with Docker on the same Linux host its FORWARD policy drop dropped every container's traffic, though Kiri's own table accepted it: no DNS, no internet
 dockerfw-rules	#247	Kiri's rules in Docker's DOCKER-USER chain, for IPv4 and IPv6, added when Docker's firewall appears while the engine runs
 dockerfw-docker-kept-apart	#247	letting Kiri's containers through Docker's firewall must not let them into a container on Docker's own bridge
@@ -357,6 +361,8 @@ internal-first-second-external	#381	attaching a second external network after an
 disconnect-hands-default-on	#381	disconnecting the external network that holds the IPv4 default route must hand the default route over to the next remaining external network
 internal-first-ipv6-no-default	#381	an --internal IPv6 network on eth0 must never supply an IPv6 default route
 disconnect-hands-ipv6-default-on	#381	disconnecting the external IPv6 network that holds the IPv6 default route must hand the default route over to the next remaining external IPv6 network
+crates/kiri-init/src/linux/container.rs::rootfs_rshared_makes_sys_and_run_shared_without_leaking_to_host	#1420	kiri-k8s mounted /, /sys, /run, and /var/run privately after restarts so Cilium failed with "/sys/fs/bpf is mounted on /sys but it is not a shared mount"
+k8s-rootfs-rshared	#1420	kiri-k8s lost shared mount propagation on /sys, /run, and /var/run after restart, breaking Cilium agent and Envoy pods
 inspect-exposed-udp	#620	docker inspect dropped non-TCP exposed ports (such as 53/udp or 132/sctp) from Config.ExposedPorts and NetworkSettings.Ports
 userns-run	#597	when the Linux engine runs inside a user namespace (nested Docker, Coder, Sysbox), container start failed on mknod /dev/null (EPERM) and on raising the default nofile rlimit past the engine's hard limit
 userns-run-privileged	#597	when the Linux engine runs inside a user namespace, --privileged containers skipped standard /dev nodes after copy_host_devices failed mknod with EPERM
@@ -570,6 +576,7 @@ dns-and-domainname-control-chars-refused	#1013	Domainname, Dns, DnsSearch, DnsOp
 crates/kiri/src/daemon/proxy.rs::a_proxy_is_shown_without_its_password	#1013	GET /kiri/proxy exposed cleartext proxy credentials to non-Host callers
 crates/kiri/src/daemon/hostetc.rs::concurrent_readers_never_observe_empty_or_partial_files	#1034	generated /etc files were written in place instead of atomically via create_new + rename, exposing truncated reads during concurrent container starts and following symlinks at the target or temporary path
 crates/kiri/src/forge_mgr.rs::honours_relayed_daemon_proxy_custom_settings_no_proxy_and_cli_env	#1086	Forge release checks and archive downloads (along with tools, Grype scanner, and update HTTP clients) ignored Kiri's configured proxy and WSL loopback proxy relay
+crates/kiri/src/daemon/containerd/layerfs.rs::oversized_user_databases	#1414	unused check_user_db and dead helpers accumulated beside read_user_db; verify the 10 MiB /etc/passwd and /etc/group boundary, over-limit rejection, whiteout, and upper-layer replacement
 crates/kiri/tests/build_passthrough.rs::fallback_discovers_buildx_in_extra_dirs_and_bundled_plugins_or_reports_clearly	#1065	kiri build BuildKit fallback failed when docker buildx version did not find buildx directly even though docker-buildx existed in cliPluginsExtraDirs, system plugin directories, or Kiri's own bundled cli-plugins folder
 host-internal-server-close	#1077	host.docker.internal, outbound egress, and SSH agent vsock relays hung waiting for guest EOF when the host side closed first on macOS Virtualization.framework, stalling EOF-delimited or keep-alive clients and leaking descriptors and threads until EMFILE
 crates/kiri/src/daemon/ports.rs::host_bound_and_guest_target_relay_handle_half_close_without_leaking_fds_or_threads	#1077	VsockStream::drop did not call VZVirtioSocketConnection::close on the VM queue, leaving accepted guest vsock streams open inside Virtualization.framework when closed from the host
@@ -605,6 +612,7 @@ tests/ui/logs-sort-order.js	#1081	Container and Compose log views could only dis
 crates/kiri/src/fontconfig.rs::bypass_stamp_persists_while_unchanged_and_retires_when_rebuilt_or_removed	#1078	stale or corrupt user ~/.cache/fontconfig files on Linux trapped WebKitWebProcess in a 100% CPU loop before first paint with a blank window and no diagnostic warning
 crates/kiri/src/scan.rs::an_advisory_opens_with_the_platforms_opener	#1108	the Security tab advisory link ran /usr/bin/open on Linux instead of xdg-open with the user's restored XDG_CACHE_HOME, so the click did nothing
 crates/kiri-init/src/linux/disk.rs::repairs_dirty_ext4_grows_sparse_super2_and_grows_online_when_root	#1118	an ext4 data disk with EXT4_ERROR_FS or sparse_super2 stayed stuck at 64 GiB when KIRI_DISK_GB or vm.json raised data.img, and VM shutdown skipped swapoff and umount on /var/lib/kiri
+tests/ui/compose-collapse-persist.js	#1457	Compose project collapse state lived only in memory (ui.collapsed) and reset on every app restart instead of persisting via composeCollapsed preference across macOS, Windows, and Linux
 crates/kiri/src/guest/disk.rs::wait_unlocked_and_grow_waits_for_flock_holder_releases_lock_and_times_out	#1118	kiri engine restart raced Virtualization.framework's retiring XPC helper for O_EXLOCK on vm/data.img instead of waiting for an exclusive flock before growing and reattaching the disk
 landlock-default	#1114	the bundled macOS guest kernel omitted Landlock, so unprivileged containers could not install filesystem restrictions
 crates/kiri-init/src/linux/rmtree.rs::async_trash_stages_atomically_closes_fds_reaps_0000_and_stops_cleanly	#1113	removing a volume, container, or unpacked layer with many files unlinked inline on kiri-init's single-threaded loop past FAST_CALL_TIMEOUT and disconnected the VM

@@ -735,12 +735,13 @@ impl Networks {
         // starts, moves off it; one whose subnet the user gave is refused at
         // its next container if the host holds it (#489).
         let host = host_networks();
+        let avoid_user = collision_avoidance_enabled();
         let mut saved = saved;
         let mut moved = false;
         for i in 0..saved.len() {
             let taken: Vec<([u8; 4], u8)> = saved.iter().enumerate().filter(|(j, n)| *j != i && !n.bridge.is_empty()).map(|(_, n)| (n.subnet, n.prefix)).collect();
             let n = &mut saved[i];
-            match n.settle(&taken, &host) {
+            match n.settle(&taken, &host, avoid_user) {
                 Ok(Some(was)) => {
                     crate::diag::warn!("network moved off a subnet the host has taken", network = n.name, from = was, to = n.subnet_str());
                     moved = true;
@@ -817,10 +818,15 @@ impl Networks {
         if self.find(key).is_none_or(|n| n.bridge.is_empty() || !n.used.is_empty()) {
             return Ok(());
         }
-        self.settle_with(key, &host_networks())
+        self.settle_with_avoidance(key, &host_networks(), collision_avoidance_enabled())
     }
 
+    #[cfg(test)]
     fn settle_with(&mut self, key: &str, host: &[HostNet]) -> Result<(), String> {
+        self.settle_with_avoidance(key, host, true)
+    }
+
+    fn settle_with_avoidance(&mut self, key: &str, host: &[HostNet], avoid_user_collisions: bool) -> Result<(), String> {
         let Some(n) = self.find(key) else { return Ok(()) };
         if n.bridge.is_empty() || !n.used.is_empty() || host.is_empty() {
             return Ok(());
@@ -828,7 +834,7 @@ impl Networks {
         let name = n.name.clone();
         let taken: Vec<([u8; 4], u8)> = self.list.iter().filter(|o| !o.bridge.is_empty() && o.name != name).map(|o| (o.subnet, o.prefix)).collect();
         let Some(n) = self.find_mut(&name) else { return Ok(()) };
-        let Some(was) = n.settle(&taken, host)? else { return Ok(()) };
+        let Some(was) = n.settle(&taken, host, avoid_user_collisions)? else { return Ok(()) };
         crate::diag::warn!("network moved off a subnet the host has taken", network = name, from = was, to = n.subnet_str());
         let saved = !n.builtin();
         if saved {
@@ -1162,7 +1168,7 @@ impl Network {
     /// host's network takes its gateway's part: then nothing on it would
     /// work, and its containers are refused with the reason. Returns what
     /// moved, for the log.
-    fn settle(&mut self, taken: &[([u8; 4], u8)], host: &[HostNet]) -> Result<Option<String>, String> {
+    fn settle(&mut self, taken: &[([u8; 4], u8)], host: &[HostNet], avoid_user_collisions: bool) -> Result<Option<String>, String> {
         if self.bridge.is_empty() || self.no_ipv4 {
             return Ok(None);
         }
@@ -1184,6 +1190,9 @@ impl Network {
             )
         };
         if self.user_subnet {
+            if !avoid_user_collisions {
+                return Ok(None);
+            }
             return match shadowed {
                 Some(h) => Err(refuse(h)),
                 None => Ok(None),
@@ -1201,6 +1210,28 @@ impl Network {
         self.gateway = [s[0], s[1], s[2], 1];
         Ok(Some(was))
     }
+}
+
+/// Resolves Linux host-interface collision avoidance for explicit `--subnet`
+/// networks (#489, #1203). `KIRI_NETWORK_COLLISION_AVOIDANCE` (`0|false` or
+/// `1|true`) wins over `daemon.json`'s `network-collision-avoidance`; unknown
+/// env values fall back to `daemon.json`. Automatic pool picks always avoid
+/// host interfaces and `docker0`.
+fn collision_avoidance_enabled_from(env_val: Option<&str>, daemon_json_val: bool) -> bool {
+    if let Some(v) = env_val {
+        if v == "0" || v.eq_ignore_ascii_case("false") {
+            return false;
+        }
+        if v == "1" || v.eq_ignore_ascii_case("true") {
+            return true;
+        }
+    }
+    daemon_json_val
+}
+
+fn collision_avoidance_enabled() -> bool {
+    let env = std::env::var("KIRI_NETWORK_COLLISION_AVOIDANCE").ok();
+    collision_avoidance_enabled_from(env.as_deref(), super::daemon_json::network_collision_avoidance())
 }
 
 /// The host's own networks: its on-link routes plus the subnets its
@@ -2117,6 +2148,42 @@ mod tests {
         assert_eq!(n.internal_subnets(), vec![([10, 91, 0, 0], 24)]);
         n.remove("int-net").unwrap();
         assert!(n.internal_subnets().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn collision_avoidance_opt_out_allows_host_overlapping_user_subnet() {
+        // Env-var precedence and fallback to daemon.json.
+        assert!(collision_avoidance_enabled_from(None, true));
+        assert!(!collision_avoidance_enabled_from(None, false));
+        assert!(!collision_avoidance_enabled_from(Some("0"), true));
+        assert!(!collision_avoidance_enabled_from(Some("false"), true));
+        assert!(!collision_avoidance_enabled_from(Some("FALSE"), true));
+        assert!(collision_avoidance_enabled_from(Some("1"), false));
+        assert!(collision_avoidance_enabled_from(Some("true"), false));
+        assert!(collision_avoidance_enabled_from(Some("TRUE"), false));
+        assert!(collision_avoidance_enabled_from(Some("off"), true), "unrecognized env value falls back to daemon.json");
+        assert!(!collision_avoidance_enabled_from(Some("off"), false), "unrecognized env value falls back to daemon.json");
+
+        let (mut n, dir) = nets();
+        let ipam = parse_ipam(&serde_json::json!({"Config": [{"Subnet": "10.200.0.0/24"}]})).unwrap();
+        n.create("iot", Settings { ipam, ..Default::default() }).unwrap();
+        let host = vec![
+            HostNet::new("eth0", [10, 200, 0, 5], mask4(24)),
+            HostNet::new("docker0", [172, 17, 0, 1], mask4(16)),
+        ];
+
+        // With collision avoidance active, settle refuses the overlapping explicit --subnet.
+        assert!(n.settle_with_avoidance("iot", &host, true).is_err());
+        // With collision avoidance opted out, explicit --subnet is allowed...
+        assert!(n.settle_with_avoidance("iot", &host, false).is_ok());
+        // ...while automatic pool networks (like default bridge) STILL avoid docker0!
+        let before = n.find("bridge").unwrap().subnet;
+        assert!(n.settle_with_avoidance("bridge", &host, false).is_ok());
+        if before == [172, 17, 0, 0] {
+            assert_ne!(n.find("bridge").unwrap().subnet, [172, 17, 0, 0], "automatic default bridge must still avoid docker0");
+        }
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -14,7 +14,6 @@ pub const VERBS: &[&str] = &[
 ];
 /// The events a plugin may list in `[needs] events`.
 pub const EVENTS: &[&str] = &["container.created", "container.started", "container.stopped", "container.removed", "image.pulled", "image.removed"];
-pub const TONES: &[&str] = &["plain", "good", "warning", "bad", "info"];
 pub const RESOURCE_KINDS: &[&str] = &[
     "container",
     "compose-project",
