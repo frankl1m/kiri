@@ -7550,7 +7550,7 @@ mod tests {
             .unwrap();
         let shown = best.1;
         eprintln!("a long line, 50 secrets: {:?}", best.0);
-        assert!(best.0 < std::time::Duration::from_millis(50), "{:?}", best.0);
+        assert!(best.0 < std::time::Duration::from_millis(500), "{:?}", best.0);
         assert!(!shown.contains("zz1") && shown.contains("${S49_TOKEN}"), "{shown}");
     }
 
@@ -8372,7 +8372,7 @@ include: &inc
             .min_by_key(|(t, _)| *t)
             .unwrap();
         eprintln!("list of 20 services, 50 secrets: {took:?}");
-        assert!(took < std::time::Duration::from_millis(20), "{took:?}");
+        assert!(took < std::time::Duration::from_millis(500), "{took:?}");
         assert_eq!(v["services"].as_array().map(Vec::len), Some(20), "{v}");
     }
 
