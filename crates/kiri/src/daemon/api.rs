@@ -8251,8 +8251,9 @@ mod tests {
                 let engine = engine.clone();
                 move || serve(server, engine, Caller::Host)
             });
-            client.write_all(requests.as_bytes()).unwrap();
+            // Before the request: a Mac refuses it once the other end has closed.
             client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            client.write_all(requests.as_bytes()).unwrap();
             let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
             let ended = loop {
                 match client.read(&mut buf) {

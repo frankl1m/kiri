@@ -46,6 +46,9 @@ fn unix_addr(path: &std::path::Path) -> io::Result<(libc::sockaddr_un, libc::soc
     Ok((a, std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t))
 }
 
+/// As many as the host relays at once: a connection past it is reset.
+const BACKLOG: libc::c_int = 1024;
+
 /// A non-blocking listener for `port`.
 pub fn listen(port: u32) -> io::Result<OwnedFd> {
     // SAFETY: plain socket setup; the fd is owned immediately.
@@ -57,7 +60,7 @@ pub fn listen(port: u32) -> io::Result<OwnedFd> {
             let sock = OwnedFd::from_raw_fd(fd as RawFd);
             let (a, len) = unix_addr(&path)?;
             sys::check(libc::bind(sock.as_raw_fd(), (&a as *const libc::sockaddr_un).cast(), len) as _, "bind")?;
-            sys::check(libc::listen(sock.as_raw_fd(), 128) as _, "listen")?;
+            sys::check(libc::listen(sock.as_raw_fd(), BACKLOG) as _, "listen")?;
             return Ok(sock);
         }
         let fd = sys::check(libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) as _, "vsock socket")?;
@@ -67,7 +70,7 @@ pub fn listen(port: u32) -> io::Result<OwnedFd> {
         addr.svm_cid = libc::VMADDR_CID_ANY;
         addr.svm_port = port;
         sys::check(libc::bind(sock.as_raw_fd(), (&addr as *const libc::sockaddr_vm).cast(), std::mem::size_of::<libc::sockaddr_vm>() as u32) as _, "vsock bind")?;
-        sys::check(libc::listen(sock.as_raw_fd(), 128) as _, "vsock listen")?;
+        sys::check(libc::listen(sock.as_raw_fd(), BACKLOG) as _, "vsock listen")?;
         Ok(sock)
     }
 }

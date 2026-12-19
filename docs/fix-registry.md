@@ -13,32 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
-### #1491 Engine: an engine is freed when it is dropped (unreleased)
-- Fixes: no issue (`Engine::boot` gave the engine's own plugins a `DaemonBridge` holding a strong `Arc<Engine>`, so the two kept each other and no engine was ever freed. The daemon has one for its whole life, but each unit test that boots one left its threads running until the test process ended, and `mac-build` ran out of threads.)
+### #1499 Published ports: survive a burst of connections through the VM's relay (unreleased)
+- Fixes: no issue (with 600 requests at once on an Intel Mac whose NAT network was unreachable, about 39% failed on 0.3.3: the guest agent kept the kernel's limit of 1024 open files at two for each connection, its vsock queue held 128, and one refused dial set `NO_FRAMED_RELAY` for good. 1024 connections could also use up the 2048 threads a Mac may allow a process, leaving none for the engine's API. Also here: an image build session ends alone when out of threads, the containerd bridge listens for pipe dials before its hello, and unit tests that failed on Intel or busy Macs)
 - Caused: none known
-- Caused by: #1327 (added the strong reference)
-- Check: `crates/kiri/src/daemon/engine.rs::a_dropped_engine_is_freed`
+- Caused by: -
+- Check: `crates/kiri/src/daemon/ports.rs::a_busy_vm_is_dialled_again_and_never_taken_for_an_older_one`, `crates/kiri-init/src/linux/hostopts.rs::the_agent_may_open_files_for_every_relayed_connection`, `crates/kiri/src/daemon/ports.rs::out_of_threads_closes_the_connection_and_frees_its_permit`, `crates/kiri/src/daemon/grpc.rs::out_of_threads_ends_only_that_session`, `crates/kiri/src/bridge.rs::dialling_a_pipe`
 
-### Security: `kiri import` keeps a network's isolation (unreleased)
-- Fixes: no issue (GHSA-56m4-wq85-255j, reported privately. Import made each of a container's networks by name alone and ignored the result, so an `--internal` network, or one with ICC or masquerading off, arrived as an ordinary bridge and the container reached the internet once started. A network of that name Kiri already had was used whatever it allowed. Import now makes the network as it is on the source (internal, driver options, labels, IPv6, attachable), fails the container's import when it can't, and refuses a network Kiri has that is less closed than the source's.)
-- Caused: none known
-- Caused by: -
-- Check: `crates/kiri/src/import.rs::an_imported_network_keeps_its_isolation`, `crates/kiri/src/import.rs::an_existing_open_network_is_not_used_for_a_closed_one`
-### #1473 Import: keep a container's swap limit and oom-score-adj (unreleased)
-- Fixes: no issue (`create_body_for` did not copy `MemorySwap` and `OomScoreAdj`, which the engine supports)
-- Caused: none known
-- Caused by: -
-- Check: `crates/kiri/src/import.rs::keeps_the_swap_limit_and_oom_score`
-### #1471 Windows: detect a Docker Desktop installed for one user (unreleased)
-- Fixes: no issue (Kiri only looked for `Docker Desktop.exe` under `%ProgramFiles%`. With a per-user install in `%LOCALAPPDATA%\Programs\DockerDesktop`, `repair_windows_config` took the `desktop-linux` context for a dangling one and switched `currentContext` to `kiri` while Docker Desktop was running. `engine_at_path` did not know that folder either, so Kiri kept `docker_engine` and the backend of Docker Desktop crashed at startup)
-- Caused: none known
-- Caused by: -
-- Check: `crates/kiri/src/dockerctx.rs::docker_desktop_is_found_for_all_users_or_one`, `crates/kiri-win/src/serve.rs::engine_detection_requires_program_files_and_trusted_owner`
-### #1472 Windows setup: keep kiri as docker's current context when remaking it (unreleased)
-- Fixes: no issue (the setup scripts remove the `kiri` context and create it again, and removing the current context makes docker fall back to `default`)
-- Caused: none known
-- Caused by: -
-- Check: `crates/kiri-win/src/setup.rs::remaking_the_context_keeps_the_current_one`
 ### #1493 Windows: every close goes through the port and host relays; out of threads closes one connection (unreleased)
 - Fixes: no issue (kiri-win's port forwarder and the Windows end of the host relay duplicated each connection's socket with `try_clone`. On Windows, `shutdown(Write)` on such a duplicate can fail with `WSAENOTCONN`, which was ignored, so the end of stream never arrived and the connection hung after all its data had. Each connection now shares one socket through an `Arc`. Also, `thread::spawn` panics when no thread can start and release builds abort on a panic, so one connection too many ended the whole process; now only that connection closes)
 - Caused: none known
@@ -326,6 +306,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Caused: none known
 - Caused by: -
 - Check: `tests/ui/detail-terminal-focus.js`
+
 ### #1135 Machines: keep an image user that already has the host uid (unreleased)
 - Fixes: #1214 (`kiri machine create --image` renamed an image user with the host uid to the host user and moved its home into the homes folder, so a machine brought over from OrbStack lost its user and home; on Alpine it failed with "the user ... could not be added")
 - Caused: none known

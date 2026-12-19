@@ -2486,11 +2486,8 @@ mod tests {
             listed.iter().any(|b| b["id"] == running_id && b["status"] == "Running"),
             "older running build dropped by MAX_HISTORY truncation"
         );
-        let completed_hist = listed
-            .iter()
-            .filter(|b| b["status"] != "Running" && b["name"].as_str().is_some_and(|n| n.starts_with("hist-")))
-            .count();
-        assert_eq!(completed_hist, MAX_HISTORY);
+        // Whichever they are: a build another test ends just now is listed too, in one's place.
+        assert_eq!(listed.iter().filter(|b| b["status"] != "Running").count(), MAX_HISTORY);
 
         running.discard();
         let _ = std::fs::remove_dir_all(&base);

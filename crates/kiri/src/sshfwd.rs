@@ -1200,9 +1200,12 @@ mod tests {
     }
 
     fn closed(c: &mut UnixStream) -> bool {
-        c.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
-        let mut rest = Vec::new();
-        matches!(c.read_to_end(&mut rest), Ok(0)) || rest.is_empty()
+        // A Mac refuses this with EINVAL once the other end has closed.
+        let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+        match c.read(&mut [0; 1]) {
+            Ok(n) => n == 0,
+            Err(e) => e.kind() == io::ErrorKind::ConnectionReset,
+        }
     }
 
     /// A step reaches a socket agent through a filter in the client
@@ -1291,7 +1294,8 @@ mod tests {
         let agent_sock = d.join("a.sock");
         let mut agent = Command::new("ssh-agent").args(["-D", "-a"]).arg(&agent_sock).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
         for _ in 0..50 {
-            if agent_sock.exists() {
+            // Its file is there a moment before it takes connections.
+            if UnixStream::connect(&agent_sock).is_ok() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
