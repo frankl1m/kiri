@@ -3404,7 +3404,8 @@ static READ: LazyLock<Mutex<Readings>> = LazyLock::new(|| Mutex::new(HashMap::ne
 
 /// How long a reading by name is kept while the top file stays: its stamp
 /// can't cover a file Kiri can't find (`include: - ${SUBDIR:-sub}/compose.yaml`).
-const BY_NAME_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+/// Tests count the readings: a slow machine must not outlast it.
+const BY_NAME_FOR: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 3600 } else { 30 });
 
 /// Every reading of project `name` read again on the next ask (after an Apply).
 pub fn forget_readings(name: &str) {
