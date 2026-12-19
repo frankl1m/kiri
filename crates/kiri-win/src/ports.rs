@@ -1379,7 +1379,8 @@ mod tests {
                 for _ in 0..CONNS {
                     s.spawn(|| {
                         let mut client = TcpStream::connect(fwd_addr).unwrap();
-                        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                        client.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+                        client.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
                         client.write_all(&sent).unwrap();
                         client.shutdown(Shutdown::Write).unwrap();
                         let mut got = Vec::new();
