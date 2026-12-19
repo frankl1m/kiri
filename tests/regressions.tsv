@@ -841,3 +841,4 @@ crates/kiri-init/src/linux/layers.rs::layers_left_unmeasured_are_measured_by_a_c
 crates/kiri-init/src/linux/layers.rs::failed_or_non_dir_layer_walk_returns_none	#1476	A failed or incomplete layer disk walk returned 0 or a partial count and would persist it permanently in the .done marker
 tests/ui/detail-terminal-complete.js	#1463	Tab in a container's Terminal prompt did nothing, so file and command names had to be typed whole
 crates/kiri/src/daemon/engine.rs::a_dropped_engine_is_freed	#1327	the engine's plugins held the engine that owns them, so each engine a unit test made kept its threads and mac-build ran out of them
+crates/kiri/src/bridge.rs::dialling_a_pipe	#1365	The containerd bridge said it was ready before it took pipe dials, so one made at once was refused
