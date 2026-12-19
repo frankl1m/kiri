@@ -1321,7 +1321,6 @@
   "What to import": "Nhập những gì",
   "What's new": "Có gì mới",
   "What's new in Kiri {version}": "Có gì mới trong Kiri {version}",
-  "What's new in {version}": "Có gì mới trong {version}",
   "When part of Kiri crashes, the stack trace and the last 200 log lines before it go to Kiri Cloud, with Kiri's and the system's versions, the computer's model and a random ID for this install. Never your Kiri Cloud account, and nothing from inside your containers. Your home folder, image and container names, tokens and passwords are taken out.": "Khi một thành phần của Kiri gặp sự cố, stack trace và 200 dòng nhật ký cuối trước đó được gửi đến Kiri Cloud, cùng phiên bản của Kiri và hệ thống, model máy tính và một ID ngẫu nhiên cho bản cài này. Không bao giờ gửi tài khoản Kiri Cloud của bạn, và không có gì từ bên trong container. Thư mục home, tên image và container, token và mật khẩu đều được loại bỏ.",
   "When the pod restarts, it gets a new name and the link ends.": "Khi pod khởi động lại, nó nhận tên mới và liên kết kết thúc.",
   "Where should your containers run?": "Container của bạn nên chạy ở đâu?",

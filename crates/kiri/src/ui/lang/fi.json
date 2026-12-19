@@ -1321,7 +1321,6 @@
   "What to import": "Mitä tuodaan",
   "What's new": "Uutta",
   "What's new in Kiri {version}": "Uutta versiossa Kiri {version}",
-  "What's new in {version}": "Uutta versiossa {version}",
   "When part of Kiri crashes, the stack trace and the last 200 log lines before it go to Kiri Cloud, with Kiri's and the system's versions, the computer's model and a random ID for this install. Never your Kiri Cloud account, and nothing from inside your containers. Your home folder, image and container names, tokens and passwords are taken out.": "Kun jokin Kirin osa kaatuu, pinojäljitys ja sitä edeltävät 200 lokiriviä lähetetään Kiri Cloudiin yhdessä Kirin ja järjestelmän versioiden, tietokoneen mallin ja tämän asennuksen satunnaisen tunnuksen kanssa. Ei koskaan Kiri Cloud -tiliäsi eikä mitään konttiesi sisältä. Kotikansiosi, levykuvien ja konttien nimet, tunnukset ja salasanat poistetaan.",
   "When the pod restarts, it gets a new name and the link ends.": "Kun podi käynnistyy uudelleen, se saa uuden nimen ja linkki päättyy.",
   "Where should your containers run?": "Missä konttiesi pitäisi toimia?",

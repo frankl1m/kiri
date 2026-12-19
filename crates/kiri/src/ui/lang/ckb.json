@@ -1321,7 +1321,6 @@
   "What to import": "چی هاوردە بکرێت",
   "What's new": "چی نوێیە",
   "What's new in Kiri {version}": "چی نوێیە لە Kiri {version}",
-  "What's new in {version}": "چی نوێیە لە {version}",
   "When part of Kiri crashes, the stack trace and the last 200 log lines before it go to Kiri Cloud, with Kiri's and the system's versions, the computer's model and a random ID for this install. Never your Kiri Cloud account, and nothing from inside your containers. Your home folder, image and container names, tokens and passwords are taken out.": "کاتێک بەشێک لە Kiri تێکدەشکێت، stack trace و دوایین 200 دێڕی لۆگی پێش ئەو دەنێردرێن بۆ Kiri Cloud، لەگەڵ وەشانەکانی Kiri و سیستەم، مۆدێلی کۆمپیوتەر و ID یەکی هەڕەمەکی بۆ ئەم دامەزراندنە. هەرگیز هەژماری Kiri Cloud ەکەت نا، و هیچ شتێک لەناو کۆنتەینەرەکانتەوە نا. بوخچەی ماڵەوە، ناوی ئیمەیج و کۆنتەینەرەکان، تۆکن و وشە نهێنییەکانت لادەبرێن.",
   "When the pod restarts, it gets a new name and the link ends.": "کاتێک pod ەکە دەستپێدەکاتەوە، ناوێکی نوێ وەردەگرێت و بەستەرەکە کۆتایی دێت.",
   "Where should your containers run?": "دەتەوێت کۆنتەینەرەکانت لە کوێ کاربکەن؟",

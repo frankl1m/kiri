@@ -1321,7 +1321,6 @@
   "What to import": "Ką importuoti",
   "What's new": "Kas naujo",
   "What's new in Kiri {version}": "Kas naujo Kiri {version}",
-  "What's new in {version}": "Kas naujo {version}",
   "When part of Kiri crashes, the stack trace and the last 200 log lines before it go to Kiri Cloud, with Kiri's and the system's versions, the computer's model and a random ID for this install. Never your Kiri Cloud account, and nothing from inside your containers. Your home folder, image and container names, tokens and passwords are taken out.": "Kai Kiri dalis užstringa, dėklo seka ir paskutinės 200 žurnalo eilučių prieš strigtį siunčiamos į Kiri Cloud kartu su Kiri ir sistemos versijomis, kompiuterio modeliu ir atsitiktiniu šios instaliacijos ID. Niekada ne jūsų Kiri Cloud paskyra ir nieko iš jūsų konteinerių vidaus. Jūsų pagrindinis aplankas, atvaizdų ir konteinerių vardai, prieigos raktai ir slaptažodžiai pašalinami.",
   "When the pod restarts, it gets a new name and the link ends.": "Pod'ui pasileidus iš naujo, jis gauna naują vardą, ir nuoroda nustoja veikti.",
   "Where should your containers run?": "Kur turėtų veikti jūsų konteineriai?",

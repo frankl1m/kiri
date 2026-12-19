@@ -654,8 +654,10 @@ fn is_kiri_plugin_file(
     local_app_data: Option<&Path>,
     stamp: Option<(u64, u64, u32)>,
 ) -> bool {
-    is_kiri_windows_plugin_symlink(dst, our_plugins, local_app_data)
-        || src.is_some_and(|s| same_file_id(dst, s))
+    if std::fs::symlink_metadata(dst).is_ok_and(|m| m.file_type().is_symlink()) {
+        return is_kiri_windows_plugin_symlink(dst, our_plugins, local_app_data);
+    }
+    src.is_some_and(|s| same_file_id(dst, s))
         || (stamp.is_some() && file_stamp(dst) == stamp)
         || src.is_some_and(|s| same_file_contents(dst, s))
 }
@@ -890,9 +892,9 @@ pub fn repair_windows_config(dir: &Path, opts: WindowsRepairOpts<'_>) -> io::Res
     for (stem, exe_name) in WINDOWS_CLI_PLUGINS {
         let src = opts.plugins_dir.map(|p| p.join(exe_name)).filter(|p| p.is_file());
         let dst = user_plugins_dir.join(exe_name);
-        let dst_exists = match std::fs::symlink_metadata(&dst) {
-            Ok(_) => true,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        let (dst_exists, dst_dangling) = match std::fs::symlink_metadata(&dst) {
+            Ok(meta) => (true, meta.file_type().is_symlink() && matches!(dst.try_exists(), Ok(false))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (false, false),
             Err(e) => return Err(e),
         };
         let dst_ours = dst_exists
@@ -903,7 +905,7 @@ pub fn repair_windows_config(dir: &Path, opts: WindowsRepairOpts<'_>) -> io::Res
                 opts.local_app_data,
                 stamps.get(exe_name).copied(),
             );
-        if dst_exists && !dst_ours {
+        if dst_exists && !dst_ours && !dst_dangling {
             stamps.remove(exe_name);
             out.kept_plugins.push((stem.to_owned(), plugin_origin_path(&dst)));
             continue;
@@ -918,7 +920,7 @@ pub fn repair_windows_config(dir: &Path, opts: WindowsRepairOpts<'_>) -> io::Res
                 cand.is_file() && !is_kiri_windows_plugin_symlink(cand, opts.plugins_dir, opts.local_app_data)
             });
         if let Some(existing) = found_elsewhere {
-            if dst_ours {
+            if dst_ours || dst_dangling {
                 std::fs::remove_file(&dst)?;
                 out.plugins_added = true;
             }
@@ -1774,6 +1776,89 @@ mod tests {
         uninstall_windows_cli_plugins(&docker, Some(&kiri_plugins), Some(&local_app)).unwrap();
         assert!(!user_plugins.join("docker-compose.exe").exists());
         assert_eq!(std::fs::read(user_plugins.join("docker-buildx.exe")).unwrap(), foreign_same_len);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_repair_replaces_dangling_plugin_symlink_and_preserves_live_identical_foreign_symlink() {
+        let root = scratch_home("win-1475-dangling");
+        let docker = root.join(".docker");
+        let user_plugins = docker.join("cli-plugins");
+        let local_app = root.join("AppData/Local");
+        let kiri_plugins = local_app.join("Kiri/bin/cli-plugins");
+        let foreign_dir = root.join("OtherEngine/bin");
+        let sys_dir = root.join("Program Files/Docker/cli-plugins");
+        std::fs::create_dir_all(&user_plugins).unwrap();
+        std::fs::create_dir_all(&kiri_plugins).unwrap();
+        std::fs::create_dir_all(&foreign_dir).unwrap();
+
+        let compose_bytes = b"shared-compose-binary-v5";
+        let buildx_bytes = b"shared-buildx-binary-v038";
+        std::fs::write(kiri_plugins.join("docker-compose.exe"), compose_bytes).unwrap();
+        std::fs::write(kiri_plugins.join("docker-buildx.exe"), buildx_bytes).unwrap();
+        // Live foreign plugin with IDENTICAL bytes to Kiri's buildx: must stay untouched!
+        let foreign_buildx = foreign_dir.join("docker-buildx.exe");
+        std::fs::write(&foreign_buildx, buildx_bytes).unwrap();
+
+        std::os::unix::fs::symlink(root.join("GoneEngine/docker-compose.exe"), user_plugins.join("docker-compose.exe")).unwrap();
+        std::os::unix::fs::symlink(&foreign_buildx, user_plugins.join("docker-buildx.exe")).unwrap();
+
+        let r = repair_windows_config(
+            &docker,
+            WindowsRepairOpts {
+                ours: "kiri",
+                description: "Kiri (WSL2)",
+                host: "npipe:////./pipe/kiri",
+                plugins_dir: Some(&kiri_plugins),
+                local_app_data: Some(&local_app),
+                system_plugin_dirs: &[],
+                force_context_write: false,
+                set_current_if_empty: false,
+                force_use: false,
+                desktop_installed: false,
+            },
+        )
+        .unwrap();
+        assert!(r.plugins_added);
+        assert_eq!(std::fs::read(user_plugins.join("docker-compose.exe")).unwrap(), compose_bytes);
+        assert!(
+            !std::fs::symlink_metadata(user_plugins.join("docker-compose.exe")).unwrap().file_type().is_symlink(),
+            "dangling symlink replaced with Kiri plugin file"
+        );
+        // Live identical-bytes foreign symlink must NOT be misclassified or replaced.
+        assert_eq!(std::fs::read_link(user_plugins.join("docker-buildx.exe")).unwrap(), foreign_buildx);
+        assert_eq!(r.kept_plugins.len(), 1);
+        assert_eq!(r.kept_plugins[0].0, "docker-buildx");
+        let stamps = read_managed_stamps(&docker.join(WINDOWS_MANAGED_PLUGINS_FILE));
+        assert!(stamps.contains_key("docker-compose.exe"));
+        assert!(!stamps.contains_key("docker-buildx.exe"));
+
+        // Dangling symlink also yields (is removed) when a live system plugin exists.
+        std::fs::create_dir_all(&sys_dir).unwrap();
+        std::fs::write(sys_dir.join("docker-compose.exe"), b"desktop-compose").unwrap();
+        std::fs::remove_file(user_plugins.join("docker-compose.exe")).unwrap();
+        std::os::unix::fs::symlink(root.join("GoneEngine/docker-compose.exe"), user_plugins.join("docker-compose.exe")).unwrap();
+        let sys_refs = [sys_dir.as_path()];
+        let r2 = repair_windows_config(
+            &docker,
+            WindowsRepairOpts {
+                ours: "kiri",
+                description: "Kiri (WSL2)",
+                host: "npipe:////./pipe/kiri",
+                plugins_dir: Some(&kiri_plugins),
+                local_app_data: Some(&local_app),
+                system_plugin_dirs: &sys_refs,
+                force_context_write: false,
+                set_current_if_empty: false,
+                force_use: false,
+                desktop_installed: true,
+            },
+        )
+        .unwrap();
+        assert!(r2.plugins_added);
+        assert!(std::fs::symlink_metadata(user_plugins.join("docker-compose.exe")).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }

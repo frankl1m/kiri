@@ -1321,7 +1321,6 @@
   "What to import": "Mit importáljunk",
   "What's new": "Újdonságok",
   "What's new in Kiri {version}": "A Kiri {version} újdonságai",
-  "What's new in {version}": "Újdonságok: {version}",
   "When part of Kiri crashes, the stack trace and the last 200 log lines before it go to Kiri Cloud, with Kiri's and the system's versions, the computer's model and a random ID for this install. Never your Kiri Cloud account, and nothing from inside your containers. Your home folder, image and container names, tokens and passwords are taken out.": "Ha a Kiri valamelyik része összeomlik, a veremkivonat és az előtte lévő utolsó 200 naplósor a Kiri Cloudba kerül, a Kiri és a rendszer verziójával, a gép típusával és ennek a telepítésnek egy véletlenszerű azonosítójával. A Kiri Cloud-fiókod sosem, és semmi a konténereidből. A saját mappád, az image- és konténernevek, tokenek és jelszavak eltávolításra kerülnek.",
   "When the pod restarts, it gets a new name and the link ends.": "Újraindításkor a pod új nevet kap, és a link megszűnik.",
   "Where should your containers run?": "Hol fussanak a konténereid?",

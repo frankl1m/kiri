@@ -373,10 +373,16 @@ pub fn receive(stream: &mut impl Read, begin: &LayerBegin<'_>, root: &Path) -> i
 
     let mut limited = stream.take(begin.size);
     let result = unpack(&mut limited, &tmp);
-    // Whatever happened, consume the rest of the blob so the next frame lines up.
-    io::copy(&mut limited, &mut io::sink())?;
+    // Whatever happened, consume the rest of the blob so the next frame lines up,
+    // and always clean up `tmp` even when draining the stream itself fails.
+    let drain = io::copy(&mut limited, &mut io::sink());
+    let outcome = drain.and_then(|_| {
+        result.and_then(|(unpacked_bytes, diff_id)| {
+            install(root, begin.digest, &diff_id, &tmp, &final_dir).map(|()| (unpacked_bytes, diff_id))
+        })
+    });
 
-    match result.and_then(|(unpacked_bytes, diff_id)| install(root, begin.digest, &diff_id, &tmp, &final_dir).map(|()| (unpacked_bytes, diff_id))) {
+    match outcome {
         Ok((unpacked_bytes, diff_id)) => Ok(Stored { unpacked_bytes, elapsed_ns: started.elapsed().as_nanos() as u64, diff_id }),
         Err(e) => {
             let _ = super::rmtree::remove_tree(&tmp);
@@ -712,9 +718,13 @@ fn sync_fs(path: &Path) -> io::Result<()> {
 }
 
 /// Whether a `.tmp-<hex>-<pid>-<nonce>` or `.tmp-mark-<hex>-<pid>` entry still
-/// belongs to a live unpack process so `retain` never deletes an in-flight
+/// belongs to another live unpack process so `retain` never deletes an in-flight
 /// streamed unpack directory (#1480).
-fn tmp_owner_alive(name: &str) -> bool {
+///
+/// Entries owned by `my_pid` (the single-threaded agent currently running `retain`)
+/// or PID 1 (always alive across reboots) are never in-flight concurrently with
+/// `retain` and must be swept so aborted uploads cannot leak disk space forever.
+fn tmp_owner_alive(name: &str, my_pid: libc::pid_t) -> bool {
     let pid_str = if let Some(rest) = name.strip_prefix(".tmp-mark-") {
         rest.rsplit_once('-').map(|(_, p)| p)
     } else if let Some(rest) = name.strip_prefix(".tmp-") {
@@ -724,7 +734,7 @@ fn tmp_owner_alive(name: &str) -> bool {
     } else {
         None
     };
-    let Some(pid) = pid_str.and_then(|s| s.parse::<libc::pid_t>().ok()).filter(|&p| p > 0) else {
+    let Some(pid) = pid_str.and_then(|s| s.parse::<libc::pid_t>().ok()).filter(|&p| p > 1 && p != my_pid) else {
         return false;
     };
     // SAFETY: `kill(pid, 0)` only probes process existence.
@@ -733,7 +743,7 @@ fn tmp_owner_alive(name: &str) -> bool {
 
 /// Deletes every layer not in `keep` (blob digests), every layer without
 /// its marker, and whatever a dead unpack left half-done. Anything that isn't
-/// one of those names, or a `.tmp-*` owned by a live process, is left alone.
+/// one of those names, or a `.tmp-*` owned by another live process, is left alone.
 ///
 /// The `.done` marker is removed before the layer directory so a layer
 /// stops counting as present immediately, even if deleting its directory is
@@ -743,12 +753,13 @@ pub fn retain<'a>(root: &Path, keep: impl Iterator<Item = &'a str>) {
     let Ok(entries) = fs::read_dir(root) else { return };
     let mut leftovers = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let my_pid = std::process::id().to_string();
+    let my_pid_num = std::process::id() as libc::pid_t;
+    let my_pid = my_pid_num.to_string();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         if name.starts_with(".tmp-") {
-            if !tmp_owner_alive(name) {
+            if !tmp_owner_alive(name, my_pid_num) {
                 leftovers.push(entry.path());
             }
             continue;
@@ -3873,32 +3884,72 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// `retain` must never delete a `.tmp-<hex>-<pid>-<nonce>` directory owned
-    /// by a live unpack process, while still sweeping dead-PID `.tmp-*` and `.stale-*` (#1480).
+    /// `retain` must preserve a `.tmp-<hex>-<pid>-<nonce>` directory owned by
+    /// another live unpack child process while sweeping dead-PID, self-PID, PID-1,
+    /// and `.stale-*` leftovers (#1480).
     #[test]
     fn retain_preserves_live_tmp_dir_and_sweeps_dead_tmp_dir() {
         let root = scratch("retain-live-tmp");
         let hex = "a".repeat(64);
-        let live_pid = std::process::id();
+        // Spawn a real live child process (pid > 1 and pid != self) to mirror an active copy worker.
+        let mut live_child = std::process::Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let live_pid = live_child.id();
         // Spawn and immediately reap a short-lived child to guarantee a non-running PID.
-        let child = std::process::Command::new("/bin/true").spawn().unwrap();
-        let dead_pid = child.id();
-        let _ = child.wait_with_output();
+        let dead_child = std::process::Command::new("/bin/true").spawn().unwrap();
+        let dead_pid = dead_child.id();
+        let _ = dead_child.wait_with_output();
+        let self_pid = std::process::id();
 
         let live_tmp = root.join(format!(".tmp-{hex}-{live_pid}-0000000000000001"));
         let dead_tmp = root.join(format!(".tmp-{hex}-{dead_pid}-0000000000000002"));
+        let self_tmp = root.join(format!(".tmp-{hex}-{self_pid}-0000000000000003"));
+        let pid1_tmp = root.join(format!(".tmp-{hex}-1-0000000000000004"));
+        let pid1_mark = root.join(format!(".tmp-mark-{hex}-1"));
         let stale = root.join(format!(".stale-{hex}-1"));
         fs::create_dir_all(&live_tmp).unwrap();
         fs::write(live_tmp.join("file"), b"in-progress").unwrap();
         fs::create_dir_all(&dead_tmp).unwrap();
+        fs::create_dir_all(&self_tmp).unwrap();
+        fs::create_dir_all(&pid1_tmp).unwrap();
+        fs::write(&pid1_mark, b"stale-marker").unwrap();
         fs::create_dir_all(&stale).unwrap();
 
         retain(&root, std::iter::empty());
 
-        assert!(live_tmp.is_dir() && live_tmp.join("file").is_file(), "live unpack .tmp dir must survive retain");
+        let _ = live_child.kill();
+        let _ = live_child.wait();
+
+        assert!(live_tmp.is_dir() && live_tmp.join("file").is_file(), "live child unpack .tmp dir must survive retain");
         assert!(!dead_tmp.exists(), "dead-PID .tmp dir must be swept");
+        assert!(!self_tmp.exists(), "self-PID leftover .tmp dir must be swept");
+        assert!(!pid1_tmp.exists(), "PID-1 leftover .tmp dir must be swept");
+        assert!(!pid1_mark.exists(), "PID-1 leftover .tmp-mark file must be swept");
         assert!(!stale.exists(), ".stale dir must be swept");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// When a `layers::receive` stream fails mid-transfer (including during drain),
+    /// `receive` must remove its temporary unpack directory before returning Err.
+    #[test]
+    fn receive_removes_tmp_dir_when_stream_drain_fails() {
+        struct FailingStream;
+        impl Read for FailingStream {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "simulated disconnect"))
+            }
+        }
+        let root = scratch("receive-drain-fail");
+        let digest = format!("sha256:{}", "b".repeat(64));
+        let begin = LayerBegin { digest: &digest, size: 1024 };
+        let err = receive(&mut FailingStream, &begin, &root).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(".tmp-")))
+            .collect();
+        assert!(leftovers.is_empty(), "aborted receive must not leave .tmp dirs behind: {leftovers:?}");
         let _ = fs::remove_dir_all(&root);
     }
 }

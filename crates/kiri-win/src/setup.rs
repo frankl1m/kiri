@@ -2017,6 +2017,60 @@ mod tests {
         assert!(!wsl_block.contains("*Microsoft*"), "loose *Microsoft* wildcard must be removed:\n{wsl_block}");
     }
 
+    /// Removing docker's current context resets it to `default`, so both
+    /// scripts must put the saved one back when they make Kiri's again. With
+    /// DOCKER_CONTEXT=kiri that is so whichever context is saved.
+    #[test]
+    fn remaking_the_context_keeps_the_current_one() {
+        use std::os::windows::process::CommandExt;
+        // A docker that only knows which context is saved.
+        const FAKE: &str = "param($cur)\n$docker = 'Fake'\n$Pipe = 'x'\nfunction Docker { & $docker @args }\nfunction Fake {\n  $global:LASTEXITCODE = 0\n  switch ($args[1]) {\n    'show' { 'kiri' }\n    'rm' { $script:cur = 'default' }\n    'use' { $script:cur = $args[2] }\n  }\n}\n";
+        for (name, script) in [
+            ("setup-tools.ps1", include_str!("../../../contrib/windows/setup-tools.ps1")),
+            ("kiri.ps1", include_str!("../../../contrib/windows/kiri.ps1")),
+        ] {
+            let text = script.replace("\r\n", "\n");
+            let lines: Vec<&str> = text.lines().collect();
+            let create = lines.iter().position(|l| l.contains("context create kiri")).unwrap();
+            let start = lines[..create].iter().rposition(|l| l.is_empty() || l.starts_with("$docker =")).unwrap() + 1;
+            let end = create + lines[create..].iter().position(|l| l.contains("buildx inspect")).unwrap();
+            let driver = std::env::temp_dir().join(format!("kiri-setup-context-{}-{name}", std::process::id()));
+            std::fs::write(&driver, format!("{FAKE}{}\n\"now=$cur\"\n", lines[start..end].join("\n"))).unwrap();
+            let config = driver.with_extension("docker");
+            std::fs::create_dir_all(&config).unwrap();
+            for current in ["kiri", "other"] {
+                std::fs::write(config.join("config.json"), format!("{{\"currentContext\":\"{current}\"}}")).unwrap();
+                let out = crate::win::tool("powershell.exe")
+                    .creation_flags(super::CREATE_NO_WINDOW)
+                    .stdin(std::process::Stdio::null())
+                    .args(crate::win::PS_FILE)
+                    .arg(&driver)
+                    .arg(current)
+                    .env("DOCKER_CONFIG", &config)
+                    .output()
+                    .unwrap();
+                let said = String::from_utf8_lossy(&out.stdout);
+                assert!(said.contains(&format!("now={current}")), "{name}, from {current}: {said}{}", String::from_utf8_lossy(&out.stderr));
+            }
+            // Corrupt or empty config.json must not abort setup when reading currentContext.
+            for bad in ["", "{not json"] {
+                std::fs::write(config.join("config.json"), bad).unwrap();
+                let out = crate::win::tool("powershell.exe")
+                    .creation_flags(super::CREATE_NO_WINDOW)
+                    .stdin(std::process::Stdio::null())
+                    .args(crate::win::PS_FILE)
+                    .arg(&driver)
+                    .arg("default")
+                    .env("DOCKER_CONFIG", &config)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{name}, bad config {bad:?}: {}", String::from_utf8_lossy(&out.stderr));
+            }
+            let _ = std::fs::remove_file(&driver);
+            let _ = std::fs::remove_dir_all(&config);
+        }
+    }
+
     /// #1293: `kiri setup` leaves kiri-forge.exe and kfg.exe as hard links of
     /// kiri.exe, and Copy-Item onto a hard link of its own source failed, which
     /// stopped step 4 with "installing the Docker tools failed". Both scripts

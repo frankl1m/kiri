@@ -1321,7 +1321,6 @@
   "What to import": "Çfarë të importohet",
   "What's new": "Çfarë ka të re",
   "What's new in Kiri {version}": "Çfarë ka të re në Kiri {version}",
-  "What's new in {version}": "Çfarë ka të re në {version}",
   "When part of Kiri crashes, the stack trace and the last 200 log lines before it go to Kiri Cloud, with Kiri's and the system's versions, the computer's model and a random ID for this install. Never your Kiri Cloud account, and nothing from inside your containers. Your home folder, image and container names, tokens and passwords are taken out.": "Kur një pjesë e Kiri rrëzohet, gjurma e stack-ut dhe 200 rreshtat e fundit të regjistrit para saj shkojnë te Kiri Cloud, me versionet e Kiri dhe të sistemit, modelin e kompjuterit dhe një ID të rastësishme për këtë instalim. Kurrë llogaria juaj Kiri Cloud dhe asgjë nga brenda kontejnerëve tuaj. Dosja juaj kryesore, emrat e imazheve dhe kontejnerëve, tokenet dhe fjalëkalimet hiqen.",
   "When the pod restarts, it gets a new name and the link ends.": "Kur pod-i riniset, merr një emër të ri dhe lidhja përfundon.",
   "Where should your containers run?": "Ku duhet të ekzekutohen kontejnerët tuaj?",

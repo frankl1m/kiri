@@ -1321,7 +1321,6 @@
   "What to import": "Ինչ ներմուծել",
   "What's new": "Ինչ նոր կա",
   "What's new in Kiri {version}": "Kiri {version} տարբերակի նորույթները",
-  "What's new in {version}": "{version} տարբերակի նորույթները",
   "When part of Kiri crashes, the stack trace and the last 200 log lines before it go to Kiri Cloud, with Kiri's and the system's versions, the computer's model and a random ID for this install. Never your Kiri Cloud account, and nothing from inside your containers. Your home folder, image and container names, tokens and passwords are taken out.": "Երբ Kiri-ի որևէ մաս խափանվում է, ստեկի հետագիծը և դրանից առաջ մատյանի վերջին 200 տողը ուղարկվում են Kiri Cloud՝ Kiri-ի և համակարգի տարբերակների, համակարգչի մոդելի և այս տեղադրման պատահական ID-ի հետ միասին։ Ձեր Kiri Cloud հաշիվը երբեք չի ուղարկվում, ինչպես նաև ոչինչ ձեր կոնտեյներների ներսից։ Ձեր տնային թղթապանակը, պատկերների և կոնտեյներների անունները, տոկեններն ու գաղտնաբառերը հեռացվում են։",
   "When the pod restarts, it gets a new name and the link ends.": "Երբ pod-ը վերագործարկվում է, այն ստանում է նոր անուն, և հղումն այլևս չի աշխատում։",
   "Where should your containers run?": "Որտե՞ղ աշխատեն ձեր կոնտեյներները։",

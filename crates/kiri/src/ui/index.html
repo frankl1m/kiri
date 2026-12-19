@@ -436,8 +436,8 @@ tr[data-pick] { scroll-margin: 34px 0 4px; }
 .pp .faint { color: var(--faint); }
 .pp-badge { display: inline-flex; align-items: center; margin-inline-start: 6px; padding: 0 6px; height: 16px; border-radius: 99px; font: 600 var(--fs-small)/1 var(--ui-font); vertical-align: 1px;
             color: var(--blue-light); background: color-mix(in srgb, var(--blue) 14%, transparent); }
-.have { display: inline-flex; align-items: center; gap: 5px; color: var(--moss); font-size: var(--fs-small); font-weight: 500; white-space: nowrap; }
-.have::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--moss); }
+.pp .have { display: inline-flex; align-items: center; gap: 5px; color: var(--moss); font-size: var(--fs-small); font-weight: 500; white-space: nowrap; }
+.pp .have::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--moss); }
 .pp-hint { margin: 6px 8px 2px; padding: 8px 10px; border-radius: 8px; color: var(--muted); font-size: var(--fs-small); background: var(--raised); white-space: normal; }
 .pp-hint code, .pp-none code, .pmsg code { font: var(--fs-small) var(--mono-font); color: var(--text); }
 .pp-none { padding: 24px 16px 18px; text-align: center; color: var(--muted); }
@@ -1237,9 +1237,6 @@ tr.row:hover td.actions .acts-row { background: linear-gradient(var(--fwd), tran
 .updpill.new { background: color-mix(in srgb, var(--blue-light) 18%, transparent); color: color-mix(in srgb, var(--blue-light) 70%, var(--text)); }
 .updpill.test { background: color-mix(in srgb, #E0B420 16%, transparent); color: color-mix(in srgb, #E0B420 75%, var(--text)); }
 .updbar { width: 180px; height: 5px; border-radius: 9px; background: var(--raised); overflow: hidden; } .updbar span { display: block; height: 100%; background: var(--blue-light); }
-.updnotes { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px 6px; max-width: 640px; }
-.updnotes > b { display: block; font-weight: 600; margin-bottom: 4px; }
-.updnotes .wn-group { padding: 10px 0; }
 .linkbtn { background: none; border: 0; padding: 0; color: var(--blue-light); font: inherit; cursor: pointer; }
 .pref { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 20px; align-items: center; padding-bottom: 18px; border-bottom: 1px solid var(--line); }
 .pref .t { font-weight: 600; }
@@ -8822,7 +8819,6 @@ function aboutUpdate(version) {
   } else if (s?.state === "error") {
     row = `<span>${tr("Version {version}", { version: v })}</span><span class="faint">${tr("Couldn't check: {error}", { error: esc(s.error || "") })}</span>${check}`;
   } else row = `<span>${tr("Version {version}", { version: v })}</span>${check}`;
-  const notes = u?.phase === "available" && (u.notes || "").trim() ? `<div class="updnotes"><b>${tr("What's new in {version}", { version: esc(u.version) })}</b>${notesHtml(u.notes)}</div>` : "";
   const fixed = s?.state === "test" || s?.state === "dev";
   const auto = prefs.updateAuto !== false;
   // Update first after two weeks away: only where Kiri updates itself, and only while it checks by itself.
@@ -8830,7 +8826,7 @@ function aboutUpdate(version) {
   const awayRow = fixed || !auto || LINUX || s?.state === "package" ? "" : `<div class="pref"><span class="t">${tr("Update first after two weeks away")}</span><span class="d">${away ? tr("On: when Kiri hasn't been opened for 14 days, it downloads the newest version as it opens. It still asks before it restarts.") : tr("Off: Kiri offers the update on its card and waits for you to download it.")}</span>
       ${offOn("data-updaway", away, tr("Update first after two weeks away"))}</div>`;
   const kiriErr = s?.state === "error" && s.error ? s.error : "";
-  return `<div class="updrow">${row}</div>${notes}${forgeRow(kiriErr)}${fixed ? "" : `<div class="pref"><span class="t">${tr("Check for updates automatically")}</span><span class="d">${auto ? tr("On: Kiri checks each time it opens. It never updates without asking.") : tr("Off: Kiri checks only when you click Check now.")}</span>
+  return `<div class="updrow">${row}</div>${forgeRow(kiriErr)}${fixed ? "" : `<div class="pref"><span class="t">${tr("Check for updates automatically")}</span><span class="d">${auto ? tr("On: Kiri checks each time it opens. It never updates without asking.") : tr("Off: Kiri checks only when you click Check now.")}</span>
       ${offOn("data-updauto", auto, tr("Check for updates automatically"))}</div>`}${awayRow}`;
 }
 

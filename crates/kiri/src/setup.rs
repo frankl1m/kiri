@@ -1259,10 +1259,21 @@ fn clean_kiri_plugin_dirs_in_config(config_path: &Path, our_plugins: Option<&Pat
     Ok(remaining)
 }
 
+/// True only when `path` is a symbolic link whose target is confirmed missing
+/// (`NotFound`). Permission errors, symlink loops (`ELOOP`), regular files,
+/// directories, and live symlinks all return false so Kiri never replaces an
+/// ambiguous or live external plugin.
+fn is_confirmed_dangling_symlink(path: &Path, meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink() && matches!(path.try_exists(), Ok(false))
+}
+
 /// Removes any Kiri entry left in `cliPluginsExtraDirs` by an earlier setup,
 /// then links each plugin Kiri ships into `docker_dir/cli-plugins` only when
-/// the Docker CLI would find no plugin of that name. An existing non-Kiri
-/// plugin is left untouched and reported in one plain line.
+/// the Docker CLI would find no live plugin of that name. A confirmed dangling
+/// symlink (e.g. left behind after uninstalling OrbStack or Docker Desktop) is
+/// replaced or removed to yield to a live external plugin, while any live
+/// external plugin, regular file, or ambiguous entry is left untouched and
+/// reported in one plain line.
 fn setup_cli_plugins_in(
     docker_dir: &Path,
     plugins_src: &Path,
@@ -1281,20 +1292,22 @@ fn setup_cli_plugins_in(
         }
         let dst = user_plugins_dir.join(name);
 
-        let existing_kiri_target = match std::fs::symlink_metadata(&dst) {
+        let (existing_kiri_target, existing_dangling) = match std::fs::symlink_metadata(&dst) {
             Ok(meta) => {
                 if meta.file_type().is_symlink()
                     && let Ok(target) = std::fs::read_link(&dst)
                     && is_kiri_plugin_target(&dst, &target, Some(plugins_src), extra_kiri_dirs)
                 {
-                    Some(target)
+                    (Some(target), false)
+                } else if is_confirmed_dangling_symlink(&dst, &meta) {
+                    (None, true)
                 } else {
                     let origin = plugin_origin(&dst);
                     writeln!(out, "{name}: keeping existing plugin ({})", origin.display())?;
                     continue;
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (None, false),
             Err(e) => return Err(e),
         };
 
@@ -1315,7 +1328,7 @@ fn setup_cli_plugins_in(
                 true
             });
         if let Some(existing) = found_elsewhere {
-            if existing_kiri_target.is_some() {
+            if existing_kiri_target.is_some() || existing_dangling {
                 std::fs::remove_file(&dst)?;
             }
             let origin = plugin_origin(&existing);
@@ -2871,41 +2884,83 @@ mod tests {
         let _ = std::fs::remove_dir_all(&h);
     }
 
-    // #1042: a dangling link pointing into a removed Kiri install is replaced,
-    // while someone else's link (even dangling) or regular file is never replaced.
+    // #1042, #1475: confirmed dangling plugin symlinks (whether Kiri's or left
+    // behind by a removed engine like OrbStack) are replaced with Kiri's link
+    // (or removed to yield to a live external plugin), while live external
+    // links, regular files, and symlink loops are never replaced.
     #[test]
-    fn replaces_dangling_kiri_link_but_never_someone_elses() {
-        let h = scratch("1042-dangling");
+    fn replaces_dangling_plugin_links_but_preserves_live_files_and_loops() {
+        let h = scratch("1475-dangling");
         let docker_dir = h.join(".docker");
         let cli_plugins = docker_dir.join("cli-plugins");
         let kiri_plugins = h.join("Applications/Kiri.app/Contents/Resources/bin/cli-plugins");
         make_fake_plugins(&kiri_plugins);
         std::fs::create_dir_all(&cli_plugins).unwrap();
 
-        // Dangling Kiri.app and Kiri Lite links -> both replaced with current Kiri.
-        std::os::unix::fs::symlink("/Volumes/Gone/Kiri.app/Contents/Resources/bin/cli-plugins/docker-compose", cli_plugins.join("docker-compose")).unwrap();
-        std::os::unix::fs::symlink("/Users/u/Library/Application Support/Kiri/cli/cli-plugins/docker-buildx", cli_plugins.join("docker-buildx")).unwrap();
+        // (a) Dangling Kiri.app and Kiri Lite links -> both replaced with current Kiri.
+        std::os::unix::fs::symlink(h.join("Gone/Kiri.app/Contents/Resources/bin/cli-plugins/docker-compose"), cli_plugins.join("docker-compose")).unwrap();
+        std::os::unix::fs::symlink(h.join("Library/Application Support/Kiri/cli/cli-plugins/docker-buildx"), cli_plugins.join("docker-buildx")).unwrap();
         let mut out = Vec::new();
         super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[], &mut out).unwrap();
         assert_eq!(std::fs::read_link(cli_plugins.join("docker-compose")).unwrap(), kiri_plugins.join("docker-compose"));
         assert_eq!(std::fs::read_link(cli_plugins.join("docker-buildx")).unwrap(), kiri_plugins.join("docker-buildx"));
         assert!(out.is_empty(), "{:?}", String::from_utf8_lossy(&out));
 
-        // Someone else's dangling link + someone else's regular file -> never replaced.
+        // (b) Foreign dangling symlinks (absolute OrbStack target + relative dangling
+        //     target) -> both replaced with Kiri's links when no live external exists.
         std::fs::remove_file(cli_plugins.join("docker-compose")).unwrap();
         std::fs::remove_file(cli_plugins.join("docker-buildx")).unwrap();
-        let foreign_dangling = std::path::PathBuf::from("/Applications/OrbStack.app/Contents/MacOS/xbin/docker-compose");
-        std::os::unix::fs::symlink(&foreign_dangling, cli_plugins.join("docker-compose")).unwrap();
+        let orb_missing = h.join("Applications/OrbStack.app/Contents/MacOS/xbin/docker-compose");
+        std::os::unix::fs::symlink(&orb_missing, cli_plugins.join("docker-compose")).unwrap();
+        std::os::unix::fs::symlink("../missing-engine/docker-buildx", cli_plugins.join("docker-buildx")).unwrap();
+        let mut out_dangling = Vec::new();
+        super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[], &mut out_dangling).unwrap();
+        assert_eq!(std::fs::read_link(cli_plugins.join("docker-compose")).unwrap(), kiri_plugins.join("docker-compose"));
+        assert_eq!(std::fs::read_link(cli_plugins.join("docker-buildx")).unwrap(), kiri_plugins.join("docker-buildx"));
+        assert!(out_dangling.is_empty(), "{:?}", String::from_utf8_lossy(&out_dangling));
+        // Repeat setup is idempotent.
+        let mut out_repeat = Vec::new();
+        super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[], &mut out_repeat).unwrap();
+        assert!(out_repeat.is_empty());
+
+        // (c) Dangling foreign link yields to a live system plugin (removes the broken
+        //     user link instead of shadowing the live system plugin).
+        let sys_dir = h.join("opt/homebrew/lib/docker/cli-plugins");
+        std::fs::create_dir_all(&sys_dir).unwrap();
+        std::fs::write(sys_dir.join("docker-compose"), b"brew-compose").unwrap();
+        std::fs::remove_file(cli_plugins.join("docker-compose")).unwrap();
+        std::os::unix::fs::symlink(&orb_missing, cli_plugins.join("docker-compose")).unwrap();
+        let mut out_sys = Vec::new();
+        super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[sys_dir.as_path()], &mut out_sys).unwrap();
+        assert!(std::fs::symlink_metadata(cli_plugins.join("docker-compose")).is_err(), "dangling link must be removed when live system plugin exists");
+        assert!(String::from_utf8(out_sys).unwrap().contains("docker-compose"));
+
+        // (d) Live foreign link, regular file, and symlink loop -> never replaced.
+        let live_foreign = h.join("other/docker-compose");
+        std::fs::create_dir_all(live_foreign.parent().unwrap()).unwrap();
+        std::fs::write(&live_foreign, b"live-foreign-compose").unwrap();
+        std::os::unix::fs::symlink(&live_foreign, cli_plugins.join("docker-compose")).unwrap();
+        std::fs::remove_file(cli_plugins.join("docker-buildx")).unwrap();
         std::fs::write(cli_plugins.join("docker-buildx"), b"custom-buildx").unwrap();
 
         let mut out2 = Vec::new();
         super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[], &mut out2).unwrap();
-        assert_eq!(std::fs::read_link(cli_plugins.join("docker-compose")).unwrap(), foreign_dangling);
+        assert_eq!(std::fs::read_link(cli_plugins.join("docker-compose")).unwrap(), live_foreign);
         assert_eq!(std::fs::read(cli_plugins.join("docker-buildx")).unwrap(), b"custom-buildx");
         let printed2 = String::from_utf8(out2).unwrap();
         assert_eq!(printed2.lines().count(), 2, "{printed2:?}");
-        assert!(printed2.contains("docker-compose") && printed2.contains("OrbStack.app"), "{printed2:?}");
-        assert!(printed2.contains("docker-buildx") && printed2.contains(&cli_plugins.join("docker-buildx").display().to_string()), "{printed2:?}");
+        assert!(printed2.contains("docker-compose"), "{printed2:?}");
+        assert!(printed2.contains("docker-buildx"), "{printed2:?}");
+
+        // Symlink loop (try_exists -> Err(ELOOP)) must be preserved, not treated as NotFound.
+        let loop_b = h.join("loop-b");
+        std::fs::remove_file(cli_plugins.join("docker-compose")).unwrap();
+        std::os::unix::fs::symlink(&loop_b, cli_plugins.join("docker-compose")).unwrap();
+        std::os::unix::fs::symlink(cli_plugins.join("docker-compose"), &loop_b).unwrap();
+        let mut out_loop = Vec::new();
+        super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[], &mut out_loop).unwrap();
+        assert_eq!(std::fs::read_link(cli_plugins.join("docker-compose")).unwrap(), loop_b);
+        assert!(String::from_utf8(out_loop).unwrap().contains("docker-compose"));
 
         let _ = std::fs::remove_dir_all(&h);
     }

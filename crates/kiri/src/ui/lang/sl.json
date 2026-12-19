@@ -1321,7 +1321,6 @@
   "What to import": "Kaj uvoziti",
   "What's new": "Novosti",
   "What's new in Kiri {version}": "Novosti v Kiri {version}",
-  "What's new in {version}": "Novosti v {version}",
   "When part of Kiri crashes, the stack trace and the last 200 log lines before it go to Kiri Cloud, with Kiri's and the system's versions, the computer's model and a random ID for this install. Never your Kiri Cloud account, and nothing from inside your containers. Your home folder, image and container names, tokens and passwords are taken out.": "Ko se del Kirija zruši, gredo sled sklada in zadnjih 200 vrstic dnevnika pred tem v Kiri Cloud, skupaj z različicama Kirija in sistema, modelom računalnika in naključnim ID-jem te namestitve. Nikoli vaš račun Kiri Cloud in nič iz notranjosti vaših kontejnerjev. Domača mapa, imena slik in kontejnerjev, žetoni in gesla se odstranijo.",
   "When the pod restarts, it gets a new name and the link ends.": "Ko se pod znova zažene, dobi novo ime in povezava se konča.",
   "Where should your containers run?": "Kje naj tečejo vaši kontejnerji?",

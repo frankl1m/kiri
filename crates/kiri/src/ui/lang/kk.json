@@ -1321,7 +1321,6 @@
   "What to import": "Нені импорттау керек",
   "What's new": "Не жаңалық",
   "What's new in Kiri {version}": "Kiri {version} нұсқасында не жаңалық",
-  "What's new in {version}": "{version} нұсқасында не жаңалық",
   "When part of Kiri crashes, the stack trace and the last 200 log lines before it go to Kiri Cloud, with Kiri's and the system's versions, the computer's model and a random ID for this install. Never your Kiri Cloud account, and nothing from inside your containers. Your home folder, image and container names, tokens and passwords are taken out.": "Kiri-дің бір бөлігі істен шыққанда стек трассасы мен одан бұрынғы соңғы 200 журнал жолы Kiri мен жүйе нұсқаларымен, компьютер үлгісімен және осы орнатудың кездейсоқ ID-імен бірге Kiri Cloud-қа жіберіледі. Kiri Cloud тіркелгіңіз де, контейнерлеріңіздің ішіндегі ештеңе де ешқашан жіберілмейді. Үй қалтаңыз, образ бен контейнер атаулары, токендер мен құпиясөздер алынып тасталады.",
   "When the pod restarts, it gets a new name and the link ends.": "Под қайта іске қосылғанда жаңа атау алады да, сілтеме жұмысын тоқтатады.",
   "Where should your containers run?": "Контейнерлеріңіз қайда іске қосылсын?",

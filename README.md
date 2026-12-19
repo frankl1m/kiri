@@ -116,7 +116,7 @@ docker --context kiri run --rm alpine echo hello
 docker --context kiri compose up -d
 kiri k8s start                      # single-node Kubernetes as the `kiri` kubectl context
 kiri machine create dev --distro ubuntu && kiri machine shell dev
-kiri import                         # bring images, volumes and containers over from OrbStack or Docker Desktop
+kiri import                         # bring images, volumes and containers over from OrbStack or Docker Desktop (macOS and Windows)
 ```
 
 Docker's commands also work as `kiri` commands (`kiri run`, `kiri ps`,
@@ -142,7 +142,7 @@ Docker's commands also work as `kiri` commands (`kiri run`, `kiri ps`,
 | **USB devices (beta)** | Hand a serial adapter, a Zigbee stick or a development board to your containers. |
 | **Memory** | A balloon gives unused memory back while running, and the VM sleeps after 60 s idle. |
 | **The window** | Containers, images, volumes and networks, each container with live logs, a command line and its files. A menu bar item shows what's running. |
-| **Import** | `kiri import` brings images, volumes and containers over from OrbStack or Docker Desktop. |
+| **Import** | `kiri import` brings images, volumes and containers over from OrbStack or Docker Desktop (macOS and Windows). |
 | **Updates** | Kiri updates itself after checking each release's SHA-256 and signature. |
 
 Every flag and the known issues are in **[docs/features.md](docs/features.md)**.
@@ -187,7 +187,7 @@ Kiri's own commands:
 | `kiri k8s start \| stop \| status [--json] \| delete` | A single-node Kubernetes cluster |
 | `kiri machine create NAME [--distro D] \| list [--json] \| shell NAME \| stop \| delete NAME` | Linux machines |
 | `kiri share PORT\|CONTAINER [--name N]` | Share a local port or container on the internet |
-| `kiri import [orbstack \| desktop-linux]` | Bring images, volumes and containers over |
+| `kiri import [orbstack \| desktop-linux]` | Bring images, volumes and containers over (macOS and Windows) |
 | `kiri domains [set --http N --https N \| reset] [--json]` | The ports local domains answer on |
 | `kiri usb [list [--json]] \| attach DEVICE \| detach DEVICE` | USB devices for containers (beta) |
 | `kiri build-with [docker \| kiri]` | Which builder `docker build` uses |

@@ -322,7 +322,7 @@ enum Command<'a> {
     Keeper(&'a [String]),
     #[cfg(unix)]
     Usb(&'a [String]),
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     Import(&'a [String]),
     #[cfg(target_os = "macos")]
     Vm(&'a [String]),
@@ -416,7 +416,7 @@ impl<'a> Command<'a> {
             Some("keeper") => Some(Command::Keeper(&args[1..])),
             #[cfg(unix)]
             Some("usb") => Some(Command::Usb(&args[1..])),
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             Some("import") => Some(Command::Import(&args[1..])),
             #[cfg(target_os = "macos")]
             Some("vm") => Some(Command::Vm(&args[1..])),
@@ -666,6 +666,8 @@ fn main() -> ExitCode {
         Some(Command::Usb(rest)) => usb::run(rest),
         #[cfg(any(target_os = "macos", windows))]
         Some(Command::Import(rest)) => import::run(rest),
+        #[cfg(target_os = "linux")]
+        Some(Command::Import(rest)) => linux_import(rest),
         #[cfg(target_os = "macos")]
         Some(Command::Vm(rest)) => vm_cli::run(rest),
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -743,6 +745,18 @@ fn main() -> ExitCode {
         }
     };
     exit_cli(result, args.first().map(String::as_str))
+}
+
+#[cfg(any(target_os = "linux", test))]
+const LINUX_IMPORT_ERROR: &str = "`kiri import` is currently available on macOS and Windows. On Linux, transfer images with `docker --context <source> save IMAGE | kiri load` (volumes and containers must be migrated separately; for rootfs tarballs, use `kiri image import`).";
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_import(args: &[String]) -> std::io::Result<()> {
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help" | "help")) {
+        println!("{LINUX_IMPORT_ERROR}");
+        return Ok(());
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, LINUX_IMPORT_ERROR))
 }
 
 /// Where the `kiri` package puts the window: the same command built with
@@ -1027,9 +1041,19 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert!(parse(&["bridge"]).is_none());
         #[cfg(target_os = "linux")]
-        for mac_cmd in ["setup", "vm", "import", "bench", "boot"] {
-            assert!(parse(&[mac_cmd]).is_none(), "`kiri {mac_cmd}` should not dispatch on Linux");
+        {
+            for mac_cmd in ["setup", "vm", "bench", "boot"] {
+                assert!(parse(&[mac_cmd]).is_none(), "`kiri {mac_cmd}` should not dispatch on Linux");
+            }
+            let import_args = ["import".to_owned(), "desktop-linux".to_owned(), "--list".to_owned()];
+            assert!(matches!(Command::parse(&import_args), Some(Command::Import(_))));
         }
+        assert!(matches!(Command::parse(&["image".to_owned(), "import".to_owned()]), Some(Command::Docker(_))));
+        assert!(super::linux_import(&["--help".to_owned()]).is_ok());
+        let err = super::linux_import(&["desktop-linux".to_owned(), "--list".to_owned()]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("save IMAGE | kiri load"), "{err}");
+        assert!(err.to_string().contains("kiri image import"), "{err}");
         #[cfg(windows)]
         {
             for unix_cmd in ["bridge", "ui", "vm", "bench", "boot", "raw"] {

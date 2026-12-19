@@ -1321,7 +1321,6 @@
   "What to import": "Yang akan diimpor",
   "What's new": "Yang baru",
   "What's new in Kiri {version}": "Yang baru di Kiri {version}",
-  "What's new in {version}": "Yang baru di {version}",
   "When part of Kiri crashes, the stack trace and the last 200 log lines before it go to Kiri Cloud, with Kiri's and the system's versions, the computer's model and a random ID for this install. Never your Kiri Cloud account, and nothing from inside your containers. Your home folder, image and container names, tokens and passwords are taken out.": "Saat bagian dari Kiri crash, stack trace dan 200 baris log terakhir sebelumnya dikirim ke Kiri Cloud, bersama versi Kiri dan sistem, model komputer, dan ID acak untuk instalasi ini. Tidak pernah akun Kiri Cloud Anda, dan tidak ada apa pun dari dalam kontainer Anda. Folder home, nama image dan kontainer, token, dan kata sandi Anda dihapus.",
   "When the pod restarts, it gets a new name and the link ends.": "Saat pod di-restart, pod mendapat nama baru dan tautannya berakhir.",
   "Where should your containers run?": "Di mana kontainer Anda harus berjalan?",

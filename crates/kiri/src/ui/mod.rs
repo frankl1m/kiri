@@ -22,6 +22,8 @@ mod macsetup;
 use mac as window;
 #[cfg(target_os = "linux")]
 mod gtk;
+#[cfg(target_os = "linux")]
+mod linux_activation;
 #[cfg(any(target_os = "linux", test))]
 mod sni;
 #[cfg(target_os = "linux")]
@@ -3596,14 +3598,28 @@ fn ready_background(tx: &Sender<Cmd>, autostart: bool) {
             }
         }
         let _ = tx.send(Cmd::Refresh);
-        // Opening the window reaches the engine (starting its service if it
-        // isn't running) but doesn't wake it: asleep, it reads Ready, and the
-        // next docker command or action wakes it. One someone stopped waits
-        // for Start, unless quitting stopped it (stopOnQuit).
-        if (autostart || cfg!(target_os = "macos") || stop_on_quit()) && (!engine_stopped() || stop_on_quit()) {
-            let _ = tx.send(Cmd::Connect);
-        }
+        connect_gate(&tx, autostart);
     });
+}
+
+/// Opening the window reaches the engine (starting its service if it isn't
+/// running) but doesn't wake it: asleep, it reads Ready, and the next docker
+/// command or action wakes it. One someone stopped waits for Start, unless
+/// quitting stopped it (stopOnQuit).
+fn connect_gate(tx: &Sender<Cmd>, autostart: bool) {
+    if (autostart || cfg!(target_os = "macos") || stop_on_quit()) && (!engine_stopped() || stop_on_quit()) {
+        let _ = tx.send(Cmd::Connect);
+    }
+}
+
+/// A later `kiri ui --start` to a loaded window (#1323), off the UI thread:
+/// the first launch's gates, setup checklist included, then Connect.
+#[cfg(target_os = "linux")]
+fn connect_if_allowed(tx: &Sender<Cmd>, autostart: bool) {
+    if linux::onboarding::needed(&linux::onboarding::checks()) {
+        return;
+    }
+    connect_gate(tx, autostart);
 }
 
 fn handle_with(

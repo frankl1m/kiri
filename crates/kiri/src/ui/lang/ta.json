@@ -1321,7 +1321,6 @@
   "What to import": "எதை இறக்குமதி செய்வது",
   "What's new": "புதியவை",
   "What's new in Kiri {version}": "Kiri {version}-இல் புதியவை",
-  "What's new in {version}": "{version}-இல் புதியவை",
   "When part of Kiri crashes, the stack trace and the last 200 log lines before it go to Kiri Cloud, with Kiri's and the system's versions, the computer's model and a random ID for this install. Never your Kiri Cloud account, and nothing from inside your containers. Your home folder, image and container names, tokens and passwords are taken out.": "Kiri-யின் ஒரு பகுதி செயலிழந்தால், stack trace-உம் அதற்கு முந்தைய கடைசி 200 லாக் வரிகளும் Kiri Cloud-க்குச் செல்லும், Kiri, சிஸ்டம் பதிப்புகள், கணினியின் மாடல், இந்த நிறுவலுக்கான சீரற்ற ID உடன். உங்கள் Kiri Cloud கணக்கு ஒருபோதும் அல்ல, உங்கள் கன்டெய்னர்களுக்குள் இருந்து எதுவும் அல்ல. உங்கள் home கோப்புறை, இமேஜ், கன்டெய்னர் பெயர்கள், டோக்கன்கள், கடவுச்சொற்கள் நீக்கப்படும்.",
   "When the pod restarts, it gets a new name and the link ends.": "பாட் மறுதொடக்கமாகும்போது புதிய பெயர் பெறும், இணைப்பு முடியும்.",
   "Where should your containers run?": "உங்கள் கன்டெய்னர்கள் எங்கே இயங்க வேண்டும்?",

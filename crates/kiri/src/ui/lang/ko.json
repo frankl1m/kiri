@@ -1321,7 +1321,6 @@
   "What to import": "가져올 항목",
   "What's new": "새로운 기능",
   "What's new in Kiri {version}": "Kiri {version}의 새로운 기능",
-  "What's new in {version}": "{version}의 새로운 기능",
   "When part of Kiri crashes, the stack trace and the last 200 log lines before it go to Kiri Cloud, with Kiri's and the system's versions, the computer's model and a random ID for this install. Never your Kiri Cloud account, and nothing from inside your containers. Your home folder, image and container names, tokens and passwords are taken out.": "Kiri의 일부가 충돌하면 스택 트레이스와 그 전 마지막 로그 200줄이 Kiri 및 시스템 버전, 컴퓨터 모델, 이 설치의 임의 ID와 함께 Kiri Cloud로 전송됩니다. Kiri Cloud 계정이나 컨테이너 내부의 내용은 절대 포함되지 않습니다. 홈 폴더, 이미지와 컨테이너 이름, 토큰, 암호는 제거됩니다.",
   "When the pod restarts, it gets a new name and the link ends.": "파드가 다시 시작되면 새 이름을 받고 링크가 끝납니다.",
   "Where should your containers run?": "컨테이너를 어디에서 실행할까요?",

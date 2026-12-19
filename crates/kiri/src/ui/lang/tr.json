@@ -1321,7 +1321,6 @@
   "What to import": "Neler içe aktarılsın",
   "What's new": "Yenilikler",
   "What's new in Kiri {version}": "Kiri {version} sürümündeki yenilikler",
-  "What's new in {version}": "{version} sürümündeki yenilikler",
   "When part of Kiri crashes, the stack trace and the last 200 log lines before it go to Kiri Cloud, with Kiri's and the system's versions, the computer's model and a random ID for this install. Never your Kiri Cloud account, and nothing from inside your containers. Your home folder, image and container names, tokens and passwords are taken out.": "Kiri'nin bir parçası çöktüğünde stack trace ve öncesindeki son 200 log satırı; Kiri'nin ve sistemin sürümleri, bilgisayarın modeli ve bu kurulum için rastgele bir kimlikle birlikte Kiri Cloud'a gönderilir. Kiri Cloud hesabınız ve konteynerlerinizin içinden hiçbir şey asla gönderilmez. Ana klasörünüz, imaj ve konteyner adları, token'lar ve parolalar çıkarılır.",
   "When the pod restarts, it gets a new name and the link ends.": "Pod yeniden başladığında yeni bir ad alır ve bağlantı sona erer.",
   "Where should your containers run?": "Konteynerleriniz nerede çalışsın?",

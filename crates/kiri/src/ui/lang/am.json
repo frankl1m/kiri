@@ -1321,7 +1321,6 @@
   "What to import": "የሚመጣው",
   "What's new": "ምን አዲስ ነገር አለ",
   "What's new in Kiri {version}": "በKiri {version} ውስጥ ምን አዲስ ነገር አለ",
-  "What's new in {version}": "በ{version} ውስጥ ምን አዲስ ነገር አለ",
   "When part of Kiri crashes, the stack trace and the last 200 log lines before it go to Kiri Cloud, with Kiri's and the system's versions, the computer's model and a random ID for this install. Never your Kiri Cloud account, and nothing from inside your containers. Your home folder, image and container names, tokens and passwords are taken out.": "የKiri ክፍል ሲበላሽ፣ የስታክ ትሬሱ እና ከዚያ በፊት የነበሩት የመጨረሻዎቹ 200 የምዝግብ ማስታወሻ መስመሮች ወደ Kiri Cloud ይሄዳሉ፣ ከKiri እና ከሲስተሙ ስሪቶች፣ ከኮምፒውተሩ ሞዴል እና ለዚህ ጭነት ከተሰጠ የዘፈቀደ ID ጋር። የKiri Cloud መለያዎ በጭራሽ አይላክም፣ ከኮንቴይነሮችዎ ውስጥም ምንም አይላክም። የቤት አቃፊዎ፣ የኢሜጅ እና የኮንቴይነር ስሞች፣ ቶከኖች እና የይለፍ ቃሎች ይወጣሉ።",
   "When the pod restarts, it gets a new name and the link ends.": "ፖዱ ዳግም ሲጀምር አዲስ ስም ያገኛል፣ ሊንኩም ያበቃል።",
   "Where should your containers run?": "ኮንቴይነሮችዎ የት ይሥሩ?",
