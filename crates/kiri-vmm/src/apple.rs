@@ -275,7 +275,10 @@ impl Vm {
                     Arc::new(move |fd| {
                         let stream = VsockStream { fd, vz: None };
                         let h = Arc::clone(&handler);
-                        std::thread::spawn(move || h(stream));
+                        // Not `thread::spawn`: out of threads it panics, and a release
+                        // aborts, so a container's connections could end the daemon.
+                        // Failing drops the stream, which closes this one only.
+                        let _ = std::thread::Builder::new().name("kiri-vsock".into()).spawn(move || h(stream));
                     }),
                 )
             }
