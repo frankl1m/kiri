@@ -7,7 +7,13 @@ const R = [];
 const t = (name, fn) => { try { fn(); R.push("PASS " + name); } catch (e) { R.push("FAIL " + name + ": " + e.message); } };
 const eq = (a, b, m) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(m + ": got " + JSON.stringify(a) + " want " + JSON.stringify(b)); };
 
-const now = Math.floor(Date.now() / 1000);
+const realDateNow = Date.now;
+const fakeNow = 1_800_000_000_000;
+const now = Math.floor(fakeNow / 1000);
+const grp = () => document.querySelector('#content tr.group[data-group="img:nginx"]');
+const members = () => [...document.querySelectorAll("#content tr.row.member")];
+Date.now = () => fakeNow;
+try {
 ui.vm = "running";
 kiri.on({
   type: "lists",
@@ -27,9 +33,6 @@ kiri.on({
   networks: [],
 });
 show("images");
-
-const grp = () => document.querySelector('#content tr.group[data-group="img:nginx"]');
-const members = () => [...document.querySelectorAll("#content tr.row.member")];
 
 t("multi-tag repository renders collapsible group row with deduplicated total size", () => {
   eq(!!grp(), true, "nginx group row exists");
@@ -51,6 +54,10 @@ t("single-tag repo and untagged images stay flat without a group row", () => {
   eq(!!document.querySelector(`#content tr[data-key="${"4".repeat(12)}"]:not(.member)`), true, "first untagged flat");
   eq(!!document.querySelector(`#content tr[data-key="${"5".repeat(12)}"]:not(.member)`), true, "second untagged flat");
 });
+
+} finally {
+  Date.now = realDateNow;
+}
 
 t("clicking group header collapses and re-expands member rows", () => {
   grp().click();
