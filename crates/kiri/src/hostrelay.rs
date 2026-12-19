@@ -321,7 +321,9 @@ fn attach(conns: &Arc<Conns>, out: &Out, id: u32, rx: Receiver<Op>, stream: TcpS
     };
     let done2 = done.clone();
     let (c, o) = (conns.clone(), out.clone());
-    std::thread::spawn(move || {
+    // Not `thread::spawn`, which panics when out of threads and so ends the
+    // relay: only this connection closes, and the other end is told.
+    let wrote = std::thread::Builder::new().spawn(move || {
         let mut writer = writer;
         for op in rx {
             match op {
@@ -343,7 +345,7 @@ fn attach(conns: &Arc<Conns>, out: &Out, id: u32, rx: Receiver<Op>, stream: TcpS
     });
     let o = out.clone();
     let c = conns.clone();
-    std::thread::spawn(move || {
+    let read = std::thread::Builder::new().spawn(move || {
         let mut reader = reader;
         let mut buf = vec![0u8; CHUNK];
         loop {
@@ -372,6 +374,9 @@ fn attach(conns: &Arc<Conns>, out: &Out, id: u32, rx: Receiver<Op>, stream: TcpS
         }
         done();
     });
+    if (wrote.is_err() || read.is_err()) && conns.close(id) {
+        let _ = send(out, CLOSE, id, &[]);
+    }
 }
 
 /// The WSL end (`kiri hostrelay`): listens as kiri-win asks and sends each
@@ -439,7 +444,7 @@ fn listen(target: u16, conns: &Arc<Conns>, out: &Out, next: &Arc<AtomicU32>) -> 
     let l = TcpListener::bind(("127.0.0.1", 0))?;
     let port = l.local_addr()?.port();
     let (conns, out, next) = (conns.clone(), out.clone(), next.clone());
-    std::thread::spawn(move || {
+    std::thread::Builder::new().spawn(move || {
         for s in l.incoming() {
             let s = match s {
                 Ok(s) => s,
@@ -462,7 +467,7 @@ fn listen(target: u16, conns: &Arc<Conns>, out: &Out, next: &Arc<AtomicU32>) -> 
             }
             attach(&conns, &out, id, rx, s);
         }
-    });
+    })?;
     Ok(port)
 }
 
@@ -1013,13 +1018,17 @@ pub fn dial_side_with_host(
                 // Data that arrives while it dials waits in the queue.
                 let Some(rx) = conns.open(id) else { continue };
                 let (c, o) = (conns.clone(), out.clone());
-                std::thread::spawn(move || match dial(target) {
+                let dialling = std::thread::Builder::new().spawn(move || match dial(target) {
                     Ok(s) => attach(&c, &o, id, rx, s),
                     Err(_) => {
                         c.close(id);
                         let _ = send(&o, CLOSE, id, &[]);
                     }
                 });
+                if dialling.is_err() {
+                    conns.close(id);
+                    send(out, CLOSE, id, &[])?;
+                }
             }
             LISTENING => {
                 if let (Some(target), Some(local)) = (port_of(&data, 0), port_of(&data, 2)) {
@@ -1337,6 +1346,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Runs again in a process of its own whose threads ask for a stack no
+    /// machine has, so every one fails to start, as when out of threads.
+    #[test]
+    fn out_of_threads_closes_only_that_connection() {
+        if std::env::var_os("KIRI_TEST_NO_THREADS").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "hostrelay::tests::out_of_threads_closes_only_that_connection", "--test-threads=1"])
+                .env("KIRI_TEST_NO_THREADS", "1")
+                .env("RUST_MIN_STACK", (1u64 << 60).to_string())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"), "the test did not run again");
+            return;
+        }
+        assert!(std::thread::Builder::new().spawn(|| ()).is_err(), "threads still start");
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = l.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let conns = Arc::new(Conns::default());
+        let (mut frames, out_tx) = io::pipe().unwrap();
+        let out: Out = Arc::new(Mutex::new(out_tx));
+        let rx = conns.open(7).unwrap();
+        attach(&conns, &out, 7, rx, client);
+        assert!(conns.state().entries.is_empty());
+        assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0, "the connection is closed");
+        let (kind, id, _) = read_frame(&mut frames).unwrap().unwrap();
+        assert_eq!((kind, id), (CLOSE, 7), "the other end is told");
+        assert!(listen(80, &conns, &out, &Arc::new(AtomicU32::new(1))).is_err(), "a listener that can't start is refused");
     }
 
     #[test]

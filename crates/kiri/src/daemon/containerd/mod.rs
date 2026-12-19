@@ -652,11 +652,13 @@ pub fn adopt_engine_client(stream: kiri_vmm::VsockStream) {
         let (Ok(mut up), Ok(to_guest)) = (theirs.try_clone(), stream.fd.try_clone()) else { return };
         let mut to_guest = std::fs::File::from(to_guest);
         let mut down = theirs;
-        let back = std::thread::spawn(move || {
+        // Not `thread::spawn`, which panics (and so ends the daemon) when out of threads.
+        let back = std::thread::Builder::new().name("kiri-ctrd-engine".into()).spawn(move || {
             let _ = io::copy(&mut down, &mut to_guest);
             // SAFETY: half-closing a socket we hold.
             unsafe { libc::shutdown(std::os::fd::AsRawFd::as_raw_fd(&to_guest), libc::SHUT_WR) };
         });
+        let Ok(back) = back else { return };
         let _ = io::copy(&mut from_guest, &mut up);
         let _ = up.shutdown(std::net::Shutdown::Write);
         let _ = back.join();
