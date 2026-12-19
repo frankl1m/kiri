@@ -6972,12 +6972,8 @@ mod tests {
             let mut conn = std::net::TcpStream::connect(addr).unwrap();
             let _ = writeln!(io::stderr(), " Container celtree-web-1 Creating ");
             let _ = io::stderr().flush();
-            let mut b = [0u8; 1];
-            if io::Read::read_exact(&mut conn, &mut b).is_ok() && b[0] == b'P' {
-                let _ = conn.write_all(b"A");
-                let _ = conn.flush();
-                let _ = io::Read::read(&mut conn, &mut b);
-            }
+            // Stays until it is killed, or the test is over.
+            let _ = io::Read::read(&mut conn, &mut [0u8; 1]);
             std::process::exit(1);
         }
         let wrapper = |gate: &str| {
@@ -7010,10 +7006,13 @@ mod tests {
         assert_eq!(lines.next().unwrap().unwrap(), " Container celtree-web-1 Creating ");
         assert!(cancel("celtree"));
         assert!(cancel("celtree"));
-        let _ = conn.write_all(b"P");
-        let _ = conn.flush();
-        let mut ack = [0u8; 1];
-        assert!(!(io::Read::read_exact(&mut conn, &mut ack).is_ok() && ack[0] == b'A'), "compose plugin survived cancel");
+        // Its end closes only when it dies, soon after the signal but not at once.
+        conn.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        let closed = match io::Read::read(&mut conn, &mut [0u8; 1]) {
+            Ok(n) => n == 0,
+            Err(e) => e.kind() == io::ErrorKind::ConnectionReset,
+        };
+        assert!(closed, "compose plugin survived cancel");
         drop(conn);
         assert!(lines.next().is_none(), "stderr pipe closed once plugin tree stopped");
         let mut stdout_rest = String::new();
