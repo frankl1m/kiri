@@ -831,3 +831,5 @@ crates/kiri/src/ui/compose.rs::env_file_alias_in_a_draft_or_include_refuses_a_pi
 crates/kiri/src/import.rs::an_imported_network_keeps_its_isolation	#1474	kiri import made a container's networks by name alone, so an --internal network (or one with ICC or masquerading off) became an ordinary bridge and the container reached the internet
 crates/kiri/src/import.rs::an_existing_open_network_is_not_used_for_a_closed_one	#1474	kiri import put a container from an internal network on a network of the same name Kiri already had, though that one reached the internet
 tests/ui/detail-terminal-complete.js	#1463	Tab in a container's Terminal prompt did nothing, so file and command names had to be typed whole
+exec-workdir-missing-fails	#1461	docker exec -w with a missing directory created it as root and ran the command instead of failing with no such file or directory
+exec-workdir-missing-not-made	#1461	docker exec -w with a missing directory left that directory behind, owned by root, in the container
