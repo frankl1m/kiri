@@ -657,11 +657,12 @@ mod tests {
         let (client, mut fake_keeper) = UnixStream::pair().unwrap();
         let link = KeeperLink::new("a".repeat(64), client, |_| {}).unwrap();
 
+        let (gave_up, caller_gave_up) = std::sync::mpsc::channel();
         let keeper_thread = std::thread::spawn(move || {
-            // 1. Slow call: wait 150 ms before answering (caller's deadline is 50 ms).
+            // 1. Slow call: answered only once the caller's deadline has passed.
             let (cid1, plain1) = read_kframe(&mut fake_keeper);
             assert!(matches!(kiri_proto::decode(&plain1).unwrap(), Msg::InventoryQuery));
-            std::thread::sleep(Duration::from_millis(150));
+            caller_gave_up.recv().unwrap();
             let mut inv = Vec::new();
             kiri_proto::encode_inventory::<&str>(&mut inv, &["late"]);
             let mut wire = Vec::new();
@@ -680,9 +681,13 @@ mod tests {
         let err = link.inventory(Duration::from_millis(50)).unwrap_err();
         assert_eq!(err, KeeperLinkError::DeadlineExceeded);
         assert!(!link.is_closed(), "timeout must leave keeper link open");
+        gave_up.send(()).unwrap();
 
         // Wait for the late reply to arrive and be dropped/counted.
-        std::thread::sleep(Duration::from_millis(180));
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while link.late_replies() == 0 && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(link.late_replies(), 1, "late reply must be counted");
 
         // Next call on the same link succeeds cleanly.

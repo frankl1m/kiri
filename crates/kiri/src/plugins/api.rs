@@ -4,7 +4,7 @@
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -15,12 +15,20 @@ use crate::daemon::http::{self, Request};
 use super::{EngineBridge, SettingsError};
 
 /// Connects `Plugins` host calls (`containers.list`, `containers.act`,
-/// `images.list`) to the live Kiri `Engine`.
-pub struct DaemonBridge(pub Arc<Engine>);
+/// `images.list`) to the live Kiri `Engine`. Weak: the engine owns `Plugins`,
+/// so an `Arc` here would keep it, and its threads, forever.
+pub struct DaemonBridge(pub Weak<Engine>);
+
+impl DaemonBridge {
+    fn engine(&self) -> Result<Arc<Engine>, String> {
+        self.0.upgrade().ok_or_else(|| "engine unavailable".into())
+    }
+}
 
 impl EngineBridge for DaemonBridge {
     fn list_containers(&self) -> Vec<Value> {
-        self.0.each_with_networks(|c, _nets| {
+        let Ok(engine) = self.engine() else { return Vec::new() };
+        engine.each_with_networks(|c, _nets| {
             let state = match c.status {
                 Status::Created => "created",
                 Status::Running => "running",
@@ -52,8 +60,8 @@ impl EngineBridge for DaemonBridge {
     }
 
     fn act_container(&self, id: &str, action: &str) -> Result<(), String> {
-        let (is_internal, img) = self
-            .0
+        let engine = self.engine()?;
+        let (is_internal, img) = engine
             .with(id, |c| {
                 let internal = c.name.starts_with("kiri-")
                     || c.spec.labels.get("kiri.plugin").is_some()
@@ -65,24 +73,25 @@ impl EngineBridge for DaemonBridge {
             return Err("cannot act on internal Kiri or plugin containers".into());
         }
         if matches!(action, "start" | "restart") && !img.is_empty() {
-            let checks = self.0.plugins.run_checks("before-run", &img);
+            let checks = engine.plugins.run_checks("before-run", &img);
             if let Some(b) = checks.iter().find(|c| c.answer == "block") {
                 return Err(format!("{} blocked starting {}: {}", b.plugin_name, img, b.reason));
             }
         }
         match action {
-            "start" => self.0.start(id).map_err(|e| format!("{e:?}")),
-            "stop" => self.0.stop(id, Duration::from_secs(10)).map(|_| ()).map_err(|e| format!("{e:?}")),
+            "start" => engine.start(id).map_err(|e| format!("{e:?}")),
+            "stop" => engine.stop(id, Duration::from_secs(10)).map(|_| ()).map_err(|e| format!("{e:?}")),
             "restart" => {
-                let _ = self.0.stop(id, Duration::from_secs(10));
-                self.0.start(id).map_err(|e| format!("{e:?}"))
+                let _ = engine.stop(id, Duration::from_secs(10));
+                engine.start(id).map_err(|e| format!("{e:?}"))
             }
             _ => Err(format!("unsupported container action `{action}`")),
         }
     }
 
     fn list_images(&self) -> Vec<Value> {
-        let Ok(imgs) = self.0.store.images() else { return Vec::new() };
+        let Ok(engine) = self.engine() else { return Vec::new() };
+        let Ok(imgs) = engine.store.images() else { return Vec::new() };
         imgs.into_iter()
             .map(|i| {
                 let id = if i.config_digest.is_empty() { i.digest.clone() } else { i.config_digest.clone() };
@@ -97,7 +106,8 @@ impl EngineBridge for DaemonBridge {
     }
 
     fn list_volumes(&self) -> Vec<Value> {
-        self.0
+        let Ok(engine) = self.engine() else { return Vec::new() };
+        engine
             .volume_list()
             .into_iter()
             .map(|v| {
@@ -113,7 +123,8 @@ impl EngineBridge for DaemonBridge {
     }
 
     fn list_networks(&self) -> Vec<Value> {
-        self.0
+        let Ok(engine) = self.engine() else { return Vec::new() };
+        engine
             .lock_net()
             .all()
             .iter()
@@ -130,11 +141,12 @@ impl EngineBridge for DaemonBridge {
     }
 
     fn resolve_container_port(&self, container: &str, port: u16) -> Result<u16, String> {
+        let engine = self.engine()?;
         if container.is_empty() {
             return Err("container identifier is required".into());
         }
-        let cid = self.0.resolve(container).map_err(|_| format!("container `{container}` not found"))?;
-        self.0
+        let cid = engine.resolve(container).map_err(|_| format!("container `{container}` not found"))?;
+        engine
             .with(&cid, |c| {
                 if c.name.starts_with("kiri-")
                     || c.spec.labels.get("kiri.plugin").is_some()
@@ -165,7 +177,8 @@ impl EngineBridge for DaemonBridge {
     }
 
     fn inspect_image(&self, reference: &str) -> Result<Value, String> {
-        let imgs = self.0.store.images().map_err(|e| format!("{e:?}"))?;
+        let engine = self.engine()?;
+        let imgs = engine.store.images().map_err(|e| format!("{e:?}"))?;
         let img = imgs
             .into_iter()
             .find(|i| i.name == reference || i.digest == reference || i.config_digest == reference)
@@ -180,8 +193,8 @@ impl EngineBridge for DaemonBridge {
     }
 
     fn inspect_volume(&self, name: &str) -> Result<Value, String> {
-        let v = self
-            .0
+        let engine = self.engine()?;
+        let v = engine
             .volume_list()
             .into_iter()
             .find(|v| v.name == name)
