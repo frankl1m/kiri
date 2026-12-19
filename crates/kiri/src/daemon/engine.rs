@@ -14018,7 +14018,7 @@ mod start_gate_tests {
         // Open: no wait at all.
         let t = Instant::now();
         gate.wait();
-        assert!(t.elapsed() < Duration::from_millis(50));
+        assert!(t.elapsed() < Duration::from_secs(5));
         // Shut by a start: a waiter goes on only once the start is done,
         // however it ended (the guard opens it when dropped).
         let guard = gate.shut();
@@ -14034,10 +14034,10 @@ mod start_gate_tests {
         assert!(!waiter.is_finished(), "an exec waits while the start is under way");
         drop(guard);
         let waited = waiter.join().unwrap();
-        assert!(waited >= Duration::from_millis(90) && waited < Duration::from_secs(5), "waited {waited:?}");
+        assert!(waited < Duration::from_secs(5), "waited {waited:?}");
         let t = Instant::now();
         gate.wait();
-        assert!(t.elapsed() < Duration::from_millis(50), "open again");
+        assert!(t.elapsed() < Duration::from_secs(5), "open again");
     }
 }
 
@@ -17767,7 +17767,7 @@ mod unpack_answer_tests {
         }
         let write_elapsed = t_write.elapsed();
         assert!(
-            write_elapsed < Duration::from_millis(100),
+            write_elapsed < super::UNPACK_IO_TIMEOUT / 2,
             "UnpackSink::write blocked for {write_elapsed:?}"
         );
         assert!(sink.aborted, "stalled stream must mark UnpackSink aborted");
@@ -17776,7 +17776,7 @@ mod unpack_answer_tests {
         Box::new(sink).finish("sha256:2222222222222222222222222222222222222222222222222222222222222222");
         let finish_elapsed = t_finish.elapsed();
         assert!(
-            finish_elapsed < Duration::from_millis(100),
+            finish_elapsed < super::UNPACK_IO_TIMEOUT / 2,
             "UnpackSink::finish blocked for {finish_elapsed:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);

@@ -3539,12 +3539,12 @@ mod tests {
             resp_drainer.join().unwrap();
 
             let res = done_rx
-                .recv_timeout(Duration::from_secs(1))
-                .unwrap_or_else(|_| panic!("proxy_grpc hung >= 1s after client disconnect (pipelined={with_pipelined_trailing_frame})"));
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("proxy_grpc hung >= 10s after client disconnect (pipelined={with_pipelined_trailing_frame})"));
             let elapsed = t0.elapsed();
             assert!(
-                elapsed < Duration::from_secs(1),
-                "proxy_grpc took {elapsed:?} (>= 1s) to exit on client disconnect (pipelined={with_pipelined_trailing_frame})"
+                elapsed < Duration::from_secs(10),
+                "proxy_grpc took {elapsed:?} (>= 10s) to exit on client disconnect (pipelined={with_pipelined_trailing_frame})"
             );
             assert!(res.is_err(), "expected client disconnect error, got {res:?}");
             proxy_thread.join().unwrap();

@@ -1294,7 +1294,8 @@ mod tests {
         let agent_sock = d.join("a.sock");
         let mut agent = Command::new("ssh-agent").args(["-D", "-a"]).arg(&agent_sock).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
         for _ in 0..50 {
-            if agent_sock.exists() {
+            // Its file is there a moment before it takes connections.
+            if UnixStream::connect(&agent_sock).is_ok() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));

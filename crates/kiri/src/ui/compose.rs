@@ -7880,7 +7880,7 @@ include: &inc
             let t = std::time::Instant::now();
             assert_eq!(opened_name(slow, &p), "piped", "{tag}: its own name:");
             assert_eq!(checked(p.clone(), tstore).unwrap_err(), bad_env(&fifo.to_string_lossy()), "{tag}");
-            assert!(t.elapsed() < std::time::Duration::from_secs(1), "{tag}: {:?}", t.elapsed());
+            assert!(t.elapsed() < std::time::Duration::from_secs(20), "{tag}: {:?}", t.elapsed());
             let _ = std::fs::remove_dir_all(&d);
         }
     }

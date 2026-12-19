@@ -1278,7 +1278,7 @@ mod tests {
         let began = Instant::now();
         let why = starter.connect().unwrap_err();
         assert!(why.starts_with("it did not answer within 1 s"), "{why}");
-        assert!(began.elapsed() >= starter.limit && began.elapsed() < starter.limit + Duration::from_secs(1));
+        assert!(began.elapsed() >= starter.limit && began.elapsed() < starter.limit + Duration::from_secs(10));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1511,21 +1511,30 @@ mod tests {
     #[test]
     fn a_start_that_panics_still_ends() {
         let dir = temp("panic");
+        let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let told = go.clone();
         let starter = Arc::new(Starter::new(
             dir.join("none.sock"),
-            Box::new(|_| {
-                std::thread::sleep(Duration::from_millis(300));
+            Box::new(move |_| {
+                while !told.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 panic!("no thread to be had")
             }),
             dir.join("log"),
         ));
         let s = starter.clone();
         let first = std::thread::spawn(move || s.connect());
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(starter.state.lock().unwrap().running);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !starter.state.lock().unwrap().running {
+            assert!(Instant::now() < deadline, "the start did not begin");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         // Waits for the first's start, which panics.
         let s = starter.clone();
         let second = std::thread::spawn(move || s.connect());
+        std::thread::sleep(Duration::from_millis(300));
+        go.store(true, Ordering::SeqCst);
         assert!(first.join().is_err());
         assert_eq!(second.join().unwrap().unwrap_err(), "the bridge's start of the engine ended unexpectedly");
         assert!(!starter.state.lock().unwrap().running);

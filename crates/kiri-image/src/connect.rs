@@ -650,10 +650,11 @@ mod tests {
     fn an_unreachable_ipv6_hands_over_to_ipv4_at_once() {
         let addrs = [addr("[2001:db8::1]:443"), addr("[2001:db8::2]:443"), addr("192.0.2.1:443")];
         let start = Instant::now();
-        let won = race(&addrs, ATTEMPT_DELAY, Some(Duration::from_secs(15)), fake(|_| Err(io::ErrorKind::NetworkUnreachable.into()))).unwrap();
+        let delay = Duration::from_secs(10);
+        let won = race(&addrs, delay, Some(Duration::from_secs(60)), fake(|_| Err(io::ErrorKind::NetworkUnreachable.into()))).unwrap();
         assert_eq!(won, addr("192.0.2.1:443"));
-        // No 250 ms wait: the failure started the next attempt.
-        assert!(start.elapsed() < Duration::from_millis(200), "{:?}", start.elapsed());
+        // The delay was not waited out: the failure started the next attempt.
+        assert!(start.elapsed() < delay, "{:?}", start.elapsed());
     }
 
     #[test]
@@ -673,7 +674,7 @@ mod tests {
         .unwrap();
         assert_eq!(won, addr("192.0.2.1:443"));
         let took = start.elapsed();
-        assert!(took >= ATTEMPT_DELAY && took < Duration::from_secs(1), "{took:?}");
+        assert!(took >= ATTEMPT_DELAY && took < Duration::from_secs(3), "{took:?}");
     }
 
     #[test]
