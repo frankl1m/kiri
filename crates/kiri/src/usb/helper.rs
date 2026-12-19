@@ -235,7 +235,8 @@ pub fn serve(label: &str, uid: &str) -> io::Result<()> {
     for conn in listener.incoming() {
         let Ok(conn) = conn else { continue };
         let (exe, sessions) = (exe.clone(), sessions.clone());
-        std::thread::spawn(move || {
+        // Not `thread::spawn`: anyone may connect, and out of threads it would end the helper.
+        let _ = std::thread::Builder::new().name("kiri-usb-request".into()).spawn(move || {
             if let Err(e) = request(&conn, uid, &exe, &sessions) {
                 let _ = writeln!(&conn, "error: {e}");
             }

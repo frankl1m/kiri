@@ -320,6 +320,17 @@ impl Throttled {
 
 static NO_PERMIT: Throttled = Throttled::new();
 static RELAY_FAILED: Throttled = Throttled::new();
+static NO_THREAD: Throttled = Throttled::new();
+
+/// Runs one connection on its own thread. Out of threads, `f` is dropped,
+/// which closes that connection and frees its permit; this says why.
+fn spawn_relay(name: &str, f: impl FnOnce() + Send + 'static) {
+    if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(f)
+        && let Some(skipped) = NO_THREAD.due(Instant::now())
+    {
+        crate::diag::warn!("a connection was closed: no thread could be started for it", relay = name, error = e, also_closed = skipped);
+    }
+}
 
 /// A connection turned away at a session limit is closed at once; this
 /// says why, since the client sees only a reset. `open` is the count the
@@ -1894,7 +1905,7 @@ fn accept_loop(listener: &TcpListener, wake: &OwnedFd, vm: &Arc<VmLink>, ip: [u8
                 continue;
             };
             let vm = vm.clone();
-            let _ = std::thread::Builder::new().name("kiri-conn".into()).spawn(move || {
+            spawn_relay("kiri-conn", move || {
                 // Held until the connection is done.
                 let _permit = permit;
                 if let Err(e) = relay(client, &vm, ip, port, nat) {
@@ -2252,7 +2263,7 @@ pub fn serve_host_bound(stream: kiri_vmm::VsockStream) {
         drop(stream);
         return;
     };
-    let _ = std::thread::Builder::new().name("kiri-host-bound".into()).spawn(move || {
+    spawn_relay("kiri-host-bound", move || {
         let _permit = permit;
         let _ = host_bound(stream);
     });
@@ -2423,7 +2434,7 @@ pub fn serve_egress(stream: kiri_vmm::VsockStream) {
         drop(stream);
         return;
     };
-    let _ = std::thread::Builder::new().name("kiri-egress".into()).spawn(move || {
+    spawn_relay("kiri-egress", move || {
         let _permit = permit;
         let _ = egress(stream);
     });
@@ -3863,7 +3874,7 @@ pub fn serve_ssh_agent(stream: kiri_vmm::VsockStream) {
         drop(stream);
         return;
     };
-    let _ = std::thread::Builder::new().name("kiri-ssh-agent".into()).spawn(move || {
+    spawn_relay("kiri-ssh-agent", move || {
         let _permit = permit;
         let guest_fd = stream.fd.as_raw_fd();
         if let Some(agent) = ssh_auth_sock_candidates_for(true)
@@ -3888,7 +3899,7 @@ pub fn serve_engine_api(stream: kiri_vmm::VsockStream, engine: std::sync::Weak<s
         drop(stream);
         return;
     };
-    let _ = std::thread::Builder::new().name("kiri-engine-api".into()).spawn(move || {
+    spawn_relay("kiri-engine-api", move || {
         let _permit = permit;
         // Served here rather than through the daemon's socket, so the API
         // knows these requests are a container's (caller.rs).
@@ -6413,6 +6424,31 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         assert_eq!(parse_macos_routes_with_tunnels(&[], |_| None, &[sub]), vec![([100, 64, 0, 0], 10)]);
     }
 
+    /// Runs again in a process of its own whose threads ask for a stack no
+    /// machine has, so every one fails to start, as when out of threads.
+    #[test]
+    fn out_of_threads_closes_the_connection_and_frees_its_permit() {
+        use std::io::Read as _;
+        if std::env::var_os("KIRI_TEST_NO_THREADS").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "daemon::ports::tests::out_of_threads_closes_the_connection_and_frees_its_permit", "--test-threads=1"])
+                .env("KIRI_TEST_NO_THREADS", "1")
+                .env("RUST_MIN_STACK", (1u64 << 60).to_string())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"), "the test did not run again");
+            return;
+        }
+        assert!(std::thread::Builder::new().spawn(|| ()).is_err(), "threads still start");
+        let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        ours.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let permit = tcp_permit(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)).unwrap();
+        super::spawn_relay("kiri-test", move || drop((theirs, permit)));
+        assert_eq!(ours.read(&mut [0u8; 1]).unwrap(), 0, "the connection is closed");
+        assert_eq!(TCP_SESSIONS.load(std::sync::atomic::Ordering::SeqCst), 0, "its permit is freed");
+    }
+
     fn open_fd_count_for_test() -> usize {
         #[cfg(target_os = "macos")]
         let dir = "/dev/fd";
@@ -6591,7 +6627,7 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
             assert_eq!(Sha256::digest(&got_down), down_want);
         }
 
-        // 5. Burst of 64 host-closes-first connections returns open fd count to baseline.
+        // 5. 64 host-closes-first connections, in bursts of 8, return open fd count to baseline.
         {
             let srv = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = srv.local_addr().unwrap().port();
