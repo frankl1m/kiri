@@ -13971,17 +13971,17 @@ mod save_speed_tests {
         let before = quiet(0);
         let (threads, each) = (8, 100);
         let t = std::time::Instant::now();
-        let saved = Mutex::new(vec![t]);
-        let inline: Vec<u64> = std::thread::scope(|s| {
+        let (inline, saved): (Vec<u64>, Vec<Vec<std::time::Instant>>) = std::thread::scope(|s| {
             let saving: Vec<_> = (0..threads)
                 .map(|_| {
                     s.spawn(|| {
                         let start = kiri_image::jsonfile::syncs_here();
-                        (0..each).for_each(|_| {
+                        let saved = (0..each).map(|_| {
                             engine.save();
-                            saved.lock().unwrap().push(std::time::Instant::now());
+                            std::time::Instant::now()
                         });
-                        kiri_image::jsonfile::syncs_here() - start
+                        let saved = saved.collect();
+                        (kiri_image::jsonfile::syncs_here() - start, saved)
                     })
                 })
                 .collect();
@@ -13994,7 +13994,8 @@ mod save_speed_tests {
         // At most one a second while saves keep coming (`SYNC_AT_MOST`), and one
         // for each gap a busy machine leaves between them: `SYNC_QUIET` is
         // 100 ms, halved as these times are only near the saves' own.
-        let mut saved = saved.into_inner().unwrap();
+        let mut saved = saved.concat();
+        saved.push(t);
         saved.sort();
         let gaps = saved.windows(2).filter(|w| w[1] - w[0] >= Duration::from_millis(50)).count() as u64;
         assert!(during <= took.as_secs() + gaps + 2, "the syncer synced {during} times during {} saves in {took:?} with {gaps} gaps", threads * each);
