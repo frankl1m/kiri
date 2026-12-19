@@ -1839,7 +1839,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = kiri_image::Store::open(&dir).unwrap();
         let cfg = json!({
-            "created": "2026-11-16T00:00:00Z", "architecture": "arm64", "os": "linux",
+            "created": "2026-11-16T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux",
             "config": {"Cmd": ["buildkitd"]},
             "rootfs": {"type": "layers", "diff_ids": []},
         });
@@ -2028,7 +2028,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kiri-builder-before-exec-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = kiri_image::Store::open(&dir).unwrap();
-        let cfg = json!({"created": "2026-11-16T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["sh"]}});
+        let cfg = json!({"created": "2026-11-16T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {"Cmd": ["sh"]}});
         let mut w = store.ingest().unwrap();
         w.write_all(&serde_json::to_vec(&cfg).unwrap()).unwrap();
         let (digest, _) = w.finish().unwrap();
@@ -2432,7 +2432,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let engine = super::super::engine::boot_without_vm(&dir);
         let cfg = json!({
-            "created": "2026-11-16T00:00:00Z", "architecture": "arm64", "os": "linux",
+            "created": "2026-11-16T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux",
             "config": {"Cmd": ["buildkitd"]},
             "rootfs": {"type": "layers", "diff_ids": []},
         });

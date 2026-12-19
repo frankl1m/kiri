@@ -7048,7 +7048,7 @@ mod tests {
     fn test_image(name: &str) -> kiri_image::Image {
         kiri_image::Image { mirror: None,
             name: name.into(), digest: "sha256:0123".into(), index_digest: None, config_digest: "sha256:0123".into(),
-            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
+            layers: Vec::new(), size: 0, platform: format!("linux/{}", kiri_image::Platform::host_linux().architecture), created: String::new(), pulled_at: 0, config: Default::default(),
         }
     }
 
@@ -9891,7 +9891,7 @@ mod network_option_tests {
         ));
         let engine = super::super::engine::boot_without_vm(&root);
         let cfg = json!({
-            "architecture": "arm64",
+            "architecture": kiri_image::Platform::host_linux().architecture,
             "os": "linux",
             "config": {"Cmd": ["sleep", "10"]},
             "rootfs": {"type": "layers", "diff_ids": []}
@@ -9949,7 +9949,7 @@ mod network_option_tests {
         ));
         let engine = super::super::engine::boot_without_vm(&root);
         let cfg = json!({
-            "architecture": "arm64",
+            "architecture": kiri_image::Platform::host_linux().architecture,
             "os": "linux",
             "config": {"Cmd": ["sleep", "10"]},
             "rootfs": {"type": "layers", "diff_ids": []}
@@ -10152,7 +10152,7 @@ mod network_option_tests {
         let _ = std::fs::remove_dir_all(&dir);
         let engine = super::super::engine::boot_without_vm(&dir);
         let cfg = json!({
-            "architecture": "arm64", "os": "linux",
+            "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux",
             "config": {"Cmd": ["true"], "ExposedPorts": {"53/udp": {}, "132/SCTP": {}, "0/tcp": {}, "bad/udp": {}}}
         });
         let mut w = engine.store.ingest().unwrap();
@@ -10431,7 +10431,7 @@ mod network_option_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let engine = super::super::engine::boot_without_vm(&dir);
-        let cfg = json!({"created": "2026-11-16T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["true"]}});
+        let cfg = json!({"created": "2026-11-16T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {"Cmd": ["true"]}});
         let mut w = engine.store.ingest().unwrap();
         io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
         let (digest, _) = w.finish().unwrap();
@@ -10464,7 +10464,7 @@ mod network_option_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let engine = super::super::engine::boot_without_vm(&dir);
-        let cfg = json!({"created": "2026-11-23T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["true"]}});
+        let cfg = json!({"created": "2026-11-23T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {"Cmd": ["true"]}});
         let mut w = engine.store.ingest().unwrap();
         io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
         let (digest, _) = w.finish().unwrap();
@@ -10516,7 +10516,7 @@ mod network_option_tests {
         };
         let (default_id, share_id, host_id, none_id, join_id, uts_id) = {
             let engine = super::super::engine::boot_without_vm(&dir);
-            let cfg = json!({"created": "2026-11-29T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["true"]}});
+            let cfg = json!({"created": "2026-11-29T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {"Cmd": ["true"]}});
             let mut w = engine.store.ingest().unwrap();
             io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
             let (digest, _) = w.finish().unwrap();
@@ -10583,7 +10583,7 @@ mod network_option_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let engine = super::super::engine::boot_without_vm(&dir);
-        let cfg = json!({"created": "2026-11-29T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["true"]}});
+        let cfg = json!({"created": "2026-11-29T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {"Cmd": ["true"]}});
         let mut w = engine.store.ingest().unwrap();
         io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
         let (digest, _) = w.finish().unwrap();
@@ -10650,7 +10650,7 @@ mod network_option_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let engine = super::super::engine::boot_without_vm(&dir);
-        let cfg = json!({"created": "2026-11-23T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["true"]}});
+        let cfg = json!({"created": "2026-11-23T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {"Cmd": ["true"]}});
         let mut w = engine.store.ingest().unwrap();
         io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
         let (digest, _) = w.finish().unwrap();
@@ -10681,7 +10681,7 @@ mod network_option_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let engine = super::super::engine::boot_without_vm(&dir);
-        let cfg = json!({"created": "2026-11-20T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["true"], "Volumes": {"/var/lib/img": {}}}});
+        let cfg = json!({"created": "2026-11-20T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {"Cmd": ["true"], "Volumes": {"/var/lib/img": {}}}});
         let mut w = engine.store.ingest().unwrap();
         io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
         let (digest, _) = w.finish().unwrap();
@@ -10771,7 +10771,7 @@ mod network_option_tests {
         std::fs::create_dir_all(&src).unwrap();
         let src_s = src.to_str().unwrap().to_owned();
         let engine = super::super::engine::boot_without_vm(&dir);
-        let cfg = json!({"created": "2026-11-20T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["true"], "Volumes": {"/var/lib/img": {}, "/img-overridden": {}}}});
+        let cfg = json!({"created": "2026-11-20T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {"Cmd": ["true"], "Volumes": {"/var/lib/img": {}, "/img-overridden": {}}}});
         let mut w = engine.store.ingest().unwrap();
         io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
         let (digest, _) = w.finish().unwrap();
@@ -10856,7 +10856,7 @@ mod network_option_tests {
         std::fs::create_dir_all(&src).unwrap();
         let src_s = src.to_str().unwrap().to_owned();
         let engine = super::super::engine::boot_without_vm(&root);
-        let cfg = json!({"created": "2026-11-20T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["true"]}});
+        let cfg = json!({"created": "2026-11-20T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {"Cmd": ["true"]}});
         let mut w = engine.store.ingest().unwrap();
         io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
         let (digest, _) = w.finish().unwrap();
@@ -10967,7 +10967,7 @@ mod network_option_tests {
             "demo:labeled",
             json!({
                 "created": "2026-11-16T00:00:00Z",
-                "architecture": "arm64",
+                "architecture": kiri_image::Platform::host_linux().architecture,
                 "os": "linux",
                 "config": {
                     "Labels": {
@@ -10979,7 +10979,7 @@ mod network_option_tests {
         );
         put(
             "demo:plain",
-            json!({"created": "2026-11-16T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {}}),
+            json!({"created": "2026-11-16T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {}}),
         );
 
         let engine = Engine::boot(store).unwrap();
@@ -11047,7 +11047,7 @@ mod network_option_tests {
         let dir = std::env::temp_dir().join(format!("kiri-index-docker-io-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = kiri_image::Store::open(&dir).unwrap();
-        let cfg = json!({"created": "2026-11-29T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["sh"]}});
+        let cfg = json!({"created": "2026-11-29T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {"Cmd": ["sh"]}});
         let bytes = serde_json::to_vec(&cfg).unwrap();
         let mut w = store.ingest().unwrap();
         io::Write::write_all(&mut w, &bytes).unwrap();
@@ -11092,7 +11092,7 @@ mod network_option_tests {
         let store = kiri_image::Store::open(&dir).unwrap();
         for n in 0..200 {
             let cfg = json!({
-                "created": "2026-11-16T00:00:00Z", "architecture": "arm64", "os": "linux",
+                "created": "2026-11-16T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux",
                 "config": {"Env": ["PATH=/usr/bin"], "Cmd": ["sh"], "Labels": {"maintainer": "someone", "n": n.to_string(), "org.opencontainers.image.source": "https://example.com/r"}}
             });
             let bytes = serde_json::to_vec(&cfg).unwrap();
@@ -11374,7 +11374,7 @@ mod network_option_tests {
         let engine = super::super::engine::boot_without_vm(&root);
         let cfg = json!({
             "created": "2026-11-20T00:00:00Z",
-            "architecture": "arm64",
+            "architecture": kiri_image::Platform::host_linux().architecture,
             "os": "linux",
             "config": {
                 "Cmd": ["server"],
@@ -12162,7 +12162,7 @@ mod resources_disk_tests {
         let (sa, sb) = (sub_a.to_str().unwrap(), sub_b.to_str().unwrap());
 
         let engine = super::super::engine::boot_without_vm(&root);
-        let cfg = json!({"created": "2026-11-20T00:00:00Z", "architecture": std::env::consts::ARCH, "os": "linux", "config": {"Cmd": ["true"]}});
+        let cfg = json!({"created": "2026-11-20T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {"Cmd": ["true"]}});
         let mut w = engine.store.ingest().unwrap();
         std::io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
         let (cfg_digest, _) = w.finish().unwrap();
@@ -12332,7 +12332,7 @@ mod ps_port_filter_tests {
 
     fn put_image_with_ports(engine: &Engine, name: &str, exposed: Value) {
         let cfg = json!({
-            "architecture": "arm64",
+            "architecture": kiri_image::Platform::host_linux().architecture,
             "os": "linux",
             "config": {"Cmd": ["true"], "ExposedPorts": exposed}
         });

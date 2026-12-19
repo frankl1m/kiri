@@ -1901,7 +1901,9 @@ mod tests {
         assert_eq!(active_server.load(Ordering::SeqCst), 0, "leaked daemon-side sockets");
 
         let mut after_fds = count_open_fds();
-        if after_fds > baseline_fds + 16 {
+        // Tests running beside this one hold descriptors for a while; a leak stays.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while after_fds > baseline_fds + 16 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(100));
             after_fds = count_open_fds();
         }
