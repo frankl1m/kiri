@@ -388,6 +388,8 @@ network-ipv6-subnet-ignored-when-disabled	#433	POST /networks/create with Enable
 absolute-form-ping	#757	an RFC 9112 §3.2.2 absolute-form request-target over the Docker socket left the scheme and authority in the path and answered 404
 absolute-form-containers	#757	docker-modem requests such as GET http://127.0.0.1:2376/containers/json HTTP/1.1 over the Docker socket answered 404 instead of routing /containers/json
 import-host-mnt-container	#411	importing a container with a Docker Desktop /host_mnt bind-mount source did not translate the path to the host path
+crates/kiri/src/import.rs::an_imported_network_keeps_its_isolation	#1474	kiri import made a container's networks by name alone, so an --internal network (or one with ICC or masquerading off) became an ordinary bridge and the container reached the internet
+crates/kiri/src/import.rs::an_existing_open_network_is_not_used_for_a_closed_one	#1474	kiri import put a container from an internal network on a network of the same name Kiri already had, though that one reached the internet
 import-host-mnt-binds	#411	imported container HostConfig.Binds kept the /host_mnt prefix or dropped bind mount options instead of stripping /host_mnt
 import-host-mnt-reads	#411	a container imported with a /host_mnt bind source mounted an empty VM directory instead of the host files
 upper-import-accepted	#410	kiri import had no way to bring a container's writable layer into Kiri, so files it wrote outside its volumes were lost

@@ -894,6 +894,82 @@ fn copy_volume(read: Command, ctx: &str, name: &str, img: &str, allow_file_chang
 }
 
 /// The container, made again in Kiri from the source's `inspect`, stopped.
+/// The network `net` of the source `ctx`, made in Kiri as it is there:
+/// internal, its driver options (ICC, masquerading), labels, IPv6 and
+/// attachable all kept (GHSA-56m4-wq85-255j: made by name alone, an
+/// `--internal` network reached the internet once imported). Kiri picks
+/// the subnets, as for any network it makes. A network Kiri has already
+/// is used only when it is at least as closed as the source's; one that
+/// can't be made as asked fails the import.
+fn network_with(ctx: &str, net: &str) -> io::Result<()> {
+    let src = json_lines(ctx, &["network", "inspect", "--format", "{{json .}}", net])?
+        .into_iter()
+        .next()
+        .ok_or_else(|| io::Error::other(format!("{ctx} has no network {net}")))?;
+    let r = client::request("GET", &format!("/networks/{net}"), None)?;
+    if r.ok() {
+        let ours: Value = serde_json::from_slice(&r.body).unwrap_or_default();
+        return match looser(&src, &ours) {
+            Some(why) => Err(io::Error::other(format!(
+                "Kiri already has a network {net}, but {why}: importing would take the container out of its isolation. Remove it in Kiri (docker network rm {net}) and import again"
+            ))),
+            None => Ok(()),
+        };
+    }
+    let r = client::request("POST", "/networks/create", Some(&network_body(net, &src)))?;
+    if r.ok() {
+        return Ok(());
+    }
+    // Made meanwhile, by another import: used only if it is as closed.
+    let again = client::request("GET", &format!("/networks/{net}"), None)?;
+    if again.ok() {
+        let ours: Value = serde_json::from_slice(&again.body).unwrap_or_default();
+        if looser(&src, &ours).is_none() {
+            return Ok(());
+        }
+    }
+    Err(io::Error::other(format!("Kiri couldn't make it as it is on {}: {}", label(ctx), r.error())))
+}
+
+/// What `POST /networks/create` is asked, from the source's inspect.
+fn network_body(net: &str, src: &Value) -> Value {
+    let mut b = json!({
+        "Name": net,
+        "Driver": src["Driver"].as_str().filter(|d| !d.is_empty()).unwrap_or("bridge"),
+        "Internal": src["Internal"].as_bool() == Some(true),
+        "Attachable": src["Attachable"].as_bool() == Some(true),
+        "EnableIPv6": src["EnableIPv6"].as_bool() == Some(true),
+    });
+    if src["EnableIPv4"].as_bool() == Some(false) {
+        b["EnableIPv4"] = json!(false);
+    }
+    for k in ["Options", "Labels"] {
+        let mut o = src[k].as_object().cloned().unwrap_or_default();
+        if k == "Options" {
+            // Kiri names its bridges itself and refuses this one; it has no part in isolation.
+            o.remove("com.docker.network.bridge.name");
+        }
+        if !o.is_empty() {
+            b[k] = json!(o);
+        }
+    }
+    b
+}
+
+/// Why Kiri's network `ours` lets out what the source's `src` keeps in,
+/// if it does: internal there but not here, or ICC or masquerading off
+/// there and on here.
+fn looser(src: &Value, ours: &Value) -> Option<String> {
+    if src["Internal"].as_bool() == Some(true) && ours["Internal"].as_bool() != Some(true) {
+        return Some("it is internal on the source and not in Kiri".into());
+    }
+    let off = |v: &Value, k: &str| v["Options"][k].as_str().is_some_and(|s| matches!(s, "false" | "0"));
+    ["com.docker.network.bridge.enable_icc", "com.docker.network.bridge.enable_ip_masquerade"]
+        .into_iter()
+        .find(|k| off(src, k) && !off(ours, k))
+        .map(|k| format!("{k} is off on the source and not in Kiri"))
+}
+
 /// One brought already as the network another joins, earlier in the same
 /// run of the window, is done.
 pub fn container(source: &str, name: &str) -> io::Result<()> {
@@ -952,7 +1028,7 @@ pub fn container_with(source: &str, name: &str, force: bool, joining: &[&str]) -
     }
     for (net, ep) in info["NetworkSettings"]["Networks"].as_object().into_iter().flatten().filter(|_| !mode.starts_with("container:")) {
         if !["bridge", "host", "none", "default"].contains(&net.as_str()) {
-            let _ = cli()?.args(["--context", kiri, "network", "create", net]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            network_with(ctx, net).map_err(|e| io::Error::other(format!("network {net}: {e}")))?;
         }
         // The source's own short ID is no name in Kiri.
         let short = info["Id"].as_str().unwrap_or("").get(..12).unwrap_or("").to_owned();
@@ -1903,6 +1979,49 @@ fn format_failures(failures: &[(&str, String, String)]) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// GHSA-56m4-wq85-255j: an imported network keeps what makes it
+    /// closed (internal, ICC and masquerading off), its labels and IPv6.
+    #[test]
+    fn an_imported_network_keeps_its_isolation() {
+        use serde_json::json;
+        let src = json!({"Name": "iso", "Driver": "bridge", "Internal": true, "EnableIPv6": true, "Attachable": false,
+            "Options": {"com.docker.network.bridge.enable_icc": "false"}, "Labels": {"com.docker.compose.network": "iso"},
+            "IPAM": {"Config": [{"Subnet": "172.30.0.0/16"}]}});
+        let b = super::network_body("iso", &src);
+        assert_eq!(b, json!({"Name": "iso", "Driver": "bridge", "Internal": true, "Attachable": false, "EnableIPv6": true,
+            "Options": {"com.docker.network.bridge.enable_icc": "false"}, "Labels": {"com.docker.compose.network": "iso"}}));
+        // A plain one asks for nothing more than before.
+        let plain = super::network_body("web", &json!({"Name": "web", "Driver": "bridge", "Internal": false, "Options": {}, "Labels": {}}));
+        assert_eq!(plain, json!({"Name": "web", "Driver": "bridge", "Internal": false, "Attachable": false, "EnableIPv6": false}));
+        // Kiri names its bridges itself and refuses com.docker.network.bridge.name; other options and labels stay.
+        let named = json!({"Options": {"com.docker.network.bridge.name": "br0", "com.docker.network.bridge.enable_icc": "false"}, "Labels": {"com.docker.network.bridge.name": "keep"}});
+        let named_body = super::network_body("n", &named);
+        assert_eq!(named_body["Options"], json!({"com.docker.network.bridge.enable_icc": "false"}));
+        assert_eq!(named_body["Labels"], json!({"com.docker.network.bridge.name": "keep"}));
+        assert!(super::network_body("n", &json!({"Options": {"com.docker.network.bridge.name": "br0"}})).get("Options").is_none());
+        // A driver Kiri doesn't have is asked for, so the import fails, never a bridge in its place.
+        assert_eq!(super::network_body("m", &json!({"Driver": "macvlan"}))["Driver"], "macvlan");
+        assert_eq!(super::network_body("v4", &json!({"EnableIPv4": false}))["EnableIPv4"], false);
+    }
+
+    /// GHSA-56m4-wq85-255j: a network Kiri has already is used only when
+    /// it is at least as closed as the source's.
+    #[test]
+    fn an_existing_open_network_is_not_used_for_a_closed_one() {
+        use serde_json::json;
+        let internal = json!({"Internal": true});
+        let open = json!({"Internal": false, "Options": {}});
+        assert!(super::looser(&internal, &open).unwrap().contains("internal"));
+        assert!(super::looser(&internal, &json!({"Internal": true})).is_none());
+        assert!(super::looser(&open, &internal).is_none());
+        assert!(super::looser(&open, &open).is_none());
+        let no_icc = json!({"Options": {"com.docker.network.bridge.enable_icc": "false"}});
+        assert!(super::looser(&no_icc, &open).unwrap().contains("enable_icc"));
+        assert!(super::looser(&no_icc, &no_icc).is_none());
+        let no_masq = json!({"Options": {"com.docker.network.bridge.enable_ip_masquerade": "0"}});
+        assert!(super::looser(&no_masq, &json!({"Options": {"com.docker.network.bridge.enable_ip_masquerade": "true"}})).unwrap().contains("masquerade"));
+    }
+
     #[test]
     fn anonymous_volumes() {
         assert!(super::anonymous(&"a1".repeat(32)));
