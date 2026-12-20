@@ -949,3 +949,4 @@ crates/kiri/src/hostaccess.rs::install_from_appimage_updates_existing_appimage_u
 tests/ui/toast-no-overlap-updcard.js	#1500	Corner toasts overlapped the update/restart card and obscured its action buttons
 tests/ui/linux-mono-font.js	#1500	Linux WebKitGTK resolved ui-monospace through Fontconfig to a proportional font, breaking terminal column alignment for ls and monospace text
 crates/kiri-common/src/held.rs::a_retry_read_after_the_accept_is_not_a_new_client	#1357	A first packet sent again while the host answered slowly could reset the connection it had just made
+crates/kiri-init/src/linux/net.rs::nft_fib_counts_as_missing_only_if_the_table_loads_without_it	#1357	A kernel without another nftables module was taken for one without nft_fib, and lost its rules for good

@@ -752,10 +752,14 @@ fn install_nat_with_fallbacks(
         } else {
             match install_fn(None, subnets) {
                 Err(e) if any_addr && e.raw_os_error() == Some(libc::ENOENT) => {
-                    eprintln!("kiri-init: no nft_fib_ipv4 in this kernel; ports published on every address match this machine's addresses one by one");
-                    no_fib4.store(true, Ordering::Relaxed);
                     let addrs = local_addrs_fn();
-                    install_fn(Some(&addrs), subnets)
+                    let r = install_fn(Some(&addrs), subnets);
+                    // Failing still, it was something else the kernel hasn't.
+                    if r.is_ok() {
+                        eprintln!("kiri-init: no nft_fib_ipv4 in this kernel; ports published on every address match this machine's addresses one by one");
+                        no_fib4.store(true, Ordering::Relaxed);
+                    }
+                    r
                 }
                 r => r,
             }
@@ -2125,6 +2129,29 @@ mod tests {
         let mut status = 0;
         assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
         assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "rollback child failed: {status:#x}");
+    }
+
+    /// A kernel without another kind of rule (nft_queue, nft_tproxy, nft_masq)
+    /// fails the same way, and would lose the fib rules for good.
+    #[test]
+    fn nft_fib_counts_as_missing_only_if_the_table_loads_without_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for fib_is_missing in [false, true] {
+            let no_fib = AtomicBool::new(false);
+            let r = install_nat_with_fallbacks(
+                true,
+                true,
+                &[],
+                &no_fib,
+                &AtomicBool::new(false),
+                &AtomicBool::new(false),
+                || vec![[192, 168, 64, 2]],
+                || false,
+                |_| true,
+                |local, _| if fib_is_missing && local.is_some() { Ok(()) } else { Err(io::Error::from_raw_os_error(libc::ENOENT)) },
+            );
+            assert_eq!((r.is_ok(), no_fib.load(Ordering::Relaxed)), (fib_is_missing, fib_is_missing));
+        }
     }
 
     #[test]
