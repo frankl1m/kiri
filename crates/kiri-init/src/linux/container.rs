@@ -3145,7 +3145,7 @@ impl Mount {
 /// components (`..` collapsed).
 fn resolve_deepest_mount_path(raw: &Path) -> io::Result<PathBuf> {
     use std::path::Component;
-    let mut cur = kiri_common::selinux::lexical_clean(raw);
+    let mut cur = kiri_common::path::lexical_clean(raw);
     let mut hops = 0usize;
     loop {
         let mut prefix = cur.clone();
@@ -3193,14 +3193,14 @@ fn resolve_deepest_mount_path(raw: &Path) -> io::Result<PathBuf> {
                         for rest in &comps[i + 1..] {
                             target.push(rest);
                         }
-                        cur = kiri_common::selinux::lexical_clean(&target);
+                        cur = kiri_common::path::lexical_clean(&target);
                         expanded = true;
                         break;
                     }
                     built = next;
                 }
                 if !expanded {
-                    return Ok(kiri_common::selinux::lexical_clean(&cur));
+                    return Ok(kiri_common::path::lexical_clean(&cur));
                 }
             }
             Err(e) => return Err(e),
@@ -3227,7 +3227,7 @@ fn check_vm_mount_source_for(raw: &str, in_vm: bool, vm_root: &Path) -> io::Resu
     let base = if vm_root == Path::new("/") {
         PathBuf::from("/")
     } else {
-        fs::canonicalize(vm_root).unwrap_or_else(|_| kiri_common::selinux::lexical_clean(vm_root))
+        fs::canonicalize(vm_root).unwrap_or_else(|_| kiri_common::path::lexical_clean(vm_root))
     };
     let disk_raw = if vm_root == Path::new("/") {
         PathBuf::from(raw)
@@ -3458,7 +3458,7 @@ fn parse_mount_lines_opts<'a>(
             // A missing source becomes a directory, as Docker does; one that is
             // there already (a file such as /etc/hostname, too) is used as it is.
             // Never create a directory at /etc/localtime or /etc/timezone (#938).
-            let norm = kiri_common::selinux::lexical_clean(Path::new(src));
+            let norm = kiri_common::path::lexical_clean(Path::new(src));
             if norm == Path::new("/etc/localtime") {
                 if fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_dir())
                     || (flags.contains(&"create") && fs::metadata(src).is_err())
@@ -3810,7 +3810,7 @@ const CGROUP_RO_FLAGS: libc::c_ulong = libc::MS_RDONLY | libc::MS_NOSUID | libc:
 /// Resolves symlinks via `fs::canonicalize` when `path` exists, falling back
 /// to lexical normalization so `.`, `..`, and `//` are still collapsed.
 fn canonical_path(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| kiri_common::selinux::lexical_clean(path))
+    fs::canonicalize(path).unwrap_or_else(|_| kiri_common::path::lexical_clean(path))
 }
 
 /// Normalizes a container-relative target path (stripping leading `/`, `.`, and

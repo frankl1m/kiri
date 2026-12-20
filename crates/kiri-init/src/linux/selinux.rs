@@ -12,7 +12,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use kiri_common::selinux::{is_forbidden_relabel, lexical_clean, resolve_deepest};
+use kiri_common::path::lexical_clean;
+use kiri_common::selinux::{is_forbidden_relabel, resolve_deepest};
 pub use kiri_common::selinux::valid_context;
 
 use super::sys;

@@ -28,7 +28,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use kiri_common::selinux::{MCS_CATEGORIES, is_forbidden_relabel, lexical_clean, resolve_deepest, valid_ident, valid_level};
+use kiri_common::path::lexical_clean;
+use kiri_common::selinux::{MCS_CATEGORIES, is_forbidden_relabel, resolve_deepest, valid_ident, valid_level};
 
 /// `statfs.f_type` of `selinuxfs` (`<linux/magic.h>`).
 const SELINUX_MAGIC: i64 = 0xf97c_ff8c;

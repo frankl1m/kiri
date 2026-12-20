@@ -4,6 +4,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::path::lexical_clean;
+
 /// Number of MCS categories (`c0`..`c1023`), matching `go-selinux`.
 pub const MCS_CATEGORIES: u16 = 1024;
 
@@ -80,38 +82,6 @@ fn valid_mls_half(half: &str) -> bool {
         Some(c) if c.is_empty() => false,
         Some(c) => c.split(',').all(valid_cat),
     }
-}
-
-/// Normalizes `path` lexically by collapsing `//`, `.`, and `..`.
-pub fn lexical_clean(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut parts: Vec<Component<'_>> = Vec::new();
-    let mut is_abs = false;
-    for c in path.components() {
-        match c {
-            Component::RootDir => {
-                is_abs = true;
-                parts.clear();
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(parts.last(), Some(Component::Normal(_))) {
-                    parts.pop();
-                } else if !is_abs {
-                    parts.push(c);
-                }
-            }
-            Component::Normal(_) | Component::Prefix(_) => parts.push(c),
-        }
-    }
-    let mut out = PathBuf::new();
-    if is_abs {
-        out.push("/");
-    }
-    for p in parts {
-        out.push(p.as_os_str());
-    }
-    out
 }
 
 pub fn resolve_deepest(path: &Path) -> PathBuf {
