@@ -195,25 +195,6 @@ fn make_socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((host_fd, vmm_fd))
 }
 
-fn make_wake_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [-1i32; 2];
-    // SAFETY: valid 2-element array for `pipe`.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-    for fd in [r.as_raw_fd(), w.as_raw_fd()] {
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            if flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-            }
-        }
-    }
-    Ok((r, w))
-}
-
 struct VsockInner {
     listeners: HashMap<u32, ListenerCallback>,
     conns: HashMap<ConnKey, Conn>,
@@ -231,7 +212,7 @@ pub struct VsockHost {
 
 impl VsockHost {
     pub fn new() -> io::Result<(Arc<Self>, OwnedFd)> {
-        let (wake_r, wake_w) = make_wake_pipe()?;
+        let (wake_r, wake_w) = crate::wake_pipe()?;
         let host = Arc::new(Self {
             inner: Arc::new(Mutex::new(VsockInner {
                 listeners: HashMap::new(),
