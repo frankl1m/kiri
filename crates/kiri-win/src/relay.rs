@@ -4,7 +4,7 @@
 //! listens for static proxy ports on `127.0.0.1` and for `host.docker.internal`
 //! / `host.kiri.internal` on `192.168.65.254` (via nftables DNAT +
 //! `SO_ORIGINAL_DST`), sends each connection here over wsl.exe's stdio, and
-//! this dials Windows' loopback (`127.0.0.1`, then `[::1]` on refusal).
+//! this dials Windows' loopback (`127.0.0.1`, or `[::1]`).
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};

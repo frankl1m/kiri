@@ -192,6 +192,12 @@ jobs:
           # (mknod, mounts and namespaces need root, as in the guest).
           host=$(rustc -vV | sed -n 's/^host: //p')
           cargo test -p kiri-init --locked --config "target.$host.runner = 'sudo'"
+      - name: The WSL relay's tests, as root
+        run: |
+          # In networks of their own, which an ordinary user may not make here.
+          sudo modprobe br_netfilter
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          cargo test -p kiri --bin kiri --locked --config "target.$host.runner = ['sudo', 'KIRI_TEST_NETWORK_REQUIRED=1']" hostrelay::
       - name: Linux window build and Compose regressions
         shell: bash
         run: |

@@ -2316,18 +2316,15 @@ const TPROXY_RULE_PREF: u32 = 100;
 /// is installed.
 static NO_TPROXY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Notes that the kernel refused `tproxy`, so the table is built without it.
-pub fn disable_tproxy() {
-    NO_TPROXY.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
 /// The kernel has no `nft_queue` or `nft_reject`: connections to the host
 /// address are then taken before the Mac's answer, so every port looks open.
 static NO_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Notes that the kernel refused the rules that hold, so the table is built without them.
-pub fn disable_hold() {
-    NO_HOLD.store(true, std::sync::atomic::Ordering::Relaxed);
+/// What the next table has: connections to the host address held, and UDP
+/// for it taken.
+pub fn set_host_rules(held: bool, udp: bool) {
+    NO_HOLD.store(!held, std::sync::atomic::Ordering::Relaxed);
+    NO_TPROXY.store(!udp, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether connections to the host address wait for the Mac's answer.

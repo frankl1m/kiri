@@ -5505,8 +5505,6 @@ mod tests {
         (addr, t)
     }
 
-    /// A host-bound UDP session is the TCP header and its checks, then
-    /// datagrams framed both ways, until the guest ends the stream.
     /// #1357: the guest lets the client in on this answer, and only then.
     #[test]
     fn a_held_connection_is_answered_once_the_port_took_it() {
@@ -5538,6 +5536,8 @@ mod tests {
         assert_eq!(peer.read(&mut b).unwrap(), 0, "closed, with no answer");
     }
 
+    /// A host-bound UDP session is the TCP header and its checks, then
+    /// datagrams framed both ways, until the guest ends the stream.
     #[test]
     fn host_udp_relays_framed_datagrams_to_the_loopback() {
         use std::io::{Read, Write};

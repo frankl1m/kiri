@@ -1346,10 +1346,6 @@ fn start_vm_relays_inner(
             drop(alive_w);
             drop(ready_r);
             let ok = close_worker_fds(&ranges);
-            let b = [if ok { b'1' } else { b'0' }];
-            // SAFETY: writing one byte to the parent over our owned pipe.
-            unsafe { libc::write(ready_w.as_raw_fd(), b.as_ptr().cast(), 1) };
-            drop(ready_w);
             if !ok {
                 // SAFETY: exiting child without running parent destructors.
                 unsafe { libc::_exit(1) };
@@ -1378,6 +1374,10 @@ fn start_vm_relays_inner(
                 .inspect_err(|e| eprintln!("kiri-relay: every port of the host's address looks open: {e}"))
                 .ok()
                 .map(|queue| HostHeld { queue, holds: Holds::default() });
+            // Only now: a connection made before the queue is there isn't held.
+            // SAFETY: writing one byte to the parent over our owned pipe.
+            unsafe { libc::write(ready_w.as_raw_fd(), b"1".as_ptr().cast(), 1) };
+            drop(ready_w);
             vm_relays_loop(
                 &host_listener,
                 &egress_listener,
@@ -2598,9 +2598,8 @@ mod tests {
 
     /// The Mac's relay on 1043 for a test's child: only port 2521 is open
     /// there, and what it gets goes back. It ends with the test.
-    fn held_relay_process(sock: &std::path::Path) -> i32 {
+    fn held_relay_process(mac: std::os::unix::net::UnixListener) -> i32 {
         use std::io::{Read, Write};
-        let Ok(mac) = std::os::unix::net::UnixListener::bind(sock) else { return 1 };
         for s in mac.incoming().flatten() {
             std::thread::spawn(move || {
                 let mut s = s;
@@ -2669,12 +2668,14 @@ mod tests {
             netlink::install_nat_with_egress(eth0, net::HOST_ADDR, net::HOST_RELAY_PORT, true, &[], [192, 168, 64, 1], &["kiri0".to_owned(), "kiri1".to_owned()], None, net::EGRESS_RELAY_PORT, &[], &[]).unwrap();
 
             // The Mac: a process of its own, as the fork below needs a single-threaded one.
+            let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
             let mac = unsafe { libc::fork() };
             assert!(mac >= 0);
             if mac == 0 {
                 // SAFETY: exiting the stand-in without running destructors.
-                unsafe { libc::_exit(held_relay_process(&sock)) };
+                unsafe { libc::_exit(held_relay_process(listener)) };
             }
+            drop(listener);
             let held_path = sock.clone();
             let worker = super::start_vm_relays_with(
                 super::listen_host_bound(net::HOST_RELAY_PORT).unwrap(),
@@ -2689,10 +2690,6 @@ mod tests {
             )
             .unwrap();
             let worker_pid = worker.pid();
-            let until = Instant::now() + Duration::from_secs(5);
-            while !sock.exists() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(5));
-            }
 
             let connect = |port: u16| TcpStream::connect_timeout(&SocketAddr::from((net::HOST_ADDR, port)), Duration::from_secs(5));
             let check = |who: &str| {

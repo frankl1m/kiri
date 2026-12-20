@@ -839,26 +839,25 @@ fn install_nat(nat: Nat) -> io::Result<()> {
             },
         )
     };
-    let r = match attempt() {
-        // No nft_queue or nft_reject, which takes the whole table with it.
-        Err(e) if nat.redirect && netlink::host_held() && e.raw_os_error() == Some(libc::ENOENT) => {
-            eprintln!("kiri-init: this kernel can't hold connections; every port of the host's address looks open, as before");
-            netlink::disable_hold();
-            attempt()
+    let mut r = attempt();
+    // A rule of a kind the kernel hasn't (nft_queue, nft_reject, nft_tproxy)
+    // takes the whole table with it (ENOENT, as a missing nft_fib or nft_masq
+    // does): built again without it.
+    for (held, udp) in [(false, true), (true, false), (false, false)] {
+        if !nat.redirect || r.as_ref().err().and_then(io::Error::raw_os_error) != Some(libc::ENOENT) {
+            break;
         }
-        r => r,
-    };
-    let r = match r {
-        // The kernel has no nft_tproxy, and the `tproxy` rule takes the
-        // whole table with it (ENOENT, as a missing nft_fib or nft_masq
-        // does): built again without it.
-        Err(e) if nat.redirect && netlink::host_udp_taken() && e.raw_os_error() == Some(libc::ENOENT) => {
-            eprintln!("kiri-init: no tproxy in this kernel; UDP to the host's address goes unanswered, as before");
-            netlink::disable_tproxy();
-            attempt()
+        netlink::set_host_rules(held, udp);
+        r = attempt();
+        if r.is_ok() {
+            if !held {
+                eprintln!("kiri-init: this kernel can't hold connections; every port of the host's address looks open, as before");
+            }
+            if !udp {
+                eprintln!("kiri-init: no tproxy in this kernel; UDP to the host's address goes unanswered, as before");
+            }
         }
-        r => r,
-    };
+    }
     if r.is_ok() {
         let redirect = nat.redirect;
         *NAT.lock().unwrap_or_else(|e| e.into_inner()) = Some(nat);

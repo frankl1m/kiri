@@ -14,7 +14,7 @@
 //! host-gateway listener (using `SO_ORIGINAL_DST` with nftables DNAT on
 //! `iifname "kiri*"` and local `OUTPUT` for TCP ports != 53). Each connection
 //! goes back as frames, and kiri-win dials Windows' loopback (`127.0.0.1`,
-//! falling back to `[::1]` on `ConnectionRefused`).
+//! and `[::1]` where that doesn't answer at once).
 //!
 //! Both ends share this file. Frames are the bridge's (crates/kiri/src/bridge.rs):
 //! kind, connection id (u32 BE), length (u32 BE), then the data.
@@ -1118,7 +1118,8 @@ fn dial(port: u16) -> io::Result<TcpStream> {
         return Ok(s);
     }
     match TcpStream::connect_timeout(&(std::net::Ipv6Addr::LOCALHOST, port).into(), wait) {
-        Ok(s) => Ok(s),
+        // 127.0.0.1 may have answered meanwhile: it goes first.
+        Ok(s) => Ok(v4.try_recv().ok().and_then(Result::ok).unwrap_or(s)),
         // What 127.0.0.1 said, or will say.
         Err(e) => first.ok().or_else(|| v4.recv().ok()).unwrap_or(Err(e)),
     }
@@ -1781,6 +1782,14 @@ mod tests {
         assert!(has(guard, b"input\0") && has(guard, &WSL_HOST_ADDR) && has(guard, &lo_full));
     }
 
+    /// What the system here can't do. CI sets the variable, so that there the
+    /// test fails instead of passing without having run.
+    #[cfg(target_os = "linux")]
+    fn skip(why: &str) {
+        assert!(std::env::var_os("KIRI_TEST_NETWORK_REQUIRED").is_none(), "{why}");
+        eprintln!("skipped: {why}");
+    }
+
     /// Runs the calling test again in a network and a /run of its own; true
     /// in that run. Where the system doesn't allow one, the test ends there.
     #[cfg(target_os = "linux")]
@@ -1823,7 +1832,7 @@ mod tests {
                 let said = String::from_utf8_lossy(&o.stdout);
                 assert!(o.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&o.stderr));
             }
-            Err(e) => eprintln!("skipped: no network of its own here: {e}"),
+            Err(e) => skip(&format!("no network of its own here: {e}")),
         }
         false
     }
@@ -1960,8 +1969,7 @@ mod tests {
         }
         let ip = |args: &str| assert!(std::process::Command::new("ip").args(args.split(' ')).status().is_ok_and(|s| s.success()), "ip {args}");
         if std::process::Command::new("ip").arg("-V").output().is_err() {
-            eprintln!("skipped: no ip command here");
-            return;
+            return skip("no ip command here");
         }
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let open = server.local_addr().unwrap().port();
@@ -1971,8 +1979,10 @@ mod tests {
         ip("addr add 172.30.0.1/24 dev kiri0");
         ip("link set kiri0 up");
         for (n, filtered) in ["1", "0"].into_iter().enumerate() {
-            // Not there without the module: then only the plain way is tried.
-            let _ = std::fs::write("/proc/sys/net/bridge/bridge-nf-call-iptables", filtered);
+            // Not there without the module: the plain way is tried all the same.
+            if let Err(e) = std::fs::write("/proc/sys/net/bridge/bridge-nf-call-iptables", filtered) {
+                skip(&format!("bridge-nf-call-iptables={filtered}: {e}"));
+            }
             let (tid, (go, ready)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
             let container = std::thread::spawn(move || {
                 // SAFETY: this thread's own network, and its own id.
