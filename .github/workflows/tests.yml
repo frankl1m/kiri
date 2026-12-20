@@ -193,11 +193,16 @@ jobs:
           host=$(rustc -vV | sed -n 's/^host: //p')
           cargo test -p kiri-init --locked --config "target.$host.runner = 'sudo'"
       - name: The WSL relay's tests, as root
+        shell: bash
         run: |
           # In networks of their own, which an ordinary user may not make here.
           sudo modprobe br_netfilter
           host=$(rustc -vV | sed -n 's/^host: //p')
-          cargo test -p kiri --bin kiri --locked --config "target.$host.runner = ['sudo', 'KIRI_TEST_NETWORK_REQUIRED=1']" hostrelay::
+          cargo test -p kiri --bin kiri --locked --config "target.$host.runner = ['sudo', 'KIRI_TEST_NETWORK_REQUIRED=1']" hostrelay:: -- --format pretty --color never | tee "$RUNNER_TEMP/relay-tests.log"
+          # A removed, ignored or renamed test must not silently run zero times.
+          for check in a_port_closed_on_windows_is_refused_through_the_gateway each_gateway_client_makes_one_connection a_closed_port_is_refused_to_a_bridged_container; do
+            grep -Fxq "test hostrelay::tests::$check ... ok" "$RUNNER_TEMP/relay-tests.log" || { echo "Missing passing test $check"; exit 1; }
+          done
       - name: Linux window build and Compose regressions
         shell: bash
         run: |

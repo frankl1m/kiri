@@ -19,7 +19,7 @@
 //! the port nat changed: with br_netfilter a reset to a bridge leaves past
 //! nat, and from another port the client would ignore it.
 
-use crate::netlink::{Msg, NF_ACCEPT, Queue, QueuedPacket, nfgen};
+use crate::netlink::{Msg, NF_ACCEPT, NF_DROP, Queue, QueuedPacket, nfgen};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -46,6 +46,9 @@ const MAX_EACH: usize = 64;
 const ANSWER_WAIT: Duration = Duration::from_secs(21);
 /// From the packet going on to its connection being accepted: all in here.
 const CLAIM_WAIT: Duration = Duration::from_secs(2);
+/// Held this long, the client may have sent its packet again (it does after
+/// 1 s), and that one may be read once the connection was accepted.
+const RETRIED: Duration = Duration::from_millis(500);
 
 const NLM_F_ACK: u16 = 0x4;
 const NLM_F_CREATE: u16 = 0x400;
@@ -124,11 +127,25 @@ pub fn key(p: &QueuedPacket) -> Option<Key> {
 
 #[derive(Debug)]
 struct Held<C> {
-    /// The queued packets' ids: the first, and the client's retries.
-    packets: Vec<u32>,
-    conn: C,
+    /// The queued packet's id: the client's last.
+    packet: u32,
+    /// `None` once claimed: kept a while for the client's late retries.
+    conn: Option<C>,
     since: Instant,
     open: bool,
+    retried: bool,
+}
+
+/// What to do with a first packet.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Seen {
+    /// The caller connects to the host and calls `hold`.
+    New,
+    /// It waits in the place of this one, which is dropped: one for each
+    /// connection, so that no client can fill the queue.
+    Instead(u32),
+    /// It goes on.
+    On,
 }
 
 /// The connections being made to the host (`C`), by the client's.
@@ -146,91 +163,83 @@ impl<C> Holds<C> {
         self.0.is_empty()
     }
 
-    /// Packet `id` of `key`. `None`: it is held, or goes on now if so said;
-    /// else the caller connects to the host and calls `hold`.
-    pub fn seen(&mut self, key: Key, id: u32) -> Option<bool> {
+    /// Packet `id` of `key`.
+    pub fn seen(&mut self, key: Key, id: u32) -> Seen {
         match self.0.get_mut(&key) {
-            Some(h) if h.open => Some(true),
-            Some(h) => {
-                h.packets.push(id);
-                Some(false)
-            }
+            Some(h) if h.open => Seen::On,
+            Some(h) => Seen::Instead(std::mem::replace(&mut h.packet, id)),
             None => {
                 let its = self.0.keys().filter(|k| k.client.0 == key.client.0).count();
-                (self.0.len() >= MAX || its >= MAX_EACH).then_some(true)
+                if self.0.len() >= MAX || its >= MAX_EACH { Seen::On } else { Seen::New }
             }
         }
     }
 
     pub fn hold(&mut self, key: Key, id: u32, conn: C, now: Instant) {
-        self.0.insert(key, Held { packets: vec![id], conn, since: now, open: false });
+        self.0.insert(key, Held { packet: id, conn: Some(conn), since: now, open: false, retried: false });
     }
 
     /// Those still waiting for the host.
     pub fn waiting(&self) -> impl Iterator<Item = (Key, &C)> {
-        self.0.iter().filter(|(_, h)| !h.open).map(|(k, h)| (*k, &h.conn))
+        self.0.iter().filter(|(_, h)| !h.open).filter_map(|(k, h)| Some((*k, h.conn.as_ref()?)))
     }
 
-    /// The host answered for `key`: the packets to let go on, or to refuse.
+    /// The host answered for `key`: the packet to let go on, or to refuse.
     /// Refused, its connection is forgotten.
-    pub fn answer(&mut self, key: Key, open: bool, now: Instant) -> Vec<u32> {
-        let Some(h) = self.0.get_mut(&key).filter(|h| !h.open) else { return Vec::new() };
-        let packets = std::mem::take(&mut h.packets);
+    pub fn answer(&mut self, key: Key, open: bool, now: Instant) -> Option<u32> {
+        let h = self.0.get_mut(&key).filter(|h| !h.open)?;
+        let packet = h.packet;
         if open {
+            h.retried = now.saturating_duration_since(h.since) >= RETRIED;
             (h.open, h.since) = (true, now);
         } else {
             self.0.remove(&key);
         }
-        packets
+        Some(packet)
     }
 
     /// The connection made for `key`, which was accepted now.
     pub fn claim(&mut self, key: Key) -> Option<C> {
-        if !self.0.get(&key)?.open {
-            return None;
-        }
-        self.0.remove(&key).map(|h| h.conn)
+        let h = self.0.get_mut(&key).filter(|h| h.open)?;
+        if h.retried { h.conn.take() } else { self.0.remove(&key)?.conn }
     }
 
     /// Forgets what waited too long: the packets to refuse, and the connections.
-    pub fn expire(&mut self, now: Instant) -> (Vec<(Key, Vec<u32>)>, Vec<C>) {
+    pub fn expire(&mut self, now: Instant) -> (Vec<(Key, u32)>, Vec<C>) {
         let late = |h: &mut Held<C>| now.saturating_duration_since(h.since) >= if h.open { CLAIM_WAIT } else { ANSWER_WAIT };
         let (mut packets, mut conns) = (Vec::new(), Vec::new());
         for (key, h) in self.0.extract_if(|_, h| late(h)) {
             if !h.open {
-                packets.push((key, h.packets));
+                packets.push((key, h.packet));
             }
-            conns.push(h.conn);
+            conns.extend(h.conn);
         }
         (packets, conns)
     }
 }
 
-/// Lets `packets` of `key` go on, or has the client's connection refused.
-pub fn release(queue: &Queue, key: Key, packets: &[u32], open: bool) {
+/// Lets `packet` of `key` go on, or has the client's connection refused.
+pub fn release(queue: &Queue, key: Key, packet: u32, open: bool) {
     let [hi, lo] = key.port.to_be_bytes();
     let refused = REFUSED | u32::from_le_bytes([hi, lo, 0, 0]);
-    for &p in packets {
-        queue.verdict(p, NF_ACCEPT, (!open).then_some(refused));
-    }
+    queue.verdict(packet, NF_ACCEPT, (!open).then_some(refused));
 }
 
 /// A packet from the queue: a new connection waits for the one `connect`
 /// makes to the host's port; with `None` it goes on unheld.
 pub fn take<C>(holds: &mut Holds<C>, queue: &Queue, p: &QueuedPacket, now: Instant, connect: impl FnOnce(Key) -> Option<C>) {
-    let on = match key(p) {
-        None => true,
-        Some(key) => holds.seen(key, p.id).unwrap_or_else(|| match connect(key) {
-            Some(conn) => {
-                holds.hold(key, p.id, conn, now);
-                false
+    if let Some(key) = key(p) {
+        match holds.seen(key, p.id) {
+            Seen::On => {}
+            Seen::Instead(old) => return queue.verdict(old, NF_DROP, None),
+            Seen::New => {
+                if let Some(conn) = connect(key) {
+                    return holds.hold(key, p.id, conn, now);
+                }
             }
-            None => true,
-        }),
-    };
-    if on {
-        queue.verdict(p.id, NF_ACCEPT, None);
+        }
     }
+    queue.verdict(p.id, NF_ACCEPT, None);
 }
 
 #[cfg(test)]
@@ -258,20 +267,36 @@ mod tests {
     fn a_connection_waits_for_the_host_and_is_claimed_once() {
         let now = Instant::now();
         let mut h = Holds::default();
-        assert_eq!(h.seen(K, 1), None, "new");
+        assert_eq!(h.seen(K, 1), Seen::New);
         h.hold(K, 1, "conn", now);
-        assert_eq!(h.seen(K, 2), Some(false), "a retry waits with it");
+        assert_eq!(h.seen(K, 2), Seen::Instead(1), "a retry waits in its place");
         assert_eq!(h.claim(K), None, "not before the answer");
-        assert_eq!(h.answer(K, true, now), [1, 2]);
-        assert!(h.answer(K, false, now).is_empty(), "answered already");
-        assert_eq!(h.seen(K, 3), Some(true), "a late retry goes on");
+        assert_eq!(h.answer(K, true, now), Some(2));
+        assert_eq!(h.answer(K, false, now), None, "answered already");
+        assert_eq!(h.seen(K, 3), Seen::On, "a late retry goes on");
         assert_eq!(h.claim(Key { port: 81, ..K }), None);
         assert_eq!(h.claim(K), Some("conn"));
         assert!(h.is_empty());
 
         h.hold(K, 4, "refused", now);
-        assert_eq!(h.answer(K, false, now), [4]);
+        assert_eq!(h.answer(K, false, now), Some(4));
         assert!(h.is_empty());
+    }
+
+    /// Refused as a new client's, it would reset the connection just made.
+    #[test]
+    fn a_retry_read_after_the_accept_is_not_a_new_client() {
+        let now = Instant::now();
+        let mut h = Holds::default();
+        h.hold(K, 1, "conn", now);
+        let now = now + Duration::from_millis(1100);
+        assert_eq!(h.answer(K, true, now), Some(1));
+        assert_eq!(h.claim(K), Some("conn"));
+        assert_eq!(h.seen(K, 2), Seen::On);
+        assert_eq!(h.claim(K), None, "claimed once");
+        assert_eq!(h.waiting().count(), 0);
+        assert_eq!(h.expire(now + CLAIM_WAIT), (vec![], vec![]));
+        assert_eq!(h.seen(K, 3), Seen::New, "its port may be used again");
     }
 
     #[test]
@@ -283,17 +308,17 @@ mod tests {
         h.hold(open, 2, 'b', now);
         h.answer(open, true, now);
         assert_eq!(h.expire(now + CLAIM_WAIT), (vec![], vec!['b']), "never accepted");
-        assert_eq!(h.expire(now + ANSWER_WAIT), (vec![(K, vec![1])], vec!['a']), "never answered");
+        assert_eq!(h.expire(now + ANSWER_WAIT), (vec![(K, 1)], vec!['a']), "never answered");
         let from = |client: u8, port: u16| Key { client: ([172, 18, 0, client], port), port: 80 };
         for port in 0..MAX_EACH as u16 {
-            assert_eq!(h.seen(from(1, port), 1), None);
+            assert_eq!(h.seen(from(1, port), 1), Seen::New);
             h.hold(from(1, port), 1, 'c', now);
         }
-        assert_eq!(h.seen(from(1, 999), 1), Some(true), "one client's limit: taken as before");
-        assert_eq!(h.seen(from(2, 999), 1), None, "not the next one's");
+        assert_eq!(h.seen(from(1, 999), 1), Seen::On, "one client's limit: taken as before");
+        assert_eq!(h.seen(from(2, 999), 1), Seen::New, "not the next one's");
         for n in MAX_EACH..MAX {
             h.hold(from(3 + (n / MAX_EACH) as u8, n as u16), 1, 'c', now);
         }
-        assert_eq!(h.seen(from(2, 999), 1), Some(true), "full");
+        assert_eq!(h.seen(from(2, 999), 1), Seen::On, "full");
     }
 }

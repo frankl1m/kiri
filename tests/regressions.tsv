@@ -948,3 +948,4 @@ crates/kiri/src/stale.rs::appimage_resolves_local_kiri_without_falling_back_to_d
 crates/kiri/src/hostaccess.rs::install_from_appimage_updates_existing_appimage_unit_even_with_distro_unit_present	#1500	Clicking Restart engine in a newer AppImage skipped updating /usr/local/bin/kiri when a distro kiri.service also existed, restarting the old engine binary
 tests/ui/toast-no-overlap-updcard.js	#1500	Corner toasts overlapped the update/restart card and obscured its action buttons
 tests/ui/linux-mono-font.js	#1500	Linux WebKitGTK resolved ui-monospace through Fontconfig to a proportional font, breaking terminal column alignment for ls and monospace text
+crates/kiri-common/src/held.rs::a_retry_read_after_the_accept_is_not_a_new_client	#1357	A first packet sent again while the host answered slowly could reset the connection it had just made

@@ -601,9 +601,10 @@ impl Gate {
     fn answer(&self, id: u32, open: bool) {
         let mut holds = self.holds();
         let key = holds.waiting().find(|(_, c)| c.0 == id).map(|(k, _)| k);
-        if let Some(key) = key {
-            let packets = holds.answer(key, open, Instant::now());
-            held::release(&self.queue, key, &packets, open);
+        if let Some(key) = key
+            && let Some(packet) = holds.answer(key, open, Instant::now())
+        {
+            held::release(&self.queue, key, packet, open);
         }
     }
 
@@ -623,8 +624,8 @@ impl Gate {
                 return;
             }
             let (late, gone) = self.holds().expire(Instant::now());
-            for (key, packets) in late {
-                held::release(&self.queue, key, &packets, false);
+            for (key, packet) in late {
+                held::release(&self.queue, key, packet, false);
             }
             // Their receivers go first: one that is full stops the frames' reader.
             let gone: Vec<u32> = gone.into_iter().map(|(id, _)| id).collect();

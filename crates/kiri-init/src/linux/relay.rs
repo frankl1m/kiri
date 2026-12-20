@@ -797,14 +797,15 @@ struct HostHeld {
 }
 
 impl HostHeld {
-    /// Connects to the Mac for the first packets queued.
-    fn take(&mut self, dial: &mut impl FnMut() -> io::Result<OwnedFd>) {
+    /// Connects to the Mac for the first packets queued; without `room` for
+    /// more relays they go on, and wait to be accepted.
+    fn take(&mut self, room: bool, dial: &mut impl FnMut() -> io::Result<OwnedFd>) {
         // As for ICMP: a burst must not starve the relays.
         for _ in 0..32 {
             let Ok(packets) = self.queue.packets() else { return };
             for p in packets {
                 // Not there: taken at once, and the Mac asked after that.
-                held::take(&mut self.holds, &self.queue, &p, Instant::now(), |key| ask_host(key.port, &mut *dial).ok());
+                held::take(&mut self.holds, &self.queue, &p, Instant::now(), |key| if room { ask_host(key.port, &mut *dial).ok() } else { None });
             }
         }
     }
@@ -819,7 +820,9 @@ impl HostHeld {
             return;
         }
         let open = n == 1 && b[0] == 1;
-        held::release(&self.queue, key, &self.holds.answer(key, open, Instant::now()), open);
+        if let Some(packet) = self.holds.answer(key, open, Instant::now()) {
+            held::release(&self.queue, key, packet, open);
+        }
     }
 }
 
@@ -1600,11 +1603,11 @@ fn vm_relays_loop(
                 }
             }
             if fds[held_start].revents != 0 {
-                h.take(&mut *dial_host_held);
+                h.take(can_accept, &mut *dial_host_held);
             }
             let (late, _) = h.holds.expire(Instant::now());
-            for (key, packets) in late {
-                held::release(&h.queue, key, &packets, false);
+            for (key, packet) in late {
+                held::release(&h.queue, key, packet, false);
             }
         }
         for pfd in &fds[relays_start..] {
