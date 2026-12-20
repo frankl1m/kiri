@@ -1127,28 +1127,12 @@ fn extra_kiri_plugin_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Lexically normalizes a path (collapsing `.` and `..`, dropping trailing
-/// slashes) without touching the filesystem, so dangling symlinks resolve too.
-fn normalize_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
 /// Resolves a symlink target relative to `link`'s parent directory, lexically.
 fn resolve_link_target(link: &Path, target: &Path) -> PathBuf {
     if target.is_relative() {
-        normalize_path(&link.parent().map_or_else(|| target.to_path_buf(), |p| p.join(target)))
+        crate::update::lexical_normalize(&link.parent().map_or_else(|| target.to_path_buf(), |p| p.join(target)))
     } else {
-        normalize_path(target)
+        crate::update::lexical_normalize(target)
     }
 }
 
@@ -1181,11 +1165,11 @@ fn is_kiri_app_plugins_dir(norm: &Path) -> bool {
 /// `.app` bundle's `Contents/Resources/bin/cli-plugins`, or Kiri Lite's
 /// default `Library/Application Support/Kiri/cli/cli-plugins`.
 fn is_kiri_plugin_dir(dir: &Path, our_plugins: Option<&Path>, extra_kiri_dirs: &[PathBuf]) -> bool {
-    let norm = normalize_path(dir);
-    if our_plugins.is_some_and(|p| normalize_path(p) == norm) {
+    let norm = crate::update::lexical_normalize(dir);
+    if our_plugins.is_some_and(|p| crate::update::lexical_normalize(p) == norm) {
         return true;
     }
-    if extra_kiri_dirs.iter().any(|p| normalize_path(p) == norm) {
+    if extra_kiri_dirs.iter().any(|p| crate::update::lexical_normalize(p) == norm) {
         return true;
     }
     is_kiri_app_plugins_dir(&norm)

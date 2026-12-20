@@ -189,8 +189,10 @@ fn is_kiri_formula_name(s: &str) -> bool {
     s == "kiri" || s.starts_with("kiri@")
 }
 
+/// Lexically normalizes a path (collapsing `.` and `..`, dropping trailing
+/// slashes) without touching the filesystem, so dangling symlinks resolve too.
 #[cfg(any(target_os = "macos", test))]
-fn lexical_normalize(path: &Path) -> PathBuf {
+pub(crate) fn lexical_normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
