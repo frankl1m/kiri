@@ -71,7 +71,12 @@ table names a check that is gone. `KIRI_TEST_ONLY='^udp-'` runs only the
 `tests/e2e.sh` checks whose names match. `tests/stress.sh` runs the races
 (starts beside `docker system df`, `rm -f` against `docker run --rm` and
 against starts, a minute of churn) in two to five minutes;
-`KIRI_STRESS_ROUNDS` and `KIRI_STRESS_SECONDS` make it longer. On a Linux
+`KIRI_STRESS_ROUNDS` and `KIRI_STRESS_SECONDS` make it longer. Nothing runs
+`python3 tests/stress-load.py` by itself: it is for a change that could show
+under load. It keeps ports, networks, exec, logs, files, builds and starts
+busy, alone and all at once, for about four minutes, and checks what comes back;
+`http --rate 5000` asks a published server that many times a second, and
+`--extreme` is for a computer with nothing else to do. On a Linux
 test host, `sudo KIRI_TEST_ALLOW_HOST_CHANGES=1 KIRI_ENGINE_RESTART='...'
 tests/wsl-shape.sh` runs the DNS checks with the host shaped like WSL 2 (its
 resolver an address of its own on `lo`) and puts the host back afterwards.
