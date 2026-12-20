@@ -1,8 +1,9 @@
 //! Code that the engine, the guest agent and the Windows app share. It may
-//! use `std` (`kiri-proto` may not) but no other crate.
+//! use `std` (`kiri-proto` may not) but, except in its tests, no other crate.
 
 pub mod b64;
 pub mod cgroup;
+pub mod dial;
 pub mod frame;
 #[cfg(unix)]
 pub mod held;

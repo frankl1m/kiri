@@ -2330,7 +2330,7 @@ impl Session {
     fn connect_local(&self) -> io::Result<TcpStream> {
         let mut last = io::Error::other("no address");
         for addr in self.target.addr.to_socket_addrs()? {
-            match TcpStream::connect_timeout(&addr, LOCAL_CONNECT_TIMEOUT) {
+            match kiri_common::dial::connect_timeout(&addr, LOCAL_CONNECT_TIMEOUT) {
                 Ok(s) => return Ok(s),
                 Err(e) => last = e,
             }

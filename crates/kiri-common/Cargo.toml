@@ -8,5 +8,8 @@ publish.workspace = true
 
 [dependencies]
 
+[dev-dependencies]
+socket2 = "0.6"
+
 [lints]
 workspace = true

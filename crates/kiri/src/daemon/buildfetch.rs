@@ -211,7 +211,7 @@ fn connect(addr: &std::net::SocketAddr, deadline: Option<std::time::Instant>, ca
         }
     }
     stream.set_nonblocking(false)?;
-    Ok(stream)
+    kiri_common::dial::not_itself(stream)
 }
 
 /// `addr` as the C socket API takes it.

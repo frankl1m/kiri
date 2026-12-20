@@ -771,7 +771,7 @@ pub fn container_tcp(host_port: u16, args: &Value) -> CallReply {
 
     let addr = SocketAddr::from(([127, 0, 0, 1], host_port));
     let timeout = Duration::from_millis(timeout_ms);
-    let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
+    let mut stream = match kiri_common::dial::connect_timeout(&addr, timeout) {
         Ok(s) => s,
         Err(e) => return CallReply::Error(format!("container.tcp connect failed: {e}")),
     };

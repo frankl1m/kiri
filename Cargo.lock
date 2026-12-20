@@ -1205,6 +1205,9 @@ dependencies = [
 [[package]]
 name = "kiri-common"
 version = "0.0.0"
+dependencies = [
+ "socket2",
+]
 
 [[package]]
 name = "kiri-image"

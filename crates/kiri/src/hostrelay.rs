@@ -583,9 +583,15 @@ struct Gate {
 #[cfg(target_os = "linux")]
 impl Gate {
     fn new() -> io::Result<Gate> {
+        use std::os::fd::AsRawFd;
         let mut last = io::Error::from(io::ErrorKind::AddrInUse);
         for num in held::QUEUES {
-            match Queue::bind(host_net::socket(libc::NETLINK_NETFILTER)?, num, held::COPY_RANGE) {
+            let sock = host_net::socket(libc::NETLINK_NETFILTER)?;
+            let on: libc::c_int = 1;
+            // A burst that overflows the socket is not an error to stop for.
+            // SAFETY: an int option of a socket this function owns.
+            unsafe { libc::setsockopt(sock.as_raw_fd(), libc::SOL_NETLINK, libc::NETLINK_NO_ENOBUFS, (&raw const on).cast(), 4) };
+            match Queue::bind(sock, num, held::COPY_RANGE) {
                 Ok(queue) => return Ok(Gate { queue, holds: Mutex::default() }),
                 Err(e) => last = e,
             }
@@ -655,7 +661,7 @@ impl Gate {
     /// The relay's connection already made for the client at `peer`.
     fn claim(&self, peer: std::net::SocketAddr, port: u16) -> Option<(u32, Receiver<Op>)> {
         let std::net::SocketAddr::V4(peer) = peer else { return None };
-        self.holds().claim(Key { client: (peer.ip().octets(), peer.port()), port })
+        self.holds().claim(Key { client: (peer.ip().octets(), peer.port()), port }, Instant::now())
     }
 }
 
@@ -1112,13 +1118,13 @@ fn dial(port: u16) -> io::Result<TcpStream> {
     let wait = Duration::from_secs(5);
     let (tx, v4) = std::sync::mpsc::channel();
     std::thread::Builder::new().spawn(move || {
-        let _ = tx.send(TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), wait));
+        let _ = tx.send(kiri_common::dial::connect_timeout(&([127, 0, 0, 1], port).into(), wait));
     })?;
     let first = v4.recv_timeout(V4_FIRST);
     if let Ok(Ok(s)) = first {
         return Ok(s);
     }
-    match TcpStream::connect_timeout(&(std::net::Ipv6Addr::LOCALHOST, port).into(), wait) {
+    match kiri_common::dial::connect_timeout(&(std::net::Ipv6Addr::LOCALHOST, port).into(), wait) {
         // 127.0.0.1 may have answered meanwhile: it goes first.
         Ok(s) => Ok(v4.try_recv().ok().and_then(Result::ok).unwrap_or(s)),
         // What 127.0.0.1 said, or will say.
@@ -1828,8 +1834,17 @@ mod tests {
                 Ok(())
             });
         }
-        match again.output() {
-            Ok(o) => {
+        again.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        match again.spawn() {
+            Ok(child) => {
+                let (pid, (done, ended)) = (child.id(), std::sync::mpsc::channel());
+                std::thread::spawn(move || done.send(child.wait_with_output()));
+                let o = ended.recv_timeout(Duration::from_secs(180)).unwrap_or_else(|_| {
+                    // SAFETY: our own child, which nobody has waited for yet.
+                    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+                    ended.recv().unwrap()
+                });
+                let o = o.unwrap();
                 let said = String::from_utf8_lossy(&o.stdout);
                 assert!(o.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&o.stderr));
             }
@@ -1841,7 +1856,32 @@ mod tests {
     /// Both ends with the host gateway up; `data` is LISTEN_HOST's.
     #[cfg(target_os = "linux")]
     fn gateway(data: &[u8]) -> Out {
-        let (wsl, win) = UnixStream::pair().unwrap();
+        gateway_after(data, Duration::ZERO)
+    }
+
+    /// The same, with all that Windows says arriving `late`.
+    #[cfg(target_os = "linux")]
+    fn gateway_after(data: &[u8], late: Duration) -> Out {
+        let (wsl, mut from_win) = UnixStream::pair().unwrap();
+        let (mut to_wsl, win) = UnixStream::pair().unwrap();
+        {
+            let (mut up, mut down) = (from_win.try_clone().unwrap(), to_wsl.try_clone().unwrap());
+            std::thread::spawn(move || (io::copy(&mut up, &mut down), down.shutdown(Shutdown::Write)));
+            let (said, hears) = std::sync::mpsc::channel::<(Instant, Vec<u8>)>();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 65536];
+                while let Ok(n @ 1..) = to_wsl.read(&mut buf) {
+                    said.send((Instant::now() + late, buf[..n].to_vec())).unwrap();
+                }
+            });
+            std::thread::spawn(move || {
+                for (at, data) in hears {
+                    std::thread::sleep(at.saturating_duration_since(Instant::now()));
+                    from_win.write_all(&data).unwrap();
+                }
+                from_win.shutdown(Shutdown::Write)
+            });
+        }
         let wsl_out: Out = Arc::new(Mutex::new(wsl.try_clone().unwrap()));
         let win_out: Out = Arc::new(Mutex::new(win.try_clone().unwrap()));
         std::thread::spawn(move || listen_side(wsl, &wsl_out));
@@ -1849,7 +1889,64 @@ mod tests {
         std::thread::spawn(move || dial_side_with_host(win, &o, |_| true, |_, _| {}, move |p| up.send(p).unwrap()));
         send(&win_out, LISTEN_HOST, 0, data).unwrap();
         assert_ne!(is_up.recv_timeout(Duration::from_secs(10)).unwrap(), 0, "no gateway");
+        if data.len() > WSL_HOST_ADDR.len() {
+            let ours = |l: &str| l.split_whitespace().next().and_then(|n| n.parse().ok()).is_some_and(|n| held::QUEUES.contains(&n));
+            match std::fs::read_to_string("/proc/net/netfilter/nfnetlink_queue") {
+                Ok(queues) => assert!(queues.lines().any(ours), "connections are not held: {queues}"),
+                // Only the system's root may read it; the closed ports say it too.
+                Err(e) => skip(&format!("the queues in use: {e}")),
+            }
+        }
         win_out
+    }
+
+    /// `s` sends `text`, and gets it back from [`echo`].
+    #[cfg(target_os = "linux")]
+    fn talk(mut s: TcpStream, text: &str) {
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        s.write_all(text.as_bytes()).unwrap();
+        s.shutdown(Shutdown::Write).unwrap();
+        let mut got = String::new();
+        s.read_to_string(&mut got).unwrap();
+        assert_eq!(got, format!("hi {text}"));
+    }
+
+    /// The host takes longer than the client waits to send its packet again
+    /// (1 s, then 2 more): the copies take each other's place, and neither
+    /// makes a second connection nor resets the first.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_slow_answer_makes_one_connection_for_each_client() {
+        if !in_own_network("hostrelay::tests::a_slow_answer_makes_one_connection_for_each_client") {
+            return;
+        }
+        let connect = |port: u16| TcpStream::connect_timeout(&(WSL_HOST_ADDR, port).into(), Duration::from_secs(20));
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = server.local_addr().unwrap().port();
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let taken = echo(server);
+        // Just before a client's second packet, just after it, and after the third.
+        for (n, late) in [950, 1050, 3300].into_iter().enumerate() {
+            let _out = gateway_after(&listen_host(), Duration::from_millis(late));
+            let clients: Vec<_> = (0..20u32)
+                .map(|i| {
+                    std::thread::spawn(move || {
+                        let began = Instant::now();
+                        if i % 2 == 0 {
+                            talk(connect(open).unwrap(), &i.to_string());
+                        } else {
+                            let e = connect(closed).expect_err("a closed port looked open");
+                            assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused, "{e}");
+                        }
+                        assert!(began.elapsed() >= Duration::from_millis(late), "it didn't wait for the answer");
+                    })
+                })
+                .collect();
+            for c in clients {
+                c.join().unwrap();
+            }
+            assert_eq!(taken.load(Ordering::SeqCst), 10 * (n as u32 + 1), "after {late} ms: one connection for each client");
+        }
     }
 
     #[test]
@@ -1870,12 +1967,7 @@ mod tests {
                 std::thread::spawn(move || {
                     let e = connect(closed).expect_err("a closed port looked open");
                     assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused, "{e}");
-                    let mut s = connect(open).unwrap();
-                    s.write_all(i.to_string().as_bytes()).unwrap();
-                    s.shutdown(Shutdown::Write).unwrap();
-                    let mut got = String::new();
-                    s.read_to_string(&mut got).unwrap();
-                    assert_eq!(got, format!("hi {i}"));
+                    talk(connect(open).unwrap(), &i.to_string());
                 })
             })
             .collect();
@@ -1885,6 +1977,7 @@ mod tests {
         assert_eq!(taken.load(Ordering::SeqCst), 40, "one connection to the service for each client");
         drop(out);
 
+        // With the first still there, as while one relay replaces another.
         // A Windows end from before this one doesn't answer: taken at once, as then.
         let _old = gateway(&WSL_HOST_ADDR);
         connect(closed).expect("without answers every port is let in");
@@ -1924,7 +2017,16 @@ mod tests {
         let servers = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
         let ports = servers.each_ref().map(|s| s.local_addr().unwrap().port());
         let taken = servers.map(echo);
-        let count = || taken.iter().map(|t| t.load(Ordering::SeqCst)).sum::<u32>();
+        // All of them, however long that takes, and then none too many.
+        let settles_at = |want: u32, what: &str| {
+            let count = || taken.iter().map(|t| t.load(Ordering::SeqCst)).sum::<u32>();
+            let end = Instant::now() + Duration::from_secs(20);
+            while count() < want && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(count(), want, "{what}");
+        };
         let _out = gateway(&listen_host());
 
         let from = |source: u16, port: u16| {
@@ -1946,8 +2048,7 @@ mod tests {
             }
         };
         let pairs: Vec<_> = (0..5).map(|i| ports.map(|p| from(20_000 + i, p))).collect();
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(count(), 10, "two from one source port");
+        settles_at(10, "two from one source port");
         drop(pairs);
 
         for i in 0..40 {
@@ -1956,8 +2057,7 @@ mod tests {
             // SAFETY: a valid option on an open socket; its close then resets.
             unsafe { libc::setsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, (&raw const l).cast(), std::mem::size_of_val(&l) as _) };
         }
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(count(), 50, "reset at once");
+        settles_at(50, "reset at once");
     }
 
     /// From a container's network, over a bridge: the refusal has to come from
