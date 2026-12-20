@@ -303,7 +303,7 @@ mod tests {
         m.attr_be32(NFQA_MARK, 19).attr_be32(NFQA_IFINDEX_INDEV, 3).attr(NFQA_PAYLOAD, b"packet");
         let one = m.finish(0).to_vec();
         let want = QueuedPacket { id: 42, mark: 19, indev: 3, payload: b"packet".to_vec() };
-        assert_eq!(queued_packets(&one), [want.clone()]);
+        assert_eq!(queued_packets(&one), std::slice::from_ref(&want));
         assert_eq!(queued_packets(&[one.clone(), one.clone()].concat()), [want.clone(), want]);
         assert!(queued_packets(&one[..one.len() - 8]).is_empty(), "cut short");
 

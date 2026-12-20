@@ -12,7 +12,6 @@ use super::sys;
 
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
-const NLM_F_REQUEST: u16 = 0x1;
 const NLM_F_ACK: u16 = 0x4;
 const NLM_F_EXCL: u16 = 0x200;
 const NLM_F_CREATE: u16 = 0x400;
@@ -3388,7 +3387,7 @@ mod tests {
         assert_eq!(u16::from_ne_bytes([req.buf[4], req.buf[5]]), (libc::NFNL_SUBSYS_CTNETLINK as u16) << 8 | IPCTNL_MSG_CT_GET);
         // Msg::new adds NLM_F_REQUEST to any flag set.
         // An exact lookup with its acknowledgement: a dump's tuple filter is not honoured, so a dump answers with every entry.
-        assert_eq!((req.buf[16], u16::from_ne_bytes([req.buf[6], req.buf[7]])), (libc::NFPROTO_IPV4 as u8, NLM_F_ACK | NLM_F_REQUEST));
+        assert_eq!((req.buf[16], u16::from_ne_bytes([req.buf[6], req.buf[7]])), (libc::NFPROTO_IPV4 as u8, NLM_F_ACK | libc::NLM_F_REQUEST as u16));
         assert_eq!(u16::from_ne_bytes([req.buf[6], req.buf[7]]) & NLM_F_DUMP, 0);
         let list = |d: &[u8]| attrs(d).into_iter().map(|(t, v)| (t, v.to_vec())).collect::<Vec<_>>();
         let tuple = get(&attrs(&req.buf[20..]), CTA_TUPLE_REPLY);
