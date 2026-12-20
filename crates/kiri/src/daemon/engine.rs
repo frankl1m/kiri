@@ -1614,6 +1614,47 @@ pub struct Container {
 }
 
 impl Container {
+    /// A container that has not run: callers set only what differs.
+    fn new(link: LinkId, id: String, name: String, layers: Vec<String>, log: super::logfile::Log, spec: Spec) -> Self {
+        Container {
+            lifecycle: Arc::new(Mutex::new(0)),
+            names_sync: Arc::default(),
+            start_gate: Arc::default(),
+            link,
+            id,
+            name,
+            spec,
+            layers,
+            created: SystemTime::now(),
+            status: Status::Created,
+            started: None,
+            finished: None,
+            exit_code: 0,
+            oom_killed: false,
+            vm_stopped: false,
+            stopped_by_user: false,
+            restart_count: 0,
+            restart_pending: false,
+            exits: 0,
+            size: None,
+            ip: None,
+            pid: 0,
+            forwards: None,
+            live: false,
+            early_input: Vec::new(),
+            early_close: false,
+            start_owed: false,
+            paused: false,
+            extra_ips: Vec::new(),
+            first_if: None,
+            extra_ifs: Vec::new(),
+            ip6: None,
+            extra_ip6s: Vec::new(),
+            log: Arc::new(Mutex::new(log)),
+            attached: Vec::new(),
+        }
+    }
+
     /// Begins a start: a new gate (see `StartGate`), shut. Under the engine
     /// lock, with the container's lifecycle lock held, which serialises the
     /// starts of one container: the old gate is open by then, its start's
@@ -5011,14 +5052,9 @@ impl Engine {
             let mut st = self.lock();
             for s in saved {
                 let was_running = s.status == Status::Running;
+                let log = super::logfile::Log::new(super::logfile::dir(self.store.root(), &s.id), &s.spec.log_config);
+                // A field added to `Saved` must be set here too: `new` gives it a fresh container's value.
                 let mut c = Container {
-                    lifecycle: Arc::new(Mutex::new(0)),
-                    names_sync: Arc::default(),
-                    start_gate: Arc::default(),
-                    link: LinkId::AGENT,
-                    id: s.id.clone(),
-                    name: s.name,
-                    layers: s.layers,
                     created: from_ns(s.created_ns),
                     status: if was_running { Status::Exited } else { s.status },
                     started: s.started_ns.map(from_ns),
@@ -5028,25 +5064,7 @@ impl Engine {
                     vm_stopped: was_running || s.vm_stopped,
                     stopped_by_user: s.stopped_by_user,
                     restart_count: s.restart_count,
-                    restart_pending: false,
-                    exits: 0,
-                    size: None,
-                ip: None,
-                pid: 0,
-                forwards: None,
-                live: false,
-                early_input: Vec::new(),
-                early_close: false,
-                start_owed: false,
-                paused: false,
-                extra_ips: Vec::new(),
-                first_if: None,
-                extra_ifs: Vec::new(),
-                ip6: None,
-                extra_ip6s: Vec::new(),
-                    log: Arc::new(Mutex::new(super::logfile::Log::new(super::logfile::dir(self.store.root(), &s.id), &s.spec.log_config))),
-                    attached: Vec::new(),
-                    spec: s.spec,
+                    ..Container::new(LinkId::AGENT, s.id.clone(), s.name, s.layers, log, s.spec)
                 };
                 if let Some(mut health) = s.health {
                     // Its monitor stopped with the daemon; Docker reports that as unhealthy.
@@ -6790,46 +6808,9 @@ impl Engine {
         } else {
             super::selinux::reserve_container_labels(&spec.process_label, &spec.mount_label);
         }
-        st.containers.insert(
-            id.clone(),
-            Container {
-                lifecycle: Arc::new(Mutex::new(0)),
-                names_sync: Arc::default(),
-                start_gate: Arc::default(),
-                link: LinkId::AGENT,
-                id: id.clone(),
-                name,
-                layers: image.layers.iter().rev().map(|l| l.digest.clone()).collect(),
-                spec,
-                created: SystemTime::now(),
-                status: Status::Created,
-                started: None,
-                finished: None,
-                exit_code: 0,
-                oom_killed: false,
-                vm_stopped: false,
-                stopped_by_user: false,
-                restart_count: 0,
-                restart_pending: false,
-                exits: 0,
-                size: None,
-                ip: None,
-                pid: 0,
-                forwards: None,
-                live: false,
-                early_input: Vec::new(),
-                early_close: false,
-                start_owed: false,
-                paused: false,
-                extra_ips: Vec::new(),
-                first_if: None,
-                extra_ifs: Vec::new(),
-                ip6: None,
-                extra_ip6s: Vec::new(),
-                log: Arc::new(Mutex::new(super::logfile::Log::new(log_dir, &log_config))),
-                attached: Vec::new(),
-            },
-        );
+        let layers = image.layers.iter().rev().map(|l| l.digest.clone()).collect();
+        let log = super::logfile::Log::new(log_dir, &log_config);
+        st.containers.insert(id.clone(), Container::new(LinkId::AGENT, id.clone(), name, layers, log, spec));
         drop(st);
         if persist {
             self.save();
@@ -6904,47 +6885,8 @@ impl Engine {
             super::selinux::reserve_container_labels(&spec.process_label, &spec.mount_label);
         }
         let log_dir = super::logfile::dir(self.store.root(), id);
-        let log = Arc::new(Mutex::new(super::logfile::Log::new(log_dir, &super::logfile::LogConfig { kind: "none".into(), ..Default::default() })));
-        st.containers.insert(
-            id.to_owned(),
-            Container {
-                lifecycle: Arc::new(Mutex::new(0)),
-                names_sync: Arc::default(),
-                start_gate: Arc::default(),
-                link,
-                id: id.to_owned(),
-                name: format!("{OWNED_KEY}{id}"),
-                layers,
-                spec,
-                created: SystemTime::now(),
-                status: Status::Created,
-                started: None,
-                finished: None,
-                exit_code: 0,
-                oom_killed: false,
-                vm_stopped: false,
-                stopped_by_user: false,
-                restart_count: 0,
-                restart_pending: false,
-                exits: 0,
-                size: None,
-                ip: None,
-                pid: 0,
-                forwards: None,
-                live: false,
-                early_input: Vec::new(),
-                early_close: false,
-                start_owed: false,
-                paused: false,
-                extra_ips: Vec::new(),
-                first_if: None,
-                extra_ifs: Vec::new(),
-                ip6: None,
-                extra_ip6s: Vec::new(),
-                log,
-                attached: Vec::new(),
-            },
-        );
+        let log = super::logfile::Log::new(log_dir, &super::logfile::LogConfig { kind: "none".into(), ..Default::default() });
+        st.containers.insert(id.to_owned(), Container::new(link, id.to_owned(), format!("{OWNED_KEY}{id}"), layers, log, spec));
         self.owned.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned());
         Ok(())
     }
@@ -6967,49 +6909,18 @@ impl Engine {
         }
         let mut st = self.lock();
         let log_dir = super::logfile::dir(self.store.root(), id);
-        let log = Arc::new(Mutex::new(super::logfile::Log::new(
-            log_dir,
-            &super::logfile::LogConfig { kind: "none".into(), ..Default::default() },
-        )));
+        let log = super::logfile::Log::new(log_dir, &super::logfile::LogConfig { kind: "none".into(), ..Default::default() });
         let now = SystemTime::now();
         st.containers.insert(
             id.to_owned(),
             Container {
-                lifecycle: Arc::new(Mutex::new(0)),
-                names_sync: Arc::default(),
-                start_gate: Arc::default(),
-                link,
-                id: id.to_owned(),
-                name: format!("{OWNED_KEY}{id}"),
-                layers,
-                spec,
                 created: now,
                 status: if running { Status::Running } else { Status::Created },
                 started: running.then_some(now),
-                finished: None,
-                exit_code: 0,
-                oom_killed: false,
-                vm_stopped: false,
-                stopped_by_user: false,
-                restart_count: 0,
-                restart_pending: false,
-                exits: 0,
-                size: None,
-                ip: None,
                 pid,
-                forwards: None,
                 live: running,
-                early_input: Vec::new(),
-                early_close: false,
-                start_owed: false,
                 paused,
-                extra_ips: Vec::new(),
-                first_if: None,
-                extra_ifs: Vec::new(),
-                ip6: None,
-                extra_ip6s: Vec::new(),
-                log,
-                attached: Vec::new(),
+                ..Container::new(link, id.to_owned(), format!("{OWNED_KEY}{id}"), layers, log, spec)
             },
         );
         self.owned.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned());
@@ -16034,48 +15945,13 @@ mod layer_gc_tests {
             "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
         }))
         .unwrap();
+        let log = super::super::logfile::Log::new(super::super::logfile::dir(engine.store.root(), id), &Default::default());
         let mut st = engine.lock();
         st.containers.insert(
             id.into(),
             Container {
-                lifecycle: Arc::new(Mutex::new(0)),
-                names_sync: Arc::default(),
-                start_gate: Arc::default(),
-                link: LinkId::AGENT,
-                id: id.into(),
-                name: format!("c-{id}"),
-                layers,
-                spec,
-                created: SystemTime::now(),
                 status,
-                started: None,
-                finished: None,
-                exit_code: 0,
-                oom_killed: false,
-                vm_stopped: false,
-                stopped_by_user: false,
-                restart_count: 0,
-                restart_pending: false,
-                exits: 0,
-                size: None,
-                ip: None,
-                pid: 0,
-                forwards: None,
-                live: false,
-                early_input: Vec::new(),
-                early_close: false,
-                start_owed: false,
-                paused: false,
-                extra_ips: Vec::new(),
-                first_if: None,
-                extra_ifs: Vec::new(),
-                ip6: None,
-                extra_ip6s: Vec::new(),
-                log: Arc::new(Mutex::new(super::super::logfile::Log::new(
-                    super::super::logfile::dir(engine.store.root(), id),
-                    &Default::default(),
-                ))),
-                attached: Vec::new(),
+                ..Container::new(LinkId::AGENT, id.into(), format!("c-{id}"), layers, log, spec)
             },
         );
     }
@@ -17542,45 +17418,14 @@ mod exit_forwards_tests {
             assert_eq!(super::k8s_timer_slack_opt(&app.name, &app.spec), None);
             assert_eq!(super::k8s_rootfs_rshared_opt(&app.name, &app.spec), None);
 
+            let k8s_id = "k8s00000000000000000000000000000";
+            let log = super::super::logfile::Log::new(super::super::logfile::dir(engine.store.root(), k8s_id), &app.spec.log_config);
             let mut k8s = Container {
-                lifecycle: Arc::new(Mutex::new(0)),
-                names_sync: Arc::default(),
-                start_gate: Arc::default(),
-                link: LinkId::AGENT,
-                id: "k8s00000000000000000000000000000".into(),
-                name: "kiri-k8s".into(),
-                layers: Vec::new(),
-                spec: app.spec.clone(),
-                created: SystemTime::now(),
                 status: Status::Running,
                 started: Some(SystemTime::now()),
-                finished: None,
-                exit_code: 0,
-                oom_killed: false,
-                vm_stopped: false,
-                stopped_by_user: false,
-                restart_count: 0,
-                restart_pending: false,
-                exits: 0,
-                size: None,
-                ip: None,
                 pid: 42,
-                forwards: None,
-                paused: false,
-                extra_ips: Vec::new(),
-                first_if: None,
-                extra_ifs: Vec::new(),
-                ip6: None,
-                extra_ip6s: Vec::new(),
                 live: true,
-                early_input: Vec::new(),
-                early_close: false,
-                start_owed: false,
-                log: Arc::new(Mutex::new(super::super::logfile::Log::new(
-                    super::super::logfile::dir(engine.store.root(), "k8s00000000000000000000000000000"),
-                    &app.spec.log_config,
-                ))),
-                attached: Vec::new(),
+                ..Container::new(LinkId::AGENT, k8s_id.into(), "kiri-k8s".into(), Vec::new(), log, app.spec.clone())
             };
             k8s.spec.privileged = true;
             k8s.spec.labels = serde_json::json!({"dev.kiri.k8s": "1"});
