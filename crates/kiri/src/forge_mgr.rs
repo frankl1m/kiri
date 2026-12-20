@@ -300,7 +300,7 @@ fn probe_binary_uncached(path: &Path) -> Option<ForgeBinary> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     crate::fdclean::close_extra_fds(&mut cmd);
-    let out = cmd.output().ok()?;
+    let out = crate::tools::once_written(|| cmd.output()).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -1852,6 +1852,22 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    /// Any child started while the binary is written has it open for a moment.
+    #[test]
+    fn a_forge_just_written_is_found_though_its_file_is_busy() {
+        let tmp = std::env::temp_dir().join(format!("kiri-forge-busy-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        let bin = write_mock_forge(&tmp, "f", "0.2.0");
+        let open = fs::OpenOptions::new().append(true).open(&bin).unwrap();
+        let child = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(open);
+        });
+        assert_eq!(probe_binary_uncached(&bin).map(|b| b.version).as_deref(), Some("0.2.0"));
+        child.join().unwrap();
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
