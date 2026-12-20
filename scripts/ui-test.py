@@ -358,7 +358,8 @@ def run(test, os_name=None):
                      '<script>addEventListener("message", (e) => { const p = document.createElement("pre"); p.id = "results"; p.textContent = e.data; document.body.append(p); });</script></body>')
         load = fr.name
     try:
-        dom = subprocess.run([CHROME, "--headless=new", "--disable-gpu", "--virtual-time-budget=3000", "--window-size=1400,1000", "--dump-dom", f"file://{load}"],
+        # Motion on whatever this computer's own setting is: some tests check the animations.
+        dom = subprocess.run([CHROME, "--headless=new", "--disable-gpu", "--force-prefers-no-reduced-motion", "--virtual-time-budget=3000", "--window-size=1400,1000", "--dump-dom", f"file://{load}"],
                              capture_output=True, text=True, timeout=120).stdout
     finally:
         os.unlink(f.name)
