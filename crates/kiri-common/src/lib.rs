@@ -3,6 +3,7 @@
 
 pub mod b64;
 pub mod cgroup;
+pub mod dial;
 pub mod frame;
 #[cfg(unix)]
 pub mod held;

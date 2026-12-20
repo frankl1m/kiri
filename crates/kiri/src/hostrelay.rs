@@ -1112,13 +1112,13 @@ fn dial(port: u16) -> io::Result<TcpStream> {
     let wait = Duration::from_secs(5);
     let (tx, v4) = std::sync::mpsc::channel();
     std::thread::Builder::new().spawn(move || {
-        let _ = tx.send(TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), wait));
+        let _ = tx.send(kiri_common::dial::connect_timeout(&([127, 0, 0, 1], port).into(), wait));
     })?;
     let first = v4.recv_timeout(V4_FIRST);
     if let Ok(Ok(s)) = first {
         return Ok(s);
     }
-    match TcpStream::connect_timeout(&(std::net::Ipv6Addr::LOCALHOST, port).into(), wait) {
+    match kiri_common::dial::connect_timeout(&(std::net::Ipv6Addr::LOCALHOST, port).into(), wait) {
         // 127.0.0.1 may have answered meanwhile: it goes first.
         Ok(s) => Ok(v4.try_recv().ok().and_then(Result::ok).unwrap_or(s)),
         // What 127.0.0.1 said, or will say.
