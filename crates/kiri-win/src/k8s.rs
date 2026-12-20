@@ -580,8 +580,9 @@ fn logs_inner(ns: String, pod: String, container: String, previous: bool, since_
             }
         }
         // Ended by itself: its pid may be another process's soon.
+        let mut pid = LOGS_PID.lock().unwrap_or_else(|e| e.into_inner());
         if LOGS.is(generation) {
-            LOGS_PID.lock().unwrap_or_else(|e| e.into_inner()).take();
+            pid.take();
         }
     });
 }
@@ -763,6 +764,70 @@ mod tests {
         let e = super::start(&|_| {}).unwrap_err().to_string();
         assert_eq!(String::from_utf8_lossy(&delete.lock().unwrap()), "", "the node is not made again");
         assert!(e.contains(&super::config_path().unwrap().display().to_string()), "{e}");
+    }
+
+    /// An engine on a pipe of this process: each request with its connection.
+    #[cfg(windows)]
+    fn engine() -> std::sync::mpsc::Receiver<(String, crate::pipe::Pipe)> {
+        use crate::pipe::Pipe;
+        let name = format!(r"\\.\pipe\kiri-test-k8s-{}", std::process::id());
+        crate::client::set_pipe(&name);
+        let mut next = Pipe::create(&name, true).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || loop {
+            next.connect().unwrap();
+            let c = std::mem::replace(&mut next, Pipe::create(&name, false).unwrap());
+            let (mut req, mut b) = (Vec::new(), [0u8; 4096]);
+            loop {
+                let n = c.read(&mut b).unwrap();
+                req.extend_from_slice(&b[..n]);
+                let text = String::from_utf8_lossy(&req).into_owned();
+                let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                let len = head.lines().find_map(|l| l.strip_prefix("Content-Length: ")).map_or(0, |l| l.parse().unwrap());
+                if body.len() >= len {
+                    let _ = tx.send((text, c));
+                    break;
+                }
+            }
+        });
+        rx
+    }
+
+    /// Asks for a pod's log and answers up to the start of its exec.
+    #[cfg(windows)]
+    fn opening(engine: &std::sync::mpsc::Receiver<(String, crate::pipe::Pipe)>) -> crate::pipe::Pipe {
+        let wait = std::time::Duration::from_secs(10);
+        super::logs("default".into(), "web-0".into(), "nginx".into(), false);
+        let (req, c) = engine.recv_timeout(wait).unwrap();
+        assert!(req.starts_with("POST /containers/kiri-k8s/exec ") && req.contains("kubectl logs"), "{req}");
+        c.write(b"HTTP/1.1 201 Created\r\nContent-Length: 10\r\n\r\n{\"Id\":\"x\"}").unwrap();
+        let (req, c) = engine.recv_timeout(wait).unwrap();
+        assert!(req.starts_with("POST /exec/x/start "), "{req}");
+        c
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_pod_log_that_ended_leaves_the_next_ones_process() {
+        if !alone("a_pod_log_that_ended_leaves_the_next_ones_process", &std::env::temp_dir()) {
+            return;
+        }
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(300));
+        let engine = engine();
+        let c = opening(&engine);
+        c.write(b"HTTP/1.1 101 UPGRADED\r\n\r\n43\r\n").unwrap();
+        pause();
+        let mut pid = super::LOGS_PID.lock().unwrap();
+        assert_eq!(*pid, Some(43));
+        // It ends while the next log is taking its place.
+        c.flush();
+        drop(c);
+        pause();
+        super::LOGS.stop();
+        *pid = Some(44);
+        drop(pid);
+        pause();
+        assert_eq!(*super::LOGS_PID.lock().unwrap(), Some(44));
     }
 
     #[test]
