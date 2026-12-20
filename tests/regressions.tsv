@@ -918,3 +918,16 @@ crates/kiri-init/src/linux/icmp_relay.rs::parses_ipv4_icmp_echo_and_rejects_non_
 crates/kiri-init/src/linux/icmp_relay.rs::encodes_and_decodes_icmp_relay_frame_and_nfq_messages	#1413	Guest ICMP egress NFQUEUE packet/verdict encoding and vsock framing round-trip
 crates/kiri-init/src/linux/icmp_relay.rs::icmp_egress_dst_policy_blocks_local_and_host_addr	#1413	Guest ICMP egress must refuse loopback, link-local, multicast, unspecified, and host.docker.internal targets
 crates/kiri-init/src/linux/icmp_relay.rs::bridge_source_validation_rejects_spoofed_ips_and_mismatched_macs	#1413	Guest ICMP egress must validate container source IP against ingress bridge subnet and ARP MAC before relaying
+crates/kiri/src/ui/detail_shared.rs::cpu_is_a_share_of_every_cpu	#1508	the Windows app showed a container's CPU per core although the page says it is of all the CPUs, so it could read 400%
+crates/kiri-win/src/engine.rs::plugin_ids_are_the_ones_the_engine_takes	#1508	the Windows app refused a plugin whose id starts with a digit, which the engine accepts
+crates/kiri/src/client.rs::a_line_break_in_a_path_is_refused	#1508	only one of the two clients refused a line break in a request path
+crates/kiri/src/ui/detail.rs::switching_fast_leaves_no_stream_open	#1508	switching containers fast in the Mac and Linux window left a log or stats stream open
+crates/kiri/src/ui/live.rs::a_stream_replaced_while_it_opened_never_takes_the_place_of_the_new_one	#1508	a stream that opened after it had been replaced took the place of the new one's handle, so the new one could not be closed
+crates/kiri/src/ui/detail.rs::the_error_of_a_log_that_was_left_is_not_shown	#1508	the error of a container's log that the page had left was shown over the next one
+crates/kiri/src/k8s.rs::a_start_with_settings_that_cannot_be_read_leaves_the_node	#1508	starting Kubernetes with a k8s.json that can't be read deleted the stopped node and made it again with the default settings
+crates/kiri-win/src/k8s.rs::a_start_with_settings_that_cannot_be_read_leaves_the_node	#1508	starting Kubernetes from the Windows app with a k8s.json that can't be read deleted the stopped node and made it again with the default settings
+crates/kiri-win/src/k8s.rs::a_pod_log_that_ended_leaves_the_next_ones_process	#1508	on Windows a pod log that ended made the app lose track of the next one's kubectl
+crates/kiri-win/src/k8s.rs::leaving_a_pod_log_while_it_opens_ends_its_kubectl	#1508	on Windows leaving a pod log while it opened left kubectl logs running in the node
+crates/kiri/src/ui/podlog.rs::a_log_that_was_left_has_its_process_killed_once	#1508	a pod log that was left could keep its kubectl running in the node, or have it killed twice
+crates/kiri-vmm/src/pipe.rs::both_ends_close_on_exec_and_only_a_wake_pipe_never_blocks	#1508	kiri-vmm's wake pipes were inherited by every program the app started
+crates/kiri-init/src/linux/looptest.rs::a_child_that_holds_a_file_for_a_moment_does_not_fail_the_unmount	#1508	a loop mount test failed with EBUSY when another test started a child at the same moment
