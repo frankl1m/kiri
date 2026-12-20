@@ -23,7 +23,7 @@ use crate::pipe::Pipe;
 mod http;
 #[cfg_attr(not(windows), allow(unused_imports))]
 pub use http::{Response, kiri_version};
-use http::{answer, chunk, head, refused, stream_body};
+use http::{answer, chunk, head, line_safe, refused, stream_body};
 
 /// What an answer that isn't HTTP is called.
 const NO_STATUS: &str = "Kiri is not answering";
@@ -151,15 +151,6 @@ impl Write for Conn {
 }
 
 /// One request; the whole body is read, chunked or not.
-/// A value for the request line must not carry a line break, or it would
-/// inject headers or a second request.
-fn line_safe(v: &str) -> io::Result<()> {
-    if v.contains(['\r', '\n']) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "request contains a line break"));
-    }
-    Ok(())
-}
-
 pub fn request(method: &str, path: &str, body: Option<&Value>) -> io::Result<Response> {
     request_with(method, path, body, false)
 }

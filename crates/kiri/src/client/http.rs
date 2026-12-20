@@ -37,6 +37,15 @@ impl Response {
     }
 }
 
+/// A value for the request line or a header must not carry a line break, or
+/// it would inject headers or a second request.
+pub fn line_safe(v: &str) -> io::Result<()> {
+    if v.contains(['\r', '\n']) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "request contains a line break"));
+    }
+    Ok(())
+}
+
 /// The status line and the headers that matter here: the status, the body's
 /// length, and whether it is chunked.
 pub fn head(r: &mut impl BufRead) -> io::Result<(u16, Option<usize>, bool)> {

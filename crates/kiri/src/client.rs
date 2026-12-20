@@ -27,7 +27,7 @@ mod http;
 pub use http::{Response, kiri_version};
 #[cfg(unix)]
 use http::chunk;
-use http::refused;
+use http::{line_safe, refused};
 #[cfg(unix)]
 pub(crate) use http::head;
 pub(crate) use http::{answer, stream_body};
@@ -283,6 +283,7 @@ pub(crate) fn request_to(sock: &Path, method: &str, path: &str, body: Option<&Va
 
 #[cfg(unix)]
 fn send_to(sock: &Path, method: &str, path: &str, body: Option<&Value>, extra: &str) -> io::Result<Response> {
+    line_safe(path)?;
     let mut s = connect_to(sock, Some(Duration::from_secs(120)))?;
     let payload = body.map(Value::to_string).unwrap_or_default();
     // The window's action this is part of, for the engine's log lines.
@@ -302,6 +303,7 @@ fn send(method: &str, path: &str, body: Option<&Value>, extra: &str) -> io::Resu
 
 #[cfg(windows)]
 fn send_to_pipe(name: &str, method: &str, path: &str, body: Option<&Value>, extra: &str) -> io::Result<Response> {
+    line_safe(path)?;
     let mut s = WinPipe::open(name)?;
     let payload = body.map(Value::to_string).unwrap_or_default();
     let op = op_header();
@@ -321,6 +323,8 @@ fn send_to_pipe(name: &str, method: &str, path: &str, body: Option<&Value>, extr
 /// refused the request), its answer is returned, which says why.
 #[cfg(unix)]
 pub fn post_stream(path: &str, content_type: &str, write: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> io::Result<Response> {
+    line_safe(path)?;
+    line_safe(content_type)?;
     let s = connect(Some(Duration::from_secs(300)))?;
     let op = op_header();
     (&s).write_all(format!("POST {path} HTTP/1.1\r\nHost: kiri\r\nConnection: close\r\n{op}Content-Type: {content_type}\r\nTransfer-Encoding: chunked\r\n\r\n").as_bytes())?;
@@ -336,6 +340,8 @@ pub fn post_stream(path: &str, content_type: &str, write: impl FnOnce(&mut dyn W
 
 #[cfg(windows)]
 pub fn post_stream(path: &str, content_type: &str, write: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> io::Result<Response> {
+    line_safe(path)?;
+    line_safe(content_type)?;
     let mut s = WinPipe::open(&pipe())?;
     let op = op_header();
     let req = format!(
@@ -480,8 +486,9 @@ pub fn post_lines_unbounded(path: &str, on_line: impl FnMut(Value)) -> io::Resul
 
 #[cfg(unix)]
 fn post_lines_inner(path: &str, auth: Option<&str>, timeout: Option<Duration>, opened: impl FnOnce(&UnixStream), on_line: impl FnMut(Value)) -> io::Result<u16> {
-    if auth.is_some_and(|a| a.contains(['\r', '\n'])) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "header contains a line break"));
+    line_safe(path)?;
+    if let Some(a) = auth {
+        line_safe(a)?;
     }
     let auth = auth.map(|a| format!("X-Registry-Auth: {a}\r\n")).unwrap_or_default();
     let mut s = connect(timeout)?;
@@ -497,6 +504,7 @@ fn post_lines_inner(path: &str, auth: Option<&str>, timeout: Option<Duration>, o
 /// `on_line` as one value if it is JSON.
 #[cfg(unix)]
 pub fn post_json_lines(path: &str, body: &Value, on_line: impl FnMut(Value)) -> io::Result<u16> {
+    line_safe(path)?;
     let mut s = connect(None)?;
     let payload = body.to_string();
     write!(s, "POST {path} HTTP/1.1\r\nHost: kiri\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}", payload.len())?;
@@ -512,6 +520,7 @@ pub fn events(on_event: impl FnMut(Value) -> bool) -> io::Result<()> {
 /// Streams newline-delimited JSON objects from a chunked GET route on Kiri's socket.
 #[cfg(unix)]
 pub fn stream_json_lines(path: &str, on_event: impl FnMut(Value) -> bool) -> io::Result<()> {
+    line_safe(path)?;
     let mut s = connect(None)?;
     s.write_all(format!("GET {path} HTTP/1.1\r\nHost: kiri\r\nX-Kiri-Background: 1\r\n\r\n").as_bytes())?;
     let mut r = BufReader::new(s);
@@ -532,6 +541,7 @@ pub struct Stream {
 #[cfg(unix)]
 impl Stream {
     pub fn open(path: &str) -> io::Result<Stream> {
+        line_safe(path)?;
         let mut s = connect(None)?;
         s.write_all(format!("GET {path} HTTP/1.1\r\nHost: kiri\r\n\r\n").as_bytes())?;
         let mut reader = BufReader::new(s);
@@ -678,8 +688,9 @@ fn lite_cli() -> Option<PathBuf> {
 mod tests {
     #[cfg(unix)]
     use std::ffi::OsStr;
+    use std::io;
     #[cfg(unix)]
-    use std::io::{self, Read, Write};
+    use std::io::{Read, Write};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     #[cfg(unix)]
@@ -696,6 +707,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A path with a line break could carry headers of its own, or a second
+    /// request: it is refused before anything is sent, as on Windows.
+    #[test]
+    fn a_line_break_in_a_path_is_refused() {
+        let bad = "/containers/a\r\nX-Evil: 1/json";
+        let refused = |e: io::Error| assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
+        refused(super::request("GET", bad, None).err().unwrap());
+        refused(super::post_stream(bad, "application/x-tar", |_| Ok(())).err().unwrap());
+        refused(super::post_stream("/x", "text/plain\nX-Evil: 1", |_| Ok(())).err().unwrap());
+        #[cfg(unix)]
+        {
+            refused(super::post_lines_unbounded(bad, |_| {}).err().unwrap());
+            refused(super::post_json_lines(bad, &serde_json::json!({}), |_| {}).err().unwrap());
+            refused(super::stream_json_lines(bad, |_| false).err().unwrap());
+            refused(super::Stream::open(bad).err().unwrap());
+            refused(super::exec("a\nb", &["true"]).err().unwrap());
+        }
     }
 
     #[cfg(unix)]
