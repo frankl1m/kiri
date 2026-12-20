@@ -13366,9 +13366,10 @@ mod ps_port_filter_tests {
         live_client
             .write_all(format!("GET /v1.47/containers/{id}/logs?stdout=1&follow=1 HTTP/1.1\r\nHost: d\r\n\r\n").as_bytes())
             .unwrap();
-        let mut hdr = [0u8; 64];
-        let n = live_client.read(&mut hdr).unwrap();
-        assert!(std::str::from_utf8(&hdr[..n]).unwrap_or("").starts_with("HTTP/1.1 200 "));
+        // Exactly these bytes: one read may return less than the status line.
+        let mut status = [0u8; 13];
+        live_client.read_exact(&mut status).unwrap();
+        assert_eq!(&status, b"HTTP/1.1 200 ");
         // All MAX_FOLLOWERS slots are occupied again while live_client is connected.
         assert!(engine.logs(&id, true).is_err(), "cap must be full while HTTP follower is connected");
         // Hang up the client socket without writing any container log lines.
