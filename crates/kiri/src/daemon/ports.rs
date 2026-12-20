@@ -2523,7 +2523,6 @@ const MAX_ICMP_RECV_PER_TICK: usize = 32;
 const ICMP_FLOW_IDLE: Duration = Duration::from_secs(15);
 const MAX_ICMP_OUT_BUF: usize = 256 * 1024;
 const MAX_ICMP_IN_BUF: usize = 64 * 1024;
-const ICMP_FRAME_HDR_LEN: usize = 10;
 
 static ICMP_SESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -2642,32 +2641,6 @@ fn csum_replace_u16(old_csum: u16, old_val: u16, new_val: u16) -> u16 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     !(sum as u16)
-}
-
-fn encode_icmp_frame(ip_a: [u8; 4], ip_b: [u8; 4], ttl: u8, icmp: &[u8]) -> Option<Vec<u8>> {
-    let body_len = ICMP_FRAME_HDR_LEN.checked_add(icmp.len())?;
-    if !(kiri_proto::EGRESS_ICMP_MIN_FRAME..=kiri_proto::EGRESS_ICMP_MAX_FRAME).contains(&body_len) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(2 + body_len);
-    out.extend_from_slice(&(body_len as u16).to_be_bytes());
-    out.extend_from_slice(&ip_a);
-    out.extend_from_slice(&ip_b);
-    out.push(ttl);
-    out.push(0);
-    out.extend_from_slice(icmp);
-    Some(out)
-}
-
-fn decode_icmp_frame(body: &[u8]) -> Option<([u8; 4], [u8; 4], u8, &[u8])> {
-    if !(kiri_proto::EGRESS_ICMP_MIN_FRAME..=kiri_proto::EGRESS_ICMP_MAX_FRAME).contains(&body.len()) {
-        return None;
-    }
-    let ip_a = [body[0], body[1], body[2], body[3]];
-    let ip_b = [body[4], body[5], body[6], body[7]];
-    let ttl = body[8];
-    let icmp = &body[ICMP_FRAME_HDR_LEN..];
-    Some((ip_a, ip_b, ttl, icmp))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2895,7 +2868,7 @@ fn drain_icmp_in_frames(
         if in_buf.len() < 2 + frame_len {
             return true;
         }
-        if let Some((ip_a, ip_b, ttl, icmp)) = decode_icmp_frame(&in_buf[2..2 + frame_len]) {
+        if let Some((ip_a, ip_b, ttl, icmp)) = kiri_proto::decode_icmp_frame(&in_buf[2..2 + frame_len]) {
             on_frame(ip_a, ip_b, ttl, icmp);
         }
         in_buf.drain(..2 + frame_len);
@@ -3107,7 +3080,7 @@ fn egress_icmp_loop(stream: kiri_vmm::VsockStream) -> io::Result<()> {
                         peer_ip,
                         now,
                         cfg!(target_os = "macos"),
-                    ) && let Some(frame) = encode_icmp_frame(reply_src, guest_src, reply_ttl, &reply_icmp)
+                    ) && let Some(frame) = kiri_proto::encode_icmp_frame(reply_src, guest_src, reply_ttl, &reply_icmp)
                         && out_buf.len() + frame.len() <= MAX_ICMP_OUT_BUF
                     {
                         out_buf.extend_from_slice(&frame);
@@ -8043,7 +8016,7 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
 
         // 5. Incremental frame parsing processes >64 KiB valid burst without hitting MAX_ICMP_IN_BUF.
         let sample_icmp = [8u8; 64];
-        let one_frame = super::encode_icmp_frame([172, 18, 0, 2], [1, 1, 1, 1], 64, &sample_icmp).unwrap();
+        let one_frame = kiri_proto::encode_icmp_frame([172, 18, 0, 2], [1, 1, 1, 1], 64, &sample_icmp).unwrap();
         let mut burst = Vec::new();
         let count = 1200; // > 88 KiB > MAX_ICMP_IN_BUF (64 KiB)
         for _ in 0..count {
