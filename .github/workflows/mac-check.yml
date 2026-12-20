@@ -1,7 +1,11 @@
 name: Mac check
 on:
+  workflow_dispatch:
   push:
     branches: [prueba/mac-pruebas]
+concurrency:
+  group: mac-check
+  cancel-in-progress: false
 permissions:
   contents: read
 jobs:
