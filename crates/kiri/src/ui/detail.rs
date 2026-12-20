@@ -12,8 +12,13 @@ use std::time::UNIX_EPOCH;
 
 use serde_json::{Value, json};
 
-use super::{emit, notice};
+use super::{emit, lastlogs, notice};
 use crate::client;
+
+#[path = "detail_shared.rs"]
+mod shared;
+use shared::sample;
+pub use shared::{exec, inspect, last_logs};
 
 /// The one log stream the page shows, so opening another ends it. Each
 /// stream has a generation: one that has been replaced sends nothing more,
@@ -32,13 +37,6 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new().name(name.into()).spawn(f);
 }
 
-pub fn inspect(id: String) {
-    spawn("kiri-inspect", move || match client::get(&format!("/containers/{id}/json")) {
-        Ok(info) => emit(json!({"type": "inspect", "id": id, "info": info}).to_string()),
-        Err(e) => emit(notice("error", &e.to_string())),
-    });
-}
-
 /// Streams the container's output, the past first, then as it happens.
 /// Batches of a few milliseconds keep a chatty container from flooding the page.
 pub fn logs(id: String) {
@@ -46,17 +44,17 @@ pub fn logs(id: String) {
     let generation = LOGS_GEN.load(Ordering::SeqCst);
     spawn("kiri-logs", move || {
         let tty = client::get(&format!("/containers/{id}/json")).is_ok_and(|v| v["Config"]["Tty"] == true);
-        let mut stream = match client::Stream::open(&format!("/containers/{id}/logs?follow=1&stdout=1&stderr=1&tail={}", super::lastlogs::LIVE_TAIL)) {
+        let mut stream = match client::Stream::open(&format!("/containers/{id}/logs?follow=1&stdout=1&stderr=1&tail={}", lastlogs::LIVE_TAIL)) {
             Ok(s) => s,
             Err(e) => return emit(notice("error", &super::trf("Logs: {error}", &[("error", &e)]))),
         };
         if let Ok(closer) = stream.closer() {
             *LOGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(closer);
         }
-        let (tx, rx) = mpsc::sync_channel::<(bool, Vec<u8>)>(super::lastlogs::LIVE_CHAN_CAP);
+        let (tx, rx) = mpsc::sync_channel::<(bool, Vec<u8>)>(lastlogs::LIVE_CHAN_CAP);
         let flush_id = id.clone();
         spawn("kiri-logs-emit", move || {
-            super::lastlogs::run_paced_loop(
+            lastlogs::run_paced_loop(
                 rx,
                 || LOGS_GEN.load(Ordering::SeqCst) == generation,
                 |parts| emit(json!({"type": "logs", "id": flush_id, "parts": parts}).to_string()),
@@ -101,18 +99,6 @@ pub fn logs(id: String) {
     });
 }
 
-/// A stopped container's last lines (crates/kiri/src/ui/lastlogs.rs):
-/// `{type: "lastlogs", id, lines}`; no lines if the log can't be read.
-pub fn last_logs(id: String) {
-    spawn("kiri-lastlogs", move || {
-        let tty = client::get(&format!("/containers/{id}/json")).is_ok_and(|v| v["Config"]["Tty"] == true);
-        let lines = client::request("GET", &format!("/containers/{id}/logs?stdout=1&stderr=1&tail={}", super::lastlogs::KEEP), None)
-            .map(|r| super::lastlogs::lines(&r.body, tty, super::lastlogs::KEEP))
-            .unwrap_or_default();
-        emit(json!({"type": "lastlogs", "id": id, "lines": lines}).to_string());
-    });
-}
-
 pub fn stop_logs() {
     LOGS_GEN.fetch_add(1, Ordering::SeqCst);
     if let Some(s) = LOGS.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -150,71 +136,11 @@ pub fn stats(id: String) {
     });
 }
 
-fn sample(id: &str, s: &Value) -> Value {
-    let n = |v: &Value| v.as_f64().unwrap_or(0.0);
-    let cpu_delta = n(&s["cpu_stats"]["cpu_usage"]["total_usage"]) - n(&s["precpu_stats"]["cpu_usage"]["total_usage"]);
-    let sys_delta = n(&s["cpu_stats"]["system_cpu_usage"]) - n(&s["precpu_stats"]["system_cpu_usage"]);
-    let cpus = n(&s["cpu_stats"]["online_cpus"]).max(1.0);
-    let has_pre = s["precpu_stats"]["system_cpu_usage"].is_number();
-    // A share of all the CPUs the container can use (100% = every one busy),
-    // not docker's per-core figure, which reads 250% on a busy four-CPU engine.
-    let cpu = if has_pre && sys_delta > 0.0 && cpu_delta >= 0.0 { (cpu_delta / sys_delta * 100.0).min(100.0) } else { 0.0 };
-    let mem = n(&s["memory_stats"]["usage"]) - n(&s["memory_stats"]["stats"]["inactive_file"]);
-    let io = |op: &str| {
-        s["blkio_stats"]["io_service_bytes_recursive"].as_array().into_iter().flatten().filter(|e| e["op"] == op).map(|e| n(&e["value"])).sum::<f64>()
-    };
-    json!({
-        "type": "stats", "id": id, "first": !has_pre,
-        "cpu": (cpu * 1000.0).round() / 1000.0, "cpus": cpus,
-        "mem": mem.max(0.0), "limit": n(&s["memory_stats"]["limit"]),
-        "rx": n(&s["networks"]["eth0"]["rx_bytes"]), "tx": n(&s["networks"]["eth0"]["tx_bytes"]),
-        "read": io("read"), "write": io("write"),
-        "pids": n(&s["pids_stats"]["current"]),
-    })
-}
-
 pub fn stop_stats() {
     STATS_GEN.fetch_add(1, Ordering::SeqCst);
     if let Some(s) = STATS.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = s.shutdown(std::net::Shutdown::Both);
     }
-}
-
-/// Drains valid UTF-8 from `buf`, leaving any incomplete trailing multi-byte
-/// sequence (1–3 bytes) in `buf` for the next streamed chunk.
-fn drain_utf8_chunk(buf: &mut Vec<u8>) -> String {
-    let valid = match std::str::from_utf8(buf) {
-        Ok(_) => buf.len(),
-        Err(e) if e.error_len().is_none() => e.valid_up_to(),
-        Err(_) => buf.len(),
-    };
-    let text = String::from_utf8_lossy(&buf[..valid]).replace("\r\n", "\n");
-    buf.drain(..valid);
-    text
-}
-
-/// One command, as `sh -c`, streaming partial output for longer-running
-/// commands and finishing with its full output and exit code.
-pub fn exec(id: String, cmd: String) {
-    spawn("kiri-exec", move || {
-        let mut pending = Vec::new();
-        let mut last = std::time::Instant::now();
-        let res = client::exec_stream(&id, &["sh", "-c", &cmd], |chunk| {
-            pending.extend_from_slice(chunk);
-            if pending.len() >= 32 * 1024 || last.elapsed() >= std::time::Duration::from_millis(12) {
-                let text = drain_utf8_chunk(&mut pending);
-                if !text.is_empty() {
-                    emit(json!({"type": "exec-out", "id": id, "cmd": cmd, "chunk": text}).to_string());
-                }
-                last = std::time::Instant::now();
-            }
-        });
-        let event = match res {
-            Ok((code, output)) => json!({"type": "exec", "id": id, "cmd": cmd, "code": code, "output": output}),
-            Err(e) => json!({"type": "exec", "id": id, "cmd": cmd, "code": -1, "output": e.to_string()}),
-        };
-        emit(event.to_string());
-    });
 }
 
 /// A full interactive shell in a terminal window (Terminal.app on the Mac), through the docker CLI.
@@ -495,16 +421,5 @@ mod tests {
         assert!(super::host_path("web", "/etc/../../other").is_err());
         assert!(super::host_path("../web", "/").is_err());
         assert!(super::host_path("", "/").is_err());
-    }
-
-    #[test]
-    fn drain_utf8_chunk_preserves_split_multibyte_sequences_and_normalizes_crlf() {
-        // "─" is U+2500 (0xE2 0x94 0x80). Split after 2 of its 3 bytes.
-        let mut buf = b"hello\r\n\xe2\x94".to_vec();
-        assert_eq!(super::drain_utf8_chunk(&mut buf), "hello\n");
-        assert_eq!(buf, b"\xe2\x94");
-        buf.extend_from_slice(b"\x80world\r\n");
-        assert_eq!(super::drain_utf8_chunk(&mut buf), "─world\n");
-        assert!(buf.is_empty());
     }
 }

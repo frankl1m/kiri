@@ -14,6 +14,11 @@ use crate::engine::{emit, notice, trf};
 
 #[path = "../../kiri/src/ui/lastlogs.rs"]
 pub(crate) mod lastlogs;
+// What the page does the same on every system.
+#[path = "../../kiri/src/ui/detail_shared.rs"]
+mod shared;
+use shared::sample;
+pub use shared::{exec, inspect, last_logs};
 
 /// The one log stream and the one stats stream: what ends each, and a
 /// generation so a stream that was replaced says nothing more.
@@ -35,13 +40,6 @@ const PREVIEW_MAX: usize = 256 * 1024;
 
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new().name(name.into()).spawn(f);
-}
-
-pub fn inspect(id: String) {
-    spawn("kiri-inspect", move || match client::get(&format!("/containers/{id}/json")) {
-        Ok(info) => emit(json!({"type": "inspect", "id": id, "info": info}).to_string()),
-        Err(e) => emit(notice("error", &e.to_string())),
-    });
 }
 
 /// Follows a container's logs, batched so a busy one does not flood the page.
@@ -120,18 +118,6 @@ fn logs_since(id: String, since: Option<u64>) {
                 return;
             }
         }
-    });
-}
-
-/// A stopped container's last lines, as on the Mac (the shared
-/// crates/kiri/src/ui/lastlogs.rs): `{type: "lastlogs", id, lines}`.
-pub fn last_logs(id: String) {
-    spawn("kiri-lastlogs", move || {
-        let tty = client::get(&format!("/containers/{id}/json")).is_ok_and(|v| v["Config"]["Tty"] == true);
-        let lines = client::request("GET", &format!("/containers/{id}/logs?stdout=1&stderr=1&tail={}", lastlogs::KEEP), None)
-            .map(|r| lastlogs::lines(&r.body, tty, lastlogs::KEEP))
-            .unwrap_or_default();
-        emit(json!({"type": "lastlogs", "id": id, "lines": lines}).to_string());
     });
 }
 
@@ -246,62 +232,6 @@ pub fn resume_streams() {
     if let Some(id) = stats_resume {
         stats(id);
     }
-}
-
-fn sample(id: &str, s: &Value) -> Value {
-    let n = |v: &Value| v.as_f64().unwrap_or(0.0);
-    let cpu_delta = n(&s["cpu_stats"]["cpu_usage"]["total_usage"]) - n(&s["precpu_stats"]["cpu_usage"]["total_usage"]);
-    let sys_delta = n(&s["cpu_stats"]["system_cpu_usage"]) - n(&s["precpu_stats"]["system_cpu_usage"]);
-    let cpus = n(&s["cpu_stats"]["online_cpus"]).max(1.0);
-    let has_pre = s["precpu_stats"]["system_cpu_usage"].is_number();
-    // A share of all the CPUs the container can use (100% = every one busy),
-    // not docker's per-core figure, which reads 250% on a busy four-CPU engine.
-    let cpu = if has_pre && sys_delta > 0.0 && cpu_delta >= 0.0 { (cpu_delta / sys_delta * 100.0).min(100.0) } else { 0.0 };
-    let mem = n(&s["memory_stats"]["usage"]) - n(&s["memory_stats"]["stats"]["inactive_file"]);
-    let io = |op: &str| s["blkio_stats"]["io_service_bytes_recursive"].as_array().into_iter().flatten().filter(|e| e["op"] == op).map(|e| n(&e["value"])).sum::<f64>();
-    json!({
-        "type": "stats", "id": id, "first": !has_pre,
-        "cpu": (cpu * 1000.0).round() / 1000.0, "cpus": cpus,
-        "mem": mem.max(0.0), "limit": n(&s["memory_stats"]["limit"]),
-        "rx": n(&s["networks"]["eth0"]["rx_bytes"]), "tx": n(&s["networks"]["eth0"]["tx_bytes"]),
-        "read": io("read"), "write": io("write"),
-        "pids": n(&s["pids_stats"]["current"]),
-    })
-}
-
-/// Drains valid UTF-8 from `buf`, leaving any incomplete trailing multi-byte
-/// sequence (1–3 bytes) in `buf` for the next streamed chunk.
-fn drain_utf8_chunk(buf: &mut Vec<u8>) -> String {
-    let valid = match std::str::from_utf8(buf) {
-        Ok(_) => buf.len(),
-        Err(e) if e.error_len().is_none() => e.valid_up_to(),
-        Err(_) => buf.len(),
-    };
-    let text = String::from_utf8_lossy(&buf[..valid]).replace("\r\n", "\n");
-    buf.drain(..valid);
-    text
-}
-
-/// The page's command line: one command, streaming partial output for longer
-/// runs and finishing with its full output and exit code.
-#[cfg(windows)]
-pub fn exec(id: String, line: String) {
-    spawn("kiri-exec", move || {
-        let mut pending = Vec::new();
-        let mut last = std::time::Instant::now();
-        let (code, output) = client::exec_stream(&id, &["sh", "-c", &line], |chunk| {
-            pending.extend_from_slice(chunk);
-            if pending.len() >= 32 * 1024 || last.elapsed() >= std::time::Duration::from_millis(12) {
-                let text = drain_utf8_chunk(&mut pending);
-                if !text.is_empty() {
-                    emit(json!({"type": "exec-out", "id": id, "cmd": line, "chunk": text}).to_string());
-                }
-                last = std::time::Instant::now();
-            }
-        })
-        .unwrap_or_else(|e| (-1, e.to_string()));
-        emit(json!({"type": "exec", "id": id, "cmd": line, "code": code, "output": output}).to_string());
-    });
 }
 
 /// A path inside the container, as the page gives it: absolute, no `..`.
@@ -507,21 +437,6 @@ pub fn terminal(name: &str, pipe: &str) {
 mod tests {
     use std::sync::{PoisonError, mpsc};
     use std::time::Duration;
-
-    /// The page says "of all N CPUs": four busy CPUs of four are 100%, not 400%.
-    #[test]
-    fn cpu_is_a_share_of_every_cpu() {
-        let s = serde_json::json!({
-            "cpu_stats": {"cpu_usage": {"total_usage": 3_000}, "system_cpu_usage": 4_000, "online_cpus": 4},
-            "precpu_stats": {"cpu_usage": {"total_usage": 1_000}, "system_cpu_usage": 2_000},
-        });
-        assert_eq!(super::sample("c1", &s)["cpu"], 100.0);
-        // A nearly idle container isn't rounded to nothing.
-        let mut idle = s.clone();
-        idle["cpu_stats"]["cpu_usage"]["total_usage"] = 1_001.into();
-        idle["cpu_stats"]["system_cpu_usage"] = 10_000.into();
-        assert_eq!(super::sample("c1", &idle)["cpu"], 0.013);
-    }
 
     use super::{ACTIVE_LOGS, ACTIVE_STATS, PAUSED_LOGS, PAUSED_STATS, pause_streams, safe_filename};
 
