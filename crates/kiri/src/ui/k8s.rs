@@ -133,56 +133,11 @@ fn write_request(s: &mut UnixStream, method: &str, path: &str, body: Option<&Val
     )
 }
 
-/// The status line and the headers that matter here.
-fn read_head(r: &mut impl BufRead) -> io::Result<(u16, Option<usize>, bool)> {
-    let mut line = String::new();
-    r.read_line(&mut line)?;
-    let status = line.split_whitespace().nth(1).and_then(|s| s.parse().ok()).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad status line"))?;
-    let (mut len, mut chunked) = (None, false);
-    loop {
-        line.clear();
-        if r.read_line(&mut line)? == 0 || line.trim_end().is_empty() {
-            break;
-        }
-        if let Some((k, v)) = line.trim_end().split_once(':') {
-            match k.to_ascii_lowercase().as_str() {
-                "content-length" => len = v.trim().parse().ok(),
-                "transfer-encoding" => chunked = v.trim().eq_ignore_ascii_case("chunked"),
-                _ => {}
-            }
-        }
-    }
-    Ok((status, len, chunked))
-}
-
 fn request(method: &str, path: &str, body: Option<&Value>) -> io::Result<(u16, Value)> {
     let mut s = connect()?;
     write_request(&mut s, method, path, body, "Connection: close\r\n")?;
-    let mut r = BufReader::new(s);
-    let (status, len, chunked) = read_head(&mut r)?;
-    let mut buf = Vec::new();
-    if status == 204 || status == 304 {
-        return Ok((status, Value::Null));
-    }
-    if chunked {
-        loop {
-            let mut size = String::new();
-            r.read_line(&mut size)?;
-            let n = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            let mut chunk = vec![0; n + 2];
-            r.read_exact(&mut chunk)?;
-            buf.extend_from_slice(&chunk[..n]);
-        }
-    } else if let Some(n) = len {
-        buf.resize(n, 0);
-        r.read_exact(&mut buf)?;
-    } else {
-        r.read_to_end(&mut buf)?;
-    }
-    Ok((status, serde_json::from_slice(&buf).unwrap_or(Value::Null)))
+    let r = client::answer(s)?;
+    Ok((r.status, r.json()))
 }
 
 /// The node container's state: "running", "exited", …, or "absent".
@@ -207,7 +162,7 @@ fn exec_start(cmd: &[&str]) -> io::Result<(BufReader<UnixStream>, String)> {
     let mut s = connect()?;
     write_request(&mut s, "POST", &format!("/exec/{id}/start"), Some(&json!({"Detach": false, "Tty": true})), "Connection: Upgrade\r\nUpgrade: tcp\r\n")?;
     let mut r = BufReader::new(s);
-    let (status, _, _) = read_head(&mut r)?;
+    let (status, _, _) = client::head(&mut r)?;
     if status != 101 && status != 200 {
         return Err(io::Error::other(format!("exec: HTTP {status}")));
     }
