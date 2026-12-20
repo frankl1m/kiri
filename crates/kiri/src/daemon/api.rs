@@ -1011,7 +1011,8 @@ fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let labels = engine.image_labels(&list);
     // Kiri stores one record per reference (tag, digest pin, or bare `sha256:`
     // ID). Docker's `/images/json` returns one summary per image `Id` with all
-    // tags in `RepoTags` and all digest references in `RepoDigests`.
+    // tags in `RepoTags` (its digest references if it has none) and all digest
+    // references in `RepoDigests`.
     let mut group_order: Vec<usize> = Vec::new();
     let mut groups: std::collections::HashMap<&str, (Vec<&kiri_image::Image>, Value)> = std::collections::HashMap::new();
     for (idx, (i, lbl)) in list.iter().zip(labels).enumerate() {
@@ -1051,6 +1052,11 @@ fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
                 let t = created(first);
                 if before.is_some_and(|b| !t.is_some_and(|t| t < b)) || since.is_some_and(|s| !t.is_some_and(|t| t > s)) {
                     return None;
+                }
+                // Pulled by digest only: that is its name, as in Docker 29. The
+                // `docker` CLI hides an image whose `RepoTags` is empty (#1507).
+                if repo_tags.is_empty() {
+                    repo_tags.clone_from(&repo_digests);
                 }
                 // Untagged: no names; before API 1.43 Docker wrote `<none>` ones.
                 let tags = if repo_tags.is_empty() && old_api { vec!["<none>:<none>".to_owned()] } else { repo_tags };
@@ -9792,7 +9798,8 @@ mod tests {
     }
 
     /// Issue #1335: `/images/json` must return one entry per image `Id` and
-    /// never place `@sha256:` digest references in `RepoTags`.
+    /// place `@sha256:` digest references in `RepoTags` only when it has no
+    /// tag (#1507).
     #[test]
     fn images_json_merges_by_id_and_keeps_digests_out_of_repo_tags() {
         let root = std::env::temp_dir().join(format!("kiri-images-dedup-{}", std::process::id()));
@@ -9842,15 +9849,15 @@ mod tests {
         assert_eq!(multi["RepoTags"], json!(["app:v1", "app:v2"]));
 
         let pin_row = arr.iter().find(|r| r["Id"] == pin_id).unwrap();
-        assert_eq!(pin_row["RepoTags"], json!([]));
+        assert_eq!(pin_row["RepoTags"], json!([format!("busybox@{pin_digest}")]), "with no tag, the digest is its name (#1507)");
         assert_eq!(pin_row["RepoDigests"], json!([format!("busybox@{pin_digest}")]));
 
-        // API < 1.43 uses `<none>:<none>` for empty RepoTags while keeping RepoDigests.
+        // The same for an API < 1.43: `<none>:<none>` is for an image with no name at all.
         let mut old_req = Request::internal("GET", "/images/json", &[], Vec::new());
         old_req.api_version = Some((1, 41));
         let old_all = super::images(&old_req, &engine).unwrap();
         let old_pin = old_all.as_array().unwrap().iter().find(|r| r["Id"] == pin_id).unwrap();
-        assert_eq!(old_pin["RepoTags"], json!(["<none>:<none>"]));
+        assert_eq!(old_pin["RepoTags"], json!([format!("busybox@{pin_digest}")]));
         assert_eq!(old_pin["RepoDigests"], json!([format!("busybox@{pin_digest}")]));
 
         // Reference filter narrows both RepoTags and RepoDigests so unrelated
@@ -9880,6 +9887,39 @@ mod tests {
         let inspected_pin = super::image_inspect(&engine, &format!("busybox@{pin_digest}")).unwrap();
         assert_eq!(inspected_pin["RepoTags"], json!([]));
         assert_eq!(inspected_pin["RepoDigests"], json!([format!("busybox@{pin_digest}")]));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Issue #1507: an image pulled by digest has no tag, and the `docker` CLI
+    /// hides one whose `RepoTags` is empty; the window offered to remove it as
+    /// untagged. Its digest reference is its name until it gets a tag.
+    #[test]
+    fn an_image_pulled_by_digest_is_listed_by_it() {
+        let root = std::env::temp_dir().join(format!("kiri-images-pinned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = super::super::engine::boot_without_vm(&root);
+        let cfg = json!({"created": "2026-04-03T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {}});
+        let mut w = engine.store.ingest().unwrap();
+        std::io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let (id, _) = w.finish().unwrap();
+        let digest = format!("sha256:{}", "1b".repeat(32));
+        let pin = format!("busybox@{digest}");
+        let mut image = kiri_image::archive::from_config(pin.clone(), &id, &cfg, Vec::new());
+        image.digest = digest;
+        engine.store.put_image(image).unwrap();
+        let tags = |filters: &str| -> Vec<Value> {
+            let all = super::images(&Request::internal("GET", "/images/json", &[("filters", filters)], Vec::new()), &engine).unwrap();
+            all.as_array().unwrap().iter().map(|r| r["RepoTags"].clone()).collect()
+        };
+        assert_eq!(tags("{}"), [json!([pin])]);
+        assert_eq!(tags(r#"{"reference":["busybox"]}"#), [json!([pin])]);
+        assert!(tags(r#"{"dangling":["true"]}"#).is_empty(), "it has a name");
+
+        engine.store.put_image(kiri_image::archive::from_config("app:v1".into(), &id, &cfg, Vec::new())).unwrap();
+        assert_eq!(tags("{}"), [json!(["app:v1"])], "one entry, by its tag");
 
         drop(engine);
         let _ = std::fs::remove_dir_all(root);
