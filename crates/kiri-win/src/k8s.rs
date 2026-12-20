@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::client::{self, Closer};
+use crate::detail::live::Live;
 use crate::engine::{brand, brands, emit, notice, tr, trf};
 
 // The lists as the page shows them, and the names it may send: the Mac's.
@@ -68,8 +69,7 @@ static QUIET_UNTIL: AtomicU64 = AtomicU64::new(0);
 /// "deletecluster"), one at a time.
 static OP: Mutex<Option<&'static str>> = Mutex::new(None);
 /// The one pod log stream the page shows, as detail.rs keeps the container's.
-static LOGS: Mutex<Option<Closer>> = Mutex::new(None);
-static LOGS_GEN: AtomicU64 = AtomicU64::new(0);
+static LOGS: Live<Closer> = Live::new(|c| c.close());
 /// The node's process for the stream: closing the connection doesn't end an
 /// exec, so a stop kills it.
 static LOGS_PID: Mutex<Option<u32>> = Mutex::new(None);
@@ -856,17 +856,16 @@ fn logs(ns: String, pod: String, container: String, previous: bool) {
 }
 
 fn logs_inner(ns: String, pod: String, container: String, previous: bool, since_secs: Option<u64>) {
-    stop_logs_inner(true);
+    let generation = stop_logs_inner(true);
     if !valid(&ns) || !valid(&pod) || !valid(&container) {
         return;
     }
     if !previous {
         *ACTIVE_LOGS.lock().unwrap_or_else(|e| e.into_inner()) = Some((ns.clone(), pod.clone(), container.clone()));
     }
-    let generation = LOGS_GEN.load(Ordering::SeqCst);
     let key = format!("{ns}/{pod}/{container}{}", if previous { "/previous" } else { "" });
     spawn("kiri-k8s-logs", move || {
-        if LOGS_GEN.load(Ordering::SeqCst) != generation {
+        if !LOGS.is(generation) {
             return;
         }
         let which = if previous { "--previous" } else { "-f" };
@@ -885,28 +884,20 @@ fn logs_inner(ns: String, pod: String, container: String, previous: bool, since_
         ) {
             Ok(s) => s,
             Err(e) => {
-                if LOGS_GEN.load(Ordering::SeqCst) == generation {
+                if LOGS.is(generation) {
                     emit(notice("error", &trf("Logs: {error}", &[("error", &e)])));
                 }
                 return;
             }
         };
-        let closer = r.closer();
-        {
-            let mut slot = LOGS.lock().unwrap_or_else(|e| e.into_inner());
-            if LOGS_GEN.load(Ordering::SeqCst) != generation {
-                closer.close();
-                return;
-            }
-            if let Some(prev) = slot.replace(closer) {
-                prev.close();
-            }
+        if !LOGS.keep(generation, r.closer()) {
+            return;
         }
         let mut first = String::new();
         let _ = r.read_line(&mut first);
         if let Ok(pid) = first.trim().parse::<u32>() {
             let mut pid_slot = LOGS_PID.lock().unwrap_or_else(|e| e.into_inner());
-            if LOGS_GEN.load(Ordering::SeqCst) != generation {
+            if !LOGS.is(generation) {
                 r.closer().close();
                 return kill(pid);
             }
@@ -919,27 +910,27 @@ fn logs_inner(ns: String, pod: String, container: String, previous: bool, since_
         spawn("kiri-k8s-logs-emit", move || {
             crate::detail::lastlogs::run_paced_loop(
                 rx,
-                || LOGS_GEN.load(Ordering::SeqCst) == generation,
+                || LOGS.is(generation),
                 |parts| emit(json!({"type": "k8slogs", "key": flush_key, "parts": parts}).to_string()),
                 || emit(json!({"type": "k8slogs-end", "key": flush_key}).to_string()),
             );
         });
         let mut buf = [0u8; 16 * 1024];
         loop {
-            if LOGS_GEN.load(Ordering::SeqCst) != generation {
+            if !LOGS.is(generation) {
                 break;
             }
             match r.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if LOGS_GEN.load(Ordering::SeqCst) != generation || tx.send((false, buf[..n].to_vec())).is_err() {
+                    if !LOGS.is(generation) || tx.send((false, buf[..n].to_vec())).is_err() {
                         break;
                     }
                 }
             }
         }
         // Ended by itself: its pid may be another process's soon.
-        if LOGS_GEN.load(Ordering::SeqCst) == generation {
+        if LOGS.is(generation) {
             LOGS_PID.lock().unwrap_or_else(|e| e.into_inner()).take();
         }
     });
@@ -957,22 +948,17 @@ pub(crate) fn stop_logs() {
     stop_logs_inner(true);
 }
 
-fn stop_logs_inner(clear_paused: bool) {
+/// The generation of the next stream.
+fn stop_logs_inner(clear_paused: bool) -> u64 {
     *ACTIVE_LOGS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     if clear_paused {
         *PAUSED_LOGS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
-    let prev = {
-        let mut slot = LOGS.lock().unwrap_or_else(|e| e.into_inner());
-        LOGS_GEN.fetch_add(1, Ordering::SeqCst);
-        slot.take()
-    };
+    let next = LOGS.stop();
     if let Some(pid) = LOGS_PID.lock().unwrap_or_else(|e| e.into_inner()).take() {
         kill(pid);
     }
-    if let Some(c) = prev {
-        c.close();
-    }
+    next
 }
 
 pub(crate) fn pause_logs() {
