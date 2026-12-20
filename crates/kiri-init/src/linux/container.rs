@@ -3145,7 +3145,7 @@ impl Mount {
 /// components (`..` collapsed).
 fn resolve_deepest_mount_path(raw: &Path) -> io::Result<PathBuf> {
     use std::path::Component;
-    let mut cur = lexical_normalize(raw);
+    let mut cur = kiri_common::selinux::lexical_clean(raw);
     let mut hops = 0usize;
     loop {
         let mut prefix = cur.clone();
@@ -3193,14 +3193,14 @@ fn resolve_deepest_mount_path(raw: &Path) -> io::Result<PathBuf> {
                         for rest in &comps[i + 1..] {
                             target.push(rest);
                         }
-                        cur = lexical_normalize(&target);
+                        cur = kiri_common::selinux::lexical_clean(&target);
                         expanded = true;
                         break;
                     }
                     built = next;
                 }
                 if !expanded {
-                    return Ok(lexical_normalize(&cur));
+                    return Ok(kiri_common::selinux::lexical_clean(&cur));
                 }
             }
             Err(e) => return Err(e),
@@ -3227,7 +3227,7 @@ fn check_vm_mount_source_for(raw: &str, in_vm: bool, vm_root: &Path) -> io::Resu
     let base = if vm_root == Path::new("/") {
         PathBuf::from("/")
     } else {
-        fs::canonicalize(vm_root).unwrap_or_else(|_| lexical_normalize(vm_root))
+        fs::canonicalize(vm_root).unwrap_or_else(|_| kiri_common::selinux::lexical_clean(vm_root))
     };
     let disk_raw = if vm_root == Path::new("/") {
         PathBuf::from(raw)
@@ -3458,7 +3458,7 @@ fn parse_mount_lines_opts<'a>(
             // A missing source becomes a directory, as Docker does; one that is
             // there already (a file such as /etc/hostname, too) is used as it is.
             // Never create a directory at /etc/localtime or /etc/timezone (#938).
-            let norm = lexical_normalize(Path::new(src));
+            let norm = kiri_common::selinux::lexical_clean(Path::new(src));
             if norm == Path::new("/etc/localtime") {
                 if fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_dir())
                     || (flags.contains(&"create") && fs::metadata(src).is_err())
@@ -3807,42 +3807,10 @@ pub(super) fn tmpfs_flags(words: &[&str]) -> libc::c_ulong {
 const CGROUP_RO_ATTRS: u64 = sys::MOUNT_ATTR_RDONLY | sys::MOUNT_ATTR_NOSUID | sys::MOUNT_ATTR_NODEV | sys::MOUNT_ATTR_NOEXEC;
 const CGROUP_RO_FLAGS: libc::c_ulong = libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
 
-/// Normalizes `path` lexically by collapsing `//`, `.`, and `..`.
-fn lexical_normalize(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut parts: Vec<Component<'_>> = Vec::new();
-    let mut is_abs = false;
-    for c in path.components() {
-        match c {
-            Component::RootDir => {
-                is_abs = true;
-                parts.clear();
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(parts.last(), Some(Component::Normal(_))) {
-                    parts.pop();
-                } else if !is_abs {
-                    parts.push(c);
-                }
-            }
-            Component::Normal(_) | Component::Prefix(_) => parts.push(c),
-        }
-    }
-    let mut out = PathBuf::new();
-    if is_abs {
-        out.push("/");
-    }
-    for p in parts {
-        out.push(p.as_os_str());
-    }
-    out
-}
-
 /// Resolves symlinks via `fs::canonicalize` when `path` exists, falling back
 /// to lexical normalization so `.`, `..`, and `//` are still collapsed.
 fn canonical_path(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| lexical_normalize(path))
+    fs::canonicalize(path).unwrap_or_else(|_| kiri_common::selinux::lexical_clean(path))
 }
 
 /// Normalizes a container-relative target path (stripping leading `/`, `.`, and

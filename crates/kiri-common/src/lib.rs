@@ -4,3 +4,4 @@
 #[cfg(unix)]
 pub mod localtime;
 pub mod mounts;
+pub mod selinux;
