@@ -682,10 +682,10 @@ pub fn make_source(path: &Path) -> std::io::Result<()> {
     if path.is_absolute() {
         let norm = lexical_clean(&path.to_string_lossy());
         if norm == "/etc/localtime" {
-            return super::localtime::ensure_localtime();
+            return kiri_common::localtime::ensure_localtime();
         }
         if norm == "/etc/timezone" {
-            return super::localtime::ensure_timezone();
+            return kiri_common::localtime::ensure_timezone();
         }
     }
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};

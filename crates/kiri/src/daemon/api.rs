@@ -3538,14 +3538,14 @@ fn prepare_bind_source_at(
     };
     if linux_tz_guard && matches!(norm.as_str(), "/etc/localtime" | "/etc/timezone") {
         let heal = || match norm.as_str() {
-            "/etc/localtime" => super::localtime::ensure_localtime_at(root, tz_env).map_err(Error::Io),
-            _ => super::localtime::ensure_timezone_at(root, tz_env).map_err(Error::Io),
+            "/etc/localtime" => kiri_common::localtime::ensure_localtime_at(root, tz_env).map_err(Error::Io),
+            _ => kiri_common::localtime::ensure_timezone_at(root, tz_env).map_err(Error::Io),
         };
         let is_dir = std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_dir());
         if is_dir {
             return heal();
         }
-        if !super::localtime::is_valid_timezone_file_at(root, &p) {
+        if !kiri_common::localtime::is_valid_timezone_file_at(root, &p) {
             if !create_missing && !std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) {
                 return Err(Error::BadRequest(format!(
                     "invalid mount config for type \"bind\": bind source path does not exist: {src}"

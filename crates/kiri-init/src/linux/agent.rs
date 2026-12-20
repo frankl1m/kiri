@@ -115,7 +115,7 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
     if host_process {
         host_dns.get();
         if super::sys::is_wsl()
-            && let Err(e) = super::localtime::ensure_localtime()
+            && let Err(e) = kiri_common::localtime::ensure_localtime()
         {
             eprintln!("kiri-init: localtime: {e}");
         }

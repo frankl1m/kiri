@@ -3463,13 +3463,13 @@ fn parse_mount_lines_opts<'a>(
                 if fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_dir())
                     || (flags.contains(&"create") && fs::metadata(src).is_err())
                 {
-                    super::localtime::ensure_localtime()?;
+                    kiri_common::localtime::ensure_localtime()?;
                 }
             } else if norm == Path::new("/etc/timezone") {
                 if fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_dir())
                     || (flags.contains(&"create") && fs::metadata(src).is_err())
                 {
-                    super::localtime::ensure_timezone()?;
+                    kiri_common::localtime::ensure_timezone()?;
                 }
             } else if flags.contains(&"create") && fs::symlink_metadata(src).is_err() {
                 fs::create_dir_all(src)?;
