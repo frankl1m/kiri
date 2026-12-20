@@ -16,7 +16,7 @@
 use std::io::{self, BufRead, Read};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -24,12 +24,16 @@ use serde_json::{Value, json};
 
 use crate::client::{self, Closer};
 use crate::detail::live::Live;
-use crate::engine::{brand, brands, emit, notice, tr, trf};
+use crate::engine::{brand, brands, emit, ensure_daemon, notice, tr, trf};
 
 // The lists as the page shows them, and the names it may send: the Mac's.
 #[path = "../../kiri/src/ui/k8s_items.rs"]
 mod items;
-use items::{summarize, valid};
+use items::valid;
+// The lists, Delete and the commands one at a time.
+#[path = "../../kiri/src/ui/k8s_lists.rs"]
+mod lists;
+use lists::{delete, list, now, op};
 // kubectl's own file, as the Mac's `kiri k8s` writes it.
 #[path = "../../kiri/src/kubeconfig.rs"]
 mod kubeconfig;
@@ -39,16 +43,6 @@ mod node;
 use node::*;
 pub(crate) use node::NAME;
 
-/// A list is being read: the page asks every few seconds, and a slow
-/// answer must not pile up more.
-static LISTING: AtomicBool = AtomicBool::new(false);
-/// After a list that got no answer, the next waits this long (unix seconds):
-/// asking a node that is struggling every few seconds would only pile more
-/// kubectl processes onto it.
-static QUIET_UNTIL: AtomicU64 = AtomicU64::new(0);
-/// The command running for the window ("start", "stop", "set",
-/// "deletecluster"), one at a time.
-static OP: Mutex<Option<&'static str>> = Mutex::new(None);
 /// The one pod log stream the page shows, as detail.rs keeps the container's.
 static LOGS: Live<Closer> = Live::new(|c| c.close());
 /// The node's process for the stream: closing the connection doesn't end an
@@ -65,6 +59,16 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
 
 fn context() -> &'static str {
     crate::flavor::CONTEXT.get()
+}
+
+/// A command has no id in the Windows log, which gets its failure alone.
+fn logged(_: &str, f: impl FnOnce()) {
+    f();
+}
+
+fn log_failed(name: &str, e: &io::Error) -> Option<String> {
+    crate::serve::log(&format!("k8s {name}: {e}"));
+    None
 }
 
 /// A command from the page: `{"cmd":"k8s","action":…,"value":{ns,pod,container}}`.
@@ -200,16 +204,6 @@ fn request(method: &str, path: &str, body: Option<&Value>) -> io::Result<(u16, V
     Ok((r.status, r.json()))
 }
 
-/// The node's state ("running", "exited", …, or "absent"), and the port its
-/// API server is published on.
-fn node_state() -> io::Result<(String, Option<u16>)> {
-    let (status, info) = request("GET", &format!("/containers/{NAME}/json"), None)?;
-    if status == 404 {
-        return Ok(("absent".into(), None));
-    }
-    Ok((info["State"]["Status"].as_str().unwrap_or("unknown").to_owned(), bound_port(&info)))
-}
-
 /// `kubectl …` in the node: its exit code and output. A starved API server
 /// can leave kubectl waiting for good, `--request-timeout` or not, so the
 /// node kills it after 30 s and the window stops reading soon after: none
@@ -242,136 +236,7 @@ fn kubectl(args: &[&str]) -> io::Result<(i64, String)> {
     Ok((code, String::from_utf8_lossy(&out).replace("\r\n", "\n")))
 }
 
-// --- the lists ------------------------------------------------------------------------
-
-/// Pods and Services, or why there are none: `{"type":"k8s","state":…}`.
-fn list() {
-    if LISTING.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    spawn("kiri-k8s-list", || {
-        let event = read_lists();
-        LISTING.store(false, Ordering::SeqCst);
-        emit(event.to_string());
-    });
-}
-
-fn current_op() -> Option<&'static str> {
-    *OP.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn read_lists() -> Value {
-    let mut v = read_state();
-    v["want_port"] = json!(config().api_port());
-    // What Settings → Kubernetes shows: the context, the network settings, a command running.
-    v["op"] = json!(current_op());
-    v["context"] = json!(context());
-    v["config"] = json!(config());
-    v["default_version"] = json!(DEFAULT_VERSION);
-    if let Ok(dir) = manifests_dir() {
-        v["manifests_dir"] = json!(dir);
-    }
-    v
-}
-
-fn read_state() -> Value {
-    let starting = current_op() == Some("start");
-    let (state, port) = match node_state() {
-        Ok(s) => s,
-        Err(e) => return json!({"type": "k8s", "state": "unreachable", "starting": starting, "error": e.to_string()}),
-    };
-    // The port in the node's real binding, so the page shows the one in use.
-    let mut v = read_running(&state, starting);
-    v["port"] = json!(port);
-    v
-}
-
-fn now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
-}
-
-fn read_running(state: &str, starting: bool) -> Value {
-    if state != "running" {
-        return json!({"type": "k8s", "state": state, "starting": starting});
-    }
-    let now = now();
-    if now < QUIET_UNTIL.load(Ordering::SeqCst) {
-        return json!({"type": "k8s", "state": "running", "ready": false, "starting": starting, "error": "the API server didn't answer; asking again shortly"});
-    }
-    // Warnings go to stderr, which the terminal mixes in: the JSON starts at
-    // the first line that opens an object.
-    let parsed = kubectl(&["get", "pods,services", "--all-namespaces", "-o", "json", "--request-timeout=20s"]).and_then(|(code, out)| {
-        let at = out.find("\n{").map(|i| i + 1).or_else(|| out.starts_with('{').then_some(0));
-        match at.and_then(|i| serde_json::from_str::<Value>(&out[i..]).ok()) {
-            Some(v) if code == 0 => Ok(v),
-            // Killed by `timeout`: the API server never answered.
-            _ if code == 137 => Err(io::Error::new(io::ErrorKind::TimedOut, "kubectl got no answer in 30 s")),
-            _ => Err(io::Error::other(out.trim().lines().last().unwrap_or("kubectl failed").to_owned())),
-        }
-    });
-    match parsed {
-        Ok(v) => summarize(&v, starting),
-        // Up, but the API server isn't answering yet (it takes a few seconds after a start).
-        Err(e) => {
-            // A timeout (the node itself not answering) waits 30 s; a quick refusal, while the API starts, doesn't.
-            let timed_out = matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut);
-            if timed_out {
-                QUIET_UNTIL.store(now + 30, Ordering::SeqCst);
-            }
-            let error = if timed_out { "the node didn't answer in 30 s".to_owned() } else { e.to_string() };
-            json!({"type": "k8s", "state": "running", "ready": false, "starting": starting, "error": error})
-        }
-    }
-}
-
 // --- actions --------------------------------------------------------------------------
-
-/// Deletes a pod without waiting for it to go; the next list shows it terminating.
-fn delete(ns: String, pod: String) {
-    if !valid(&ns) || !valid(&pod) {
-        return;
-    }
-    spawn("kiri-k8s-delete", move || {
-        match kubectl(&["delete", "pod", "-n", &ns, &pod, "--wait=false"]) {
-            Ok((0, _)) => emit(notice("ok", &format!("Deleting pod {pod}"))),
-            Ok((_, out)) => emit(notice("error", out.trim().lines().last().unwrap_or("kubectl delete failed"))),
-            Err(e) => emit(notice("error", &e.to_string())),
-        }
-        list();
-    });
-}
-
-/// A command on the cluster, on its own thread, as `kiri k8s` runs on the
-/// Mac: each line it says is the page's progress, and its error the toast.
-fn op(name: &'static str, run: impl FnOnce(&dyn Fn(&str)) -> io::Result<()> + Send + 'static) {
-    {
-        let mut running = OP.lock().unwrap_or_else(|e| e.into_inner());
-        if running.is_some() {
-            return emit(notice("error", &tr("Kubernetes is busy with another change; try again in a moment")));
-        }
-        *running = Some(name);
-    }
-    spawn("kiri-k8s-op", move || {
-        let say = |line: &str| emit(json!({"type": "k8sop", "op": name, "state": "progress", "line": line.trim_end_matches('…')}).to_string());
-        // Make sure the engine is up; the cluster's own requests then wake it.
-        let result = crate::engine::ensure_daemon().and_then(|()| run(&say));
-        *OP.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        // A new or restarted node answers at once: no waiting out an earlier timeout.
-        QUIET_UNTIL.store(0, Ordering::SeqCst);
-        match result {
-            Ok(()) => {
-                // The port the node really got, for the notice.
-                let port = node_state().ok().filter(|(state, _)| state == "running").and_then(|(_, p)| p);
-                emit(json!({"type": "k8sop", "op": name, "state": "done", "context": context(), "port": port, "want_port": config().api_port()}).to_string());
-            }
-            Err(e) => {
-                crate::serve::log(&format!("k8s {name}: {e}"));
-                emit(json!({"type": "k8sop", "op": name, "state": "error", "error": e.to_string()}).to_string());
-            }
-        }
-        list();
-    });
-}
 
 /// `kiri k8s start`: the node container, made if need be, started and
 /// waited for; then the kubeconfig.
