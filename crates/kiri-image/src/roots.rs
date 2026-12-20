@@ -217,10 +217,10 @@ impl Host {
 }
 
 /// Bytes as lowercase hex: a certificate here, and digests elsewhere.
-pub fn hex(der: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(der.len().saturating_mul(2));
-    for b in der {
+    let mut s = String::with_capacity(bytes.len().saturating_mul(2));
+    for b in bytes {
         s.push(DIGITS[usize::from(b >> 4)] as char);
         s.push(DIGITS[usize::from(b & 15)] as char);
     }

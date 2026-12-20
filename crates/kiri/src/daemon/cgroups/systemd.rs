@@ -5,7 +5,7 @@
 //! and `StopUnit`. Bus errors and non-`"done"` jobs are always returned as `Err`.
 
 use std::collections::VecDeque;
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
@@ -160,9 +160,7 @@ impl SystemdClient {
     }
 
     fn sasl_auth(&mut self) -> Result<(), Error> {
-        let uid = unsafe { libc::geteuid() }.to_string();
-        let mut hex = String::with_capacity(uid.len() * 2);
-        for b in uid.as_bytes() { let _ = write!(&mut hex, "{b:02x}"); }
+        let hex = kiri_image::hex(unsafe { libc::geteuid() }.to_string().as_bytes());
         self.stream.write_all(format!("\0AUTH EXTERNAL {hex}\r\n").as_bytes())?;
         let line = read_crlf_line(&mut self.stream)?;
         if !line.starts_with("OK ") {

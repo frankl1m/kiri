@@ -104,7 +104,7 @@ pub fn keygen(out_path: &Path) -> Result<String, String> {
         .map_err(|_| "failed to generate Ed25519 keypair".to_owned())?;
     let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
         .map_err(|_| "failed to parse generated Ed25519 keypair".to_owned())?;
-    let pubkey = format!("ed25519:{}", hex_encode(kp.public_key().as_ref()));
+    let pubkey = format!("ed25519:{}", kiri_image::hex(kp.public_key().as_ref()));
 
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent)
@@ -115,7 +115,7 @@ pub fn keygen(out_path: &Path) -> Result<String, String> {
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
     }
-    write_secret_file(out_path, format!("{}\n", hex_encode(pkcs8.as_ref())).as_bytes())?;
+    write_secret_file(out_path, format!("{}\n", kiri_image::hex(pkcs8.as_ref())).as_bytes())?;
     Ok(pubkey)
 }
 
@@ -126,11 +126,11 @@ pub fn sign_dir(dir: &Path, key_path: &Path) -> Result<SignedResult, String> {
     let digest = folder_sha256(dir)?;
     let payload = signing_payload(&manifest.id, &manifest.version, &digest);
     let sig = kp.sign(payload.as_bytes());
-    let pubkey = format!("ed25519:{}", hex_encode(kp.public_key().as_ref()));
+    let pubkey = format!("ed25519:{}", kiri_image::hex(kp.public_key().as_ref()));
     let sig_file = SignatureFile {
         v: 1,
         pubkey: pubkey.clone(),
-        sig: hex_encode(sig.as_ref()),
+        sig: kiri_image::hex(sig.as_ref()),
     };
     let sig_path = dir.join(SIG_FILE);
     let json = serde_json::to_string_pretty(&sig_file)
@@ -200,11 +200,11 @@ pub fn sign_index(index_path: &Path, key_path: &Path) -> Result<(PathBuf, String
     msg.extend_from_slice(b"kiri-directory-v1\n");
     msg.extend_from_slice(&bytes);
     let sig = kp.sign(&msg);
-    let pubkey = format!("ed25519:{}", hex_encode(kp.public_key().as_ref()));
+    let pubkey = format!("ed25519:{}", kiri_image::hex(kp.public_key().as_ref()));
     let sig_file = SignatureFile {
         v: 1,
         pubkey: pubkey.clone(),
-        sig: hex_encode(sig.as_ref()),
+        sig: kiri_image::hex(sig.as_ref()),
     };
     let sig_path = PathBuf::from(format!("{}.sig", index_path.display()));
     let json = serde_json::to_string_pretty(&sig_file)
@@ -674,16 +674,6 @@ fn write_secret_file(path: &Path, data: &[u8]) -> Result<(), String> {
     {
         fs::write(path, data).map_err(|e| format!("can't write {}: {e}", path.display()))
     }
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
 }
 
 fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
