@@ -1,0 +1,50 @@
+name: Mac review
+on:
+  push:
+    branches: [prueba/unificar]
+permissions:
+  contents: read
+env: { CARGO_INCREMENTAL: "0", CARGO_PROFILE_DEV_DEBUG: "0", CARGO_PROFILE_TEST_DEBUG: "0" }
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false }
+      # As tests.yml does; the pins are the arm64 files'.
+      - name: The docker CLI and Compose Kiri ships
+        if: matrix.os == 'macos-15'
+        run: |
+          pin() { sed -n "s/^pub const $1: (&str, &str) = (\"\([^\"]*\)\", \"\([0-9a-f]\{64\}\)\");$/\1 \2/p" crates/kiri/src/cli_pins.rs; }
+          read -r dv dsum <<< "$(pin DOCKER_CLI)"
+          read -r cv csum <<< "$(pin COMPOSE)"
+          [ -n "$dsum" ] && [ -n "$csum" ]
+          cd "$RUNNER_TEMP"
+          curl -fsSL --proto '=https' -o docker.tgz "https://download.docker.com/mac/static/stable/aarch64/docker-$dv.tgz"
+          curl -fsSL --proto '=https' -o compose "https://github.com/docker/compose/releases/download/$cv/docker-compose-darwin-aarch64"
+          echo "$dsum  docker.tgz" | shasum -a 256 -c
+          echo "$csum  compose" | shasum -a 256 -c
+          mkdir -p bin "$HOME/.docker/cli-plugins"
+          tar -xzf docker.tgz -C bin --strip-components 1 docker/docker
+          install -m 755 compose "$HOME/.docker/cli-plugins/docker-compose"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Build and unit tests on a Mac
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.3"
+          SKIP: ${{ matrix.os == 'macos-15-intel' && '-- --skip compose' || '' }}
+        run: cargo test --workspace --exclude kiri-init --locked --no-fail-fast $SKIP
+  agent:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false }
+      - name: kiri-init's unit tests, as root
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          cargo test -p kiri-init --locked --config "target.$host.runner = 'sudo'"
