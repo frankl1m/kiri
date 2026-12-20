@@ -2,7 +2,7 @@
 //! here or right next to the one call that needs it.
 
 pub use kiri_common::mounts::{ReadOnlyKind, is_wsl, unescape_mount_path};
-use kiri_common::mounts::{ZFS_SUPER_MAGIC, format_readonly_storage_error, is_zfs_mountinfo, mountinfo_readonly, proc_mounts_readonly};
+use kiri_common::mounts::{ZFS_SUPER_MAGIC, format_readonly_storage_error, is_on_zfs, mountinfo_readonly, proc_mounts_readonly};
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
@@ -353,17 +353,7 @@ pub fn is_statfs_zfs(path: &Path) -> bool {
 /// Whether `path` (or its nearest existing ancestor) sits on a ZFS filesystem,
 /// checked via `statfs(ZFS_SUPER_MAGIC)` with `/proc/self/mountinfo` fallback.
 pub fn is_zfs(path: &Path) -> bool {
-    let Some(existing) = path.ancestors().find(|p| !p.as_os_str().is_empty() && p.exists()) else {
-        return false;
-    };
-    if is_statfs_zfs(existing) {
-        return true;
-    }
-    let Ok(mi) = std::fs::read_to_string("/proc/self/mountinfo") else {
-        return false;
-    };
-    let canon = existing.canonicalize().ok();
-    is_zfs_mountinfo(&mi, canon.as_deref().unwrap_or(existing))
+    is_on_zfs(path, is_statfs_zfs)
 }
 
 /// Whether this process runs in a user namespace other than the first, read

@@ -9,7 +9,7 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 pub use kiri_common::mounts::is_wsl;
 #[cfg(target_os = "linux")]
-use kiri_common::mounts::{ReadOnlyKind, ZFS_SUPER_MAGIC, format_readonly_storage_error, is_zfs_mountinfo, mountinfo_readonly, proc_mounts_readonly};
+use kiri_common::mounts::{ReadOnlyKind, ZFS_SUPER_MAGIC, format_readonly_storage_error, is_on_zfs, mountinfo_readonly, proc_mounts_readonly};
 
 #[cfg(target_os = "linux")]
 fn is_statvfs_readonly(path: &Path) -> bool {
@@ -57,17 +57,7 @@ fn is_statfs_zfs(path: &Path) -> bool {
 
 #[cfg(target_os = "linux")]
 pub fn detect_path_zfs(path: &Path) -> bool {
-    let Some(existing) = path.ancestors().find(|p| !p.as_os_str().is_empty() && p.exists()) else {
-        return false;
-    };
-    if is_statfs_zfs(existing) {
-        return true;
-    }
-    let Ok(mi) = std::fs::read_to_string("/proc/self/mountinfo") else {
-        return false;
-    };
-    let canon = existing.canonicalize().ok();
-    is_zfs_mountinfo(&mi, canon.as_deref().unwrap_or(existing))
+    is_on_zfs(path, is_statfs_zfs)
 }
 
 #[cfg(target_os = "linux")]

@@ -150,6 +150,23 @@ pub fn is_zfs_mountinfo(mountinfo: &str, target: &Path) -> bool {
     mountinfo_fstype(mountinfo, target) == Some("zfs")
 }
 
+/// Whether `path` (or its nearest existing ancestor) sits on a ZFS
+/// filesystem: `statfs_is_zfs` says so, or `/proc/self/mountinfo` does.
+/// The caller makes the `statfs(2)` call, as this crate uses `std` only.
+pub fn is_on_zfs(path: &Path, statfs_is_zfs: impl FnOnce(&Path) -> bool) -> bool {
+    let Some(existing) = path.ancestors().find(|p| !p.as_os_str().is_empty() && p.exists()) else {
+        return false;
+    };
+    if statfs_is_zfs(existing) {
+        return true;
+    }
+    let Ok(mi) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    let canon = existing.canonicalize().ok();
+    is_zfs_mountinfo(&mi, canon.as_deref().unwrap_or(existing))
+}
+
 /// Pure helper testing whether `osrelease` or WSL interop markers indicate WSL.
 pub fn is_wsl_env(osrelease: &str, interop_exists: bool) -> bool {
     if interop_exists {
@@ -235,6 +252,18 @@ pub fn automount_root(conf: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zfs_is_asked_of_the_nearest_folder_that_exists() {
+        let dir = std::env::temp_dir();
+        let mut asked = None;
+        assert!(is_on_zfs(&dir.join("kiri-no-such-dir/below"), |p| {
+            asked = Some(p.to_owned());
+            true
+        }));
+        assert_eq!(asked.unwrap().components().collect::<Vec<_>>(), dir.components().collect::<Vec<_>>());
+        assert!(!is_on_zfs(Path::new(""), |_| true), "no path at all");
+    }
 
     #[test]
     fn parses_proc_mounts_emergency_ro_and_ro_without_false_matching_remount_ro() {
