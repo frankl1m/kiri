@@ -3030,6 +3030,14 @@ mod tests {
         unsafe { libc::poll(&mut pfd, 1, 0) >= 0 && (pfd.revents & libc::POLLHUP) != 0 }
     }
 
+    /// The same, given time: another test's fork has a copy of every
+    /// descriptor here until it closes them.
+    fn peer_closes(sock: &UnixStream) -> bool {
+        let mut pfd = libc::pollfd { fd: sock.as_raw_fd(), events: 0, revents: 0 };
+        // SAFETY: polling a single valid pollfd we own.
+        unsafe { libc::poll(&mut pfd, 1, 10_000) > 0 && (pfd.revents & libc::POLLHUP) != 0 }
+    }
+
     #[test]
     fn stalled_half_closed_relay_is_retired_and_frees_its_descriptors() {
         let (host_peer, target_peer, mut relay) = stalled_relay();
@@ -3044,8 +3052,8 @@ mod tests {
         relay.poll_peer_close();
         assert!(relay.dead, "a stalled half-closed relay must be retired after HALF_CLOSED_IDLE");
         drop(relay);
-        assert!(peer_closed(&host_peer), "host descriptor must be closed when relay is dropped");
-        assert!(peer_closed(&target_peer), "target descriptor must be closed when relay is dropped");
+        assert!(peer_closes(&host_peer), "host descriptor must be closed when relay is dropped");
+        assert!(peer_closes(&target_peer), "target descriptor must be closed when relay is dropped");
     }
 
     #[test]
@@ -3087,7 +3095,7 @@ mod tests {
         assert!(relays.iter().all(|r| r.dead), "every stalled relay must be retired");
         let peers: Vec<_> = pairs.into_iter().map(|(h, t, r)| { drop(r); (h, t) }).collect();
         assert!(
-            peers.iter().all(|(h, t)| peer_closed(h) && peer_closed(t)),
+            peers.iter().all(|(h, t)| peer_closes(h) && peer_closes(t)),
             "both descriptors of every relay must be released"
         );
     }
