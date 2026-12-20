@@ -938,3 +938,7 @@ crates/kiri-init/src/linux/relay.rs::host_udp_sessions_relay_datagrams_from_brid
 crates/kiri/src/daemon/ports.rs::host_udp_refuses_what_host_bound_refuses	#1328	The host's UDP relay dialed the loopback for what the TCP one refuses
 crates/kiri-init/src/linux/relay.rs::stalled_half_closed_relay_is_retired_and_frees_its_descriptors	#1329	The guest relay worker retired a half-closed session only when its peer sent FIN, so a FIN_WAIT2 peer held two descriptors forever until RLIMIT_NOFILE was spent and every outbound TCP connection in the VM was reset
 crates/kiri/src/daemon/api.rs::an_image_pulled_by_digest_is_listed_by_it	#1507	docker images hid an image pulled by digest, and the window offered it for removal as untagged
+crates/kiri/src/stale.rs::appimage_resolves_local_kiri_without_falling_back_to_distro_package	#1500	Linux AppImage window fell through to /usr/bin/kiri and falsely warned users to remove its own /usr/local/bin/kiri on PATH
+crates/kiri/src/hostaccess.rs::install_from_appimage_updates_existing_appimage_unit_even_with_distro_unit_present	#1500	Clicking Restart engine in a newer AppImage skipped updating /usr/local/bin/kiri when a distro kiri.service also existed, restarting the old engine binary
+tests/ui/toast-no-overlap-updcard.js	#1500	Corner toasts overlapped the update/restart card and obscured its action buttons
+tests/ui/linux-mono-font.js	#1500	Linux WebKitGTK resolved ui-monospace through Fontconfig to a proportional font, breaking terminal column alignment for ls and monospace text

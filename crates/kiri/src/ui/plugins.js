@@ -2028,7 +2028,7 @@ function showNotice(pid, text, tone, button) {
   el.innerHTML = `<div class="yard" aria-hidden="true" style="display:grid;place-items:center">${plMark(p, 22)}</div>
     <div class="txt"><div class="plth">${plEsc(p.name)}<small>plugin</small></div><div>${plEsc(String(text || "").slice(0, 120))}</div>
     ${button ? `<div class="dg-tacts"><button class="lnk" data-plgo="${plEsc(button.go || "")}" data-plowner="${plEsc(pid)}">${plEsc(button.label)}</button></div>` : ""}</div><div class="life"></div>`;
-  $("toasts")?.append(el);
+  typeof appendToast === "function" ? appendToast(el) : $("toasts")?.append(el);
   if (typeof retire === "function") retire(el, ms);
 }
 
