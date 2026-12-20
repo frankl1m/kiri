@@ -1641,6 +1641,7 @@ impl Drop for DirStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::looptest::{LoopMountGuard, format_ext4};
 
     /// A complete header: tar-rs refuses to unpack one with empty uid/gid.
     fn header(size: u64, mode: u32) -> tar::Header {
@@ -3291,82 +3292,12 @@ mod tests {
         }
         let _loop_lock = LOOP_EXT4_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-        struct LoopExt4Guard {
-            dev_path: PathBuf,
-            mnt: PathBuf,
-            mounted: bool,
-        }
-        impl Drop for LoopExt4Guard {
-            fn drop(&mut self) {
-                const LOOP_CLR_FD: libc::Ioctl = 0x4C01 as libc::Ioctl;
-                if self.mounted
-                    && let Ok(mnt_c) = super::sys::cstr(&self.mnt)
-                {
-                    unsafe { libc::umount2(mnt_c.as_ptr(), libc::MNT_DETACH) };
-                }
-                if let Ok(dev_c) = super::sys::cstr(&self.dev_path) {
-                    let fd = unsafe { libc::open(dev_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-                    if fd >= 0 {
-                        unsafe {
-                            libc::ioctl(fd, LOOP_CLR_FD, 0 as libc::c_ulong);
-                            libc::close(fd);
-                        }
-                    }
-                }
-            }
-        }
-
         let base = scratch("enospc-ext4-1143");
         let img = base.join("tiny.img");
         let mnt = base.join("mnt");
-        fs::create_dir_all(&mnt).unwrap();
-        {
-            let f = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&img).unwrap();
-            f.set_len(8 * 1024 * 1024).unwrap();
-        }
-        let mkfs = ["/sbin/mkfs.ext4", "/usr/sbin/mkfs.ext4", "/bin/mkfs.ext4", "/usr/bin/mkfs.ext4"]
-            .into_iter()
-            .map(Path::new)
-            .find(|p| p.is_file())
-            .expect("mkfs.ext4 must be installed when running kiri-init root tests");
-        let out = std::process::Command::new(mkfs)
-            .args(["-q", "-F", "-m", "0"])
-            .arg(&img)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "mkfs.ext4 failed: {}", String::from_utf8_lossy(&out.stderr));
-
-        const LOOP_CTL_GET_FREE: libc::Ioctl = 0x4C82 as libc::Ioctl;
-        const LOOP_SET_FD: libc::Ioctl = 0x4C00 as libc::Ioctl;
-        let img_c = super::sys::cstr(&img).unwrap();
-        let img_fd = unsafe { OwnedFd::from_raw_fd(super::sys::check(libc::open(img_c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) as _, "open backing").unwrap() as _) };
-        let ctl_fd = unsafe { OwnedFd::from_raw_fd(super::sys::check(libc::open(c"/dev/loop-control".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) as _, "open loop-control").unwrap() as _) };
-        let mut guard = None;
-        for _ in 0..32 {
-            let n = unsafe { libc::ioctl(ctl_fd.as_raw_fd(), LOOP_CTL_GET_FREE, 0 as libc::c_ulong) };
-            assert!(n >= 0, "LOOP_CTL_GET_FREE: {}", io::Error::last_os_error());
-            let dev_path = PathBuf::from(format!("/dev/loop{n}"));
-            let dev_c = super::sys::cstr(&dev_path).unwrap();
-            let mut lraw = unsafe { libc::open(dev_c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-            if lraw < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
-                let _ = super::sys::mknod(&dev_c, libc::S_IFBLK | 0o660, 7, n as u32);
-                lraw = unsafe { libc::open(dev_c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-            }
-            assert!(lraw >= 0, "open {}: {}", dev_path.display(), io::Error::last_os_error());
-            let loop_fd = unsafe { OwnedFd::from_raw_fd(lraw) };
-            if unsafe { libc::ioctl(loop_fd.as_raw_fd(), LOOP_SET_FD, img_fd.as_raw_fd() as libc::c_ulong) } == 0 {
-                // Close `loop_fd` before `mount(2)` for Linux 6.5+ `BLK_OPEN_RESTRICT_WRITES`.
-                drop(loop_fd);
-                guard = Some(LoopExt4Guard { dev_path, mnt: mnt.clone(), mounted: false });
-                break;
-            }
-        }
-        drop((img_fd, ctl_fd));
-        let mut guard = guard.expect("claim free loop device");
-        let dev_c = super::sys::cstr(&guard.dev_path).unwrap();
-        let mnt_c = super::sys::cstr(&guard.mnt).unwrap();
-        super::sys::mount(&dev_c, &mnt_c, c"ext4", libc::MS_NOATIME, Some(c"noinit_itable")).unwrap();
-        guard.mounted = true;
+        format_ext4(&img, 8 * 1024 * 1024, &[]);
+        let mut guard = LoopMountGuard::attach(&img, mnt.clone());
+        guard.mount_ext4();
 
         let layers_dir = mnt.join("layers");
         fs::create_dir_all(&layers_dir).unwrap();
@@ -3528,76 +3459,20 @@ mod tests {
         }
         let _loop_lock = LOOP_EXT4_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-        struct LoopExt4Guard {
-            dev_path: PathBuf,
-            mnt: PathBuf,
-            mounted: bool,
-        }
-        impl Drop for LoopExt4Guard {
-            fn drop(&mut self) {
-                const LOOP_CLR_FD: libc::Ioctl = 0x4C01 as libc::Ioctl;
-                crate::linux::rmtree::stop_trash_reaper();
-                if self.mounted
-                    && let Ok(mnt_c) = crate::linux::sys::cstr(&self.mnt)
-                {
-                    unsafe { libc::umount2(mnt_c.as_ptr(), libc::MNT_DETACH) };
-                }
-                if let Ok(dev_c) = crate::linux::sys::cstr(&self.dev_path) {
-                    let fd = unsafe { libc::open(dev_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-                    if fd >= 0 {
-                        unsafe {
-                            libc::ioctl(fd, LOOP_CLR_FD, 0 as libc::c_ulong);
-                            libc::close(fd);
-                        }
-                    }
-                }
-            }
-        }
-
         let base = scratch("trash-enospc-ext4-1129");
         let img = base.join("disk.img");
         let mnt = base.join("mnt");
-        fs::create_dir_all(&mnt).unwrap();
-        {
-            let f = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&img).unwrap();
-            f.set_len(24 * 1024 * 1024).unwrap();
-        }
-        let mkfs = ["/sbin/mkfs.ext4", "/usr/sbin/mkfs.ext4", "/bin/mkfs.ext4", "/usr/bin/mkfs.ext4"]
-            .into_iter()
-            .map(Path::new)
-            .find(|p| p.is_file())
-            .expect("mkfs.ext4 must be installed");
-        let out = std::process::Command::new(mkfs).args(["-q", "-F", "-m", "0"]).arg(&img).output().unwrap();
-        assert!(out.status.success(), "mkfs.ext4: {}", String::from_utf8_lossy(&out.stderr));
-
-        const LOOP_CTL_GET_FREE: libc::Ioctl = 0x4C82 as libc::Ioctl;
-        const LOOP_SET_FD: libc::Ioctl = 0x4C00 as libc::Ioctl;
-        let img_c = crate::linux::sys::cstr(&img).unwrap();
-        let img_fd = unsafe { OwnedFd::from_raw_fd(crate::linux::sys::check(libc::open(img_c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) as _, "open img").unwrap() as _) };
-        let ctl_fd = unsafe { OwnedFd::from_raw_fd(crate::linux::sys::check(libc::open(c"/dev/loop-control".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) as _, "open loop-control").unwrap() as _) };
-        let mut guard = None;
-        for _ in 0..32 {
-            let n = unsafe { libc::ioctl(ctl_fd.as_raw_fd(), LOOP_CTL_GET_FREE, 0 as libc::c_ulong) };
-            assert!(n >= 0);
-            let dev_path = PathBuf::from(format!("/dev/loop{n}"));
-            let dev_c = crate::linux::sys::cstr(&dev_path).unwrap();
-            let mut lraw = unsafe { libc::open(dev_c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-            if lraw < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
-                let _ = crate::linux::sys::mknod(&dev_c, libc::S_IFBLK | 0o660, 7, n as u32);
-                lraw = unsafe { libc::open(dev_c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-            }
-            assert!(lraw >= 0);
-            let loop_fd = unsafe { OwnedFd::from_raw_fd(lraw) };
-            if unsafe { libc::ioctl(loop_fd.as_raw_fd(), LOOP_SET_FD, img_fd.as_raw_fd() as libc::c_ulong) } == 0 {
-                drop(loop_fd);
-                guard = Some(LoopExt4Guard { dev_path, mnt: mnt.clone(), mounted: false });
-                break;
+        format_ext4(&img, 24 * 1024 * 1024, &[]);
+        let mut guard = LoopMountGuard::attach(&img, mnt.clone());
+        guard.mount_ext4();
+        // Dropped before `guard`: nothing may use the filesystem when it goes.
+        struct StopReaper;
+        impl Drop for StopReaper {
+            fn drop(&mut self) {
+                crate::linux::rmtree::stop_trash_reaper();
             }
         }
-        drop((img_fd, ctl_fd));
-        let mut guard = guard.expect("claim loop device");
-        crate::linux::sys::mount(&crate::linux::sys::cstr(&guard.dev_path).unwrap(), &crate::linux::sys::cstr(&guard.mnt).unwrap(), c"ext4", libc::MS_NOATIME, Some(c"noinit_itable")).unwrap();
-        guard.mounted = true;
+        let reaper = StopReaper;
 
         let trash_dir = mnt.join(".trash");
         let vol_dir = mnt.join("volumes/bigvol");
@@ -3662,6 +3537,7 @@ mod tests {
         assert!(present(&layers_dir, &digest_5m));
         assert!(fs::read_dir(&trash_dir).unwrap().next().is_none(), ".trash must be empty after drain");
 
+        drop(reaper);
         drop(guard);
         let _ = fs::remove_dir_all(&base);
     }

@@ -16,6 +16,8 @@ mod inroot;
 mod keeper;
 mod layers;
 mod logwriter;
+#[cfg(test)]
+mod looptest;
 mod net;
 mod netlink;
 mod netns;

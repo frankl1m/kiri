@@ -265,9 +265,9 @@ pub(crate) fn grow_device(device: &Path, mountpoint: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::looptest::{LoopMountGuard, format_ext4};
     use std::fs::OpenOptions;
     use std::io::Write;
-    use std::os::fd::{FromRawFd, OwnedFd};
 
     const EXT4_FEATURE_RO_COMPAT_METADATA_CSUM: u32 = 0x0400;
 
@@ -409,122 +409,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    fn in_user_namespace() -> bool {
-        let Ok(map) = fs::read_to_string("/proc/self/uid_map") else { return true };
-        let mut parts = map.split_whitespace();
-        let (Some(inside), Some(outside), Some(count)) = (parts.next(), parts.next(), parts.next()) else {
-            return true;
-        };
-        !(inside == "0" && outside == "0" && count == "4294967295")
-    }
-
-    struct LoopMountGuard {
-        dev_path: PathBuf,
-        mnt: PathBuf,
-        mounted: bool,
-    }
-
-    impl LoopMountGuard {
-        fn attach(backing: &Path, mnt: PathBuf) -> Self {
-            const LOOP_CTL_GET_FREE: libc::Ioctl = 0x4C82 as libc::Ioctl;
-            const LOOP_SET_FD: libc::Ioctl = 0x4C00 as libc::Ioctl;
-            const LOOP_MAJOR: u32 = 7;
-
-            let img_c = super::super::sys::cstr(backing).unwrap();
-            let img_raw = unsafe { libc::open(img_c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-            assert!(img_raw >= 0, "open {}: {}", backing.display(), io::Error::last_os_error());
-            let img_fd = unsafe { OwnedFd::from_raw_fd(img_raw) };
-
-            let ctl_raw = unsafe { libc::open(c"/dev/loop-control".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-            assert!(ctl_raw >= 0, "open /dev/loop-control: {}", io::Error::last_os_error());
-            let ctl_fd = unsafe { OwnedFd::from_raw_fd(ctl_raw) };
-
-            for _ in 0..32 {
-                let n = unsafe { libc::ioctl(ctl_fd.as_raw_fd(), LOOP_CTL_GET_FREE, 0 as libc::c_ulong) };
-                assert!(n >= 0, "LOOP_CTL_GET_FREE: {}", io::Error::last_os_error());
-                let dev_path = PathBuf::from(format!("/dev/loop{n}"));
-                let dev_c = super::super::sys::cstr(&dev_path).unwrap();
-                let mut lraw = unsafe { libc::open(dev_c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-                if lraw < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
-                    let _ = super::super::sys::mknod(&dev_c, libc::S_IFBLK | 0o660, LOOP_MAJOR, n as u32);
-                    lraw = unsafe { libc::open(dev_c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-                }
-                assert!(lraw >= 0, "open {}: {}", dev_path.display(), io::Error::last_os_error());
-                let loop_fd = unsafe { OwnedFd::from_raw_fd(lraw) };
-                if unsafe { libc::ioctl(loop_fd.as_raw_fd(), LOOP_SET_FD, img_fd.as_raw_fd() as libc::c_ulong) } == 0 {
-                    // Close `loop_fd` immediately so Linux 6.5+ `BLK_OPEN_RESTRICT_WRITES`
-                    // sees no open `O_RDWR` descriptor when `mount(2)` or `e2fsck` opens `/dev/loopN`.
-                    drop(loop_fd);
-                    return Self { dev_path, mnt, mounted: false };
-                }
-                assert_eq!(
-                    io::Error::last_os_error().raw_os_error(),
-                    Some(libc::EBUSY),
-                    "LOOP_SET_FD {}: {}",
-                    dev_path.display(),
-                    io::Error::last_os_error()
-                );
-            }
-            panic!("could not claim a free loop device");
-        }
-
-        fn mount_ext4(&mut self) {
-            fs::create_dir_all(&self.mnt).unwrap();
-            let dev_c = super::super::sys::cstr(&self.dev_path).unwrap();
-            let mnt_c = super::super::sys::cstr(&self.mnt).unwrap();
-            super::super::sys::mount(&dev_c, &mnt_c, c"ext4", libc::MS_NOATIME, Some(c"noinit_itable")).unwrap();
-            self.mounted = true;
-        }
-
-        fn umount(&mut self) {
-            if self.mounted {
-                let mnt_c = super::super::sys::cstr(&self.mnt).unwrap();
-                assert_eq!(
-                    unsafe { libc::umount2(mnt_c.as_ptr(), 0) },
-                    0,
-                    "umount {}: {}",
-                    self.mnt.display(),
-                    io::Error::last_os_error()
-                );
-                self.mounted = false;
-            }
-        }
-    }
-
-    impl Drop for LoopMountGuard {
-        fn drop(&mut self) {
-            const LOOP_CLR_FD: libc::Ioctl = 0x4C01 as libc::Ioctl;
-            if self.mounted {
-                if let Ok(mnt_c) = super::super::sys::cstr(&self.mnt) {
-                    unsafe { libc::umount2(mnt_c.as_ptr(), libc::MNT_DETACH) };
-                }
-            }
-            if let Ok(dev_c) = super::super::sys::cstr(&self.dev_path) {
-                let fd = unsafe { libc::open(dev_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-                if fd >= 0 {
-                    unsafe {
-                        libc::ioctl(fd, LOOP_CLR_FD, 0 as libc::c_ulong);
-                        libc::close(fd);
-                    }
-                }
-            }
-        }
-    }
-
-    fn format_ext4(img: &Path, size_bytes: u64, feature_arg: &str) {
-        let f = OpenOptions::new().read(true).write(true).create_new(true).open(img).unwrap();
-        f.set_len(size_bytes).unwrap();
-        drop(f);
-        let mkfs = find_executable(&[Path::new("/sbin/mkfs.ext4"), Path::new("/usr/sbin/mkfs.ext4")])
-            .expect("mkfs.ext4 must be installed when running kiri-init root tests");
-        let out = Command::new(&mkfs)
-            .args(["-q", "-F", "-m", "0", "-O", feature_arg])
-            .arg(img)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "mkfs.ext4 failed: {}", String::from_utf8_lossy(&out.stderr));
-    }
-
     fn stamp_ext4_error_fs(img: &Path) {
         let mut f = OpenOptions::new().read(true).write(true).open(img).unwrap();
         f.seek(SeekFrom::Start(EXT4_SUPER_OFFSET)).unwrap();
@@ -565,7 +449,7 @@ mod tests {
     #[test]
     fn repairs_dirty_ext4_grows_sparse_super2_and_grows_online_when_root() {
         // SAFETY: `geteuid` has no preconditions.
-        if unsafe { libc::geteuid() } != 0 || in_user_namespace() {
+        if unsafe { libc::geteuid() } != 0 || super::super::sys::in_user_namespace() {
             return;
         }
         let base = std::env::temp_dir().join(format!("kiri-disk-root-{}", std::process::id()));
@@ -574,7 +458,7 @@ mod tests {
 
         // 1. Dirty EXT4_ERROR_FS image grown 128 MiB -> 256 MiB.
         let dirty_img = base.join("dirty.img");
-        format_ext4(&dirty_img, 128 << 20, "^sparse_super2");
+        format_ext4(&dirty_img, 128 << 20, &["-O", "^sparse_super2"]);
         stamp_ext4_error_fs(&dirty_img);
         OpenOptions::new().write(true).open(&dirty_img).unwrap().set_len(256 << 20).unwrap();
         {
@@ -608,7 +492,7 @@ mod tests {
 
         // 2. sparse_super2 image grown 128 MiB -> 256 MiB offline via prepare_before_mount.
         let s2_img = base.join("sparse_super2.img");
-        format_ext4(&s2_img, 128 << 20, "sparse_super2");
+        format_ext4(&s2_img, 128 << 20, &["-O", "sparse_super2"]);
         OpenOptions::new().write(true).open(&s2_img).unwrap().set_len(256 << 20).unwrap();
         {
             let mut lg = LoopMountGuard::attach(&s2_img, base.join("mnt-s2"));
@@ -623,7 +507,7 @@ mod tests {
 
         // 3. Clean ^sparse_super2 image grown online via EXT4_IOC_RESIZE_FS fallback.
         let online_img = base.join("online.img");
-        format_ext4(&online_img, 128 << 20, "^sparse_super2");
+        format_ext4(&online_img, 128 << 20, &["-O", "^sparse_super2"]);
         OpenOptions::new().write(true).open(&online_img).unwrap().set_len(256 << 20).unwrap();
         {
             let mut lg = LoopMountGuard::attach(&online_img, base.join("mnt-online"));
