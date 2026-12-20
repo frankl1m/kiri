@@ -14,7 +14,7 @@ use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use kiri_image::Reference;
@@ -24,6 +24,7 @@ use super::api::{self, Next};
 use super::builder;
 use super::engine::{Engine, Error};
 use super::http::{self, Request};
+use super::hpack::{MAX_DECODED_HEADERS, encode_int, huffman_decode};
 use super::mirror::{self, LoadSession};
 
 const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -56,7 +57,6 @@ const MAX_CONCURRENT_SOLVE_STREAMS: usize = 512;
 const MAX_CONTINUATION_FRAMES: usize = 32;
 const MAX_HEADER_BLOCK: usize = 1 << 20;
 const MAX_HPACK_TABLE_SIZE: usize = 1 << 20;
-const MAX_DECODED_HEADERS: usize = 2 << 20;
 const EXEC_STDIN_CHUNK: usize = 32 * 1024;
 const FLOW_WAIT_SLICE: Duration = Duration::from_millis(200);
 
@@ -2372,29 +2372,14 @@ fn decode_bytes_message(buf: &[u8]) -> io::Result<Vec<u8>> {
 
 // --- RFC 7541 HPACK encoder (literal) & passive decoder ----------------------
 
-fn hpack_encode_int(out: &mut Vec<u8>, prefix_bits: u8, first_mask: u8, value: usize) {
-    let max_prefix = (1usize << prefix_bits) - 1;
-    if value < max_prefix {
-        out.push(first_mask | (value as u8));
-        return;
-    }
-    out.push(first_mask | (max_prefix as u8));
-    let mut rem = value - max_prefix;
-    while rem >= 128 {
-        out.push(((rem & 0x7f) as u8) | 0x80);
-        rem >>= 7;
-    }
-    out.push(rem as u8);
-}
-
 fn hpack_encode_literal(headers: &[(&str, &str)]) -> Vec<u8> {
     let mut out = Vec::new();
     for &(k, v) in headers {
         // Literal Header Field without Indexing — New Name (RFC 7541 §6.2.2).
         out.push(0x00);
-        hpack_encode_int(&mut out, 7, 0x00, k.len());
+        encode_int(&mut out, 7, 0x00, k.len());
         out.extend_from_slice(k.as_bytes());
-        hpack_encode_int(&mut out, 7, 0x00, v.len());
+        encode_int(&mut out, 7, 0x00, v.len());
         out.extend_from_slice(v.as_bytes());
     }
     out
@@ -2463,97 +2448,6 @@ const STATIC_TABLE: [(&str, &str); 61] = [
     ("via", ""),
     ("www-authenticate", ""),
 ];
-
-/// RFC 7541 Appendix B canonical Huffman code bit lengths (symbols 0..=255).
-const HUFFMAN_LEN: [u8; 256] = [
-    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28,
-    28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28,
-    6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6,
-    5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10,
-    13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
-    7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6,
-    15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6, 6, 5,
-    6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28,
-    20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23,
-    24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24,
-    22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23,
-    21, 21, 22, 21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23,
-    26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25,
-    19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27,
-    20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23,
-    26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
-];
-
-#[derive(Clone, Copy)]
-struct HuffNode {
-    child: [u16; 2],
-    sym: Option<u8>,
-}
-
-fn huffman_trie() -> &'static [HuffNode] {
-    static TRIE: OnceLock<Vec<HuffNode>> = OnceLock::new();
-    TRIE.get_or_init(|| {
-        let mut syms: Vec<(u8, u8)> = HUFFMAN_LEN.iter().enumerate().map(|(s, &len)| (len, s as u8)).collect();
-        syms.sort_unstable();
-        let mut nodes = vec![HuffNode { child: [0, 0], sym: None }];
-        let mut code = 0u32;
-        let mut prev_len = 0u8;
-        for (len, sym) in syms {
-            if prev_len != 0 {
-                code = (code + 1) << (len - prev_len);
-            }
-            prev_len = len;
-            let mut cur = 0usize;
-            for bit_i in (0..len).rev() {
-                let bit = ((code >> bit_i) & 1) as usize;
-                let next = nodes[cur].child[bit] as usize;
-                if next == 0 {
-                    let id = nodes.len() as u16;
-                    nodes.push(HuffNode { child: [0, 0], sym: None });
-                    nodes[cur].child[bit] = id;
-                    cur = id as usize;
-                } else {
-                    cur = next;
-                }
-            }
-            nodes[cur].sym = Some(sym);
-        }
-        nodes
-    })
-}
-
-fn huffman_decode(src: &[u8]) -> io::Result<Vec<u8>> {
-    let trie = huffman_trie();
-    let mut out = Vec::with_capacity(src.len().min(INITIAL_FRAME_CAP));
-    let mut cur = 0usize;
-    let mut pending_bits = 0u8;
-    let mut all_ones = true;
-    for &byte in src {
-        for bit_i in (0..8).rev() {
-            let bit = ((byte >> bit_i) & 1) as usize;
-            let next = trie[cur].child[bit] as usize;
-            if next == 0 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid HPACK Huffman code"));
-            }
-            cur = next;
-            pending_bits += 1;
-            all_ones &= bit == 1;
-            if let Some(sym) = trie[cur].sym {
-                if out.len() >= MAX_DECODED_HEADERS {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "HPACK Huffman string too large"));
-                }
-                out.push(sym);
-                cur = 0;
-                pending_bits = 0;
-                all_ones = true;
-            }
-        }
-    }
-    if cur != 0 && (pending_bits > 7 || !all_ones) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid HPACK Huffman padding"));
-    }
-    Ok(out)
-}
 
 struct HpackDecoder {
     dynamic: VecDeque<(Vec<u8>, Vec<u8>)>,
@@ -3088,16 +2982,16 @@ mod tests {
         // HPACK dynamic table size update past MAX_HPACK_TABLE_SIZE is rejected.
         let mut dec = HpackDecoder::new();
         let mut bad_update = Vec::new();
-        hpack_encode_int(&mut bad_update, 5, 0x20, MAX_HPACK_TABLE_SIZE + 1);
+        encode_int(&mut bad_update, 5, 0x20, MAX_HPACK_TABLE_SIZE + 1);
         assert_eq!(dec.decode(&bad_update).unwrap_err().kind(), io::ErrorKind::InvalidData);
 
         // HPACK decompression bomb (repeating a large indexed dynamic entry) is rejected.
         let mut bomb = Vec::new();
         // Insert a ~3.5 KiB header into dynamic table (index 62): literal with incremental indexing (0x40), new name.
         bomb.push(0x40);
-        hpack_encode_int(&mut bomb, 7, 0x00, 1);
+        encode_int(&mut bomb, 7, 0x00, 1);
         bomb.push(b'x');
-        hpack_encode_int(&mut bomb, 7, 0x00, 3500);
+        encode_int(&mut bomb, 7, 0x00, 3500);
         bomb.extend(std::iter::repeat_n(b'a', 3500));
         // Repeat index 62 (0x80 | 62 = 0xbe) 1000 times -> ~3.5 MiB > MAX_DECODED_HEADERS (2 MiB).
         bomb.extend(std::iter::repeat_n(0xbe, 1000));
