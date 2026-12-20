@@ -808,8 +808,8 @@ fn answer_engine(mut r: impl io::BufRead, s: UnixStream, agents: &BTreeMap<Strin
             Ok(_) => {}
         }
         let sent = match agents.get(line.trim_end_matches('\n')).map(connect) {
-            Some(Ok(fd)) => send_fd(&s, b'1', Some(fd.as_raw_fd())),
-            _ => send_fd(&s, b'0', None),
+            Some(Ok(fd)) => send_fd(&s, b"1", Some(fd.as_raw_fd())),
+            _ => send_fd(&s, b"0", None),
         };
         if sent.is_err() {
             return;
@@ -819,10 +819,9 @@ fn answer_engine(mut r: impl io::BufRead, s: UnixStream, agents: &BTreeMap<Strin
 
 // ---------------------------------------------------------------- descriptors
 
-/// One byte, and `fd` with it when given (SCM_RIGHTS).
-pub fn send_fd(sock: &UnixStream, byte: u8, fd: Option<RawFd>) -> io::Result<()> {
-    let data = [byte];
-    let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut _, iov_len: 1 };
+/// `data`, not empty, and `fd` with it when given (SCM_RIGHTS).
+pub fn send_fd(sock: &UnixStream, data: &[u8], fd: Option<RawFd>) -> io::Result<()> {
+    let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut _, iov_len: data.len() };
     // SAFETY: CMSG_SPACE is a pure size computation.
     let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
     let mut control = vec![0u8; space];
