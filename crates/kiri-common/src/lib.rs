@@ -2,6 +2,7 @@
 //! use `std` (`kiri-proto` may not) but no other crate.
 
 pub mod frame;
+pub mod host;
 #[cfg(unix)]
 pub mod localtime;
 pub mod mounts;
