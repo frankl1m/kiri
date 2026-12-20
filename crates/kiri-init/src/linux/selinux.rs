@@ -17,9 +17,6 @@ pub use kiri_common::selinux::valid_context;
 
 use super::sys;
 
-/// `statfs.f_type` of procfs.
-const PROC_SUPER_MAGIC: i64 = 0x9fa0;
-
 /// `statfs.f_type` of selinuxfs.
 const SELINUX_MAGIC: i64 = 0xf97c_ff8c;
 
@@ -122,88 +119,13 @@ pub fn request(label: &str, now: bool) -> (&'static str, &[u8]) {
     if now { ("current", label.as_bytes()) } else { ("exec", label.as_bytes()) }
 }
 
-/// Opens a thread attribute file strictly inside procfs without crossing any
-/// mount boundary or following any symlink (blocks CVE-2025-52881 bind-mount
-/// redirection over `/proc/thread-self/attr/*`).
-fn open_proc_attr(rel: &str) -> io::Result<fs::File> {
-    use std::os::fd::{FromRawFd, OwnedFd, RawFd};
-
-    #[repr(C)]
-    struct OpenHow {
-        flags: u64,
-        mode: u64,
-        resolve: u64,
-    }
-    const RESOLVE_NO_XDEV: u64 = 0x01;
-    const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
-    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
-    const RESOLVE_BENEATH: u64 = 0x08;
-
-    // SAFETY: open("/proc", O_PATH | O_DIRECTORY | O_CLOEXEC) is safe.
-    let pfd = unsafe { libc::open(c"/proc".as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) };
-    if pfd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fresh descriptor.
-    let proc_dir = unsafe { OwnedFd::from_raw_fd(pfd) };
-    // SAFETY: fstatfs on a descriptor we own.
-    let pst = unsafe {
-        let mut st: libc::statfs = std::mem::zeroed();
-        if libc::fstatfs(proc_dir.as_raw_fd(), &mut st) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        st
-    };
-    #[allow(clippy::unnecessary_cast)]
-    if pst.f_type as i64 != PROC_SUPER_MAGIC {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "/proc is not procfs"));
-    }
-    let c_rel = CString::new(rel).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let how = OpenHow {
-        flags: (libc::O_WRONLY | libc::O_CLOEXEC) as u64,
-        mode: 0,
-        resolve: RESOLVE_BENEATH | RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
-    };
-    // SAFETY: openat2 with valid C string and OpenHow struct.
-    let fd = unsafe { libc::syscall(libc::SYS_openat2, proc_dir.as_raw_fd(), c_rel.as_ptr(), &how as *const OpenHow, std::mem::size_of::<OpenHow>()) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fresh descriptor.
-    Ok(unsafe { fs::File::from_raw_fd(fd as RawFd) })
-}
-
 /// Asks the kernel to transition this thread to `label` (see [`request`]).
-/// Opens `{pid}/task/{tid}/attr/...` via `openat2(RESOLVE_BENEATH|RESOLVE_NO_XDEV|
-/// RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS)` and verifies `PROC_SUPER_MAGIC`
-/// so neither a volume nor a bind-mounted procfs file can redirect the write.
 pub fn apply(label: &str, now: bool) -> io::Result<()> {
     if !valid_context(label) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid SELinux context {label:?}")));
     }
     let (file, bytes) = request(label, now);
-    // SAFETY: getpid and gettid have no preconditions.
-    let pid = unsafe { libc::getpid() };
-    let tid = unsafe { libc::syscall(libc::SYS_gettid) };
-    let mut f = match open_proc_attr(&format!("{pid}/task/{tid}/attr/selinux/{file}")) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => open_proc_attr(&format!("{pid}/task/{tid}/attr/{file}"))?,
-        r => r?,
-    };
-    // SAFETY: fstatfs fills a zeroed struct for a descriptor we own.
-    let st = unsafe {
-        let mut st: libc::statfs = std::mem::zeroed();
-        if libc::fstatfs(f.as_raw_fd(), &mut st) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        st
-    };
-    #[allow(clippy::unnecessary_cast)]
-    if st.f_type as i64 != PROC_SUPER_MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "the SELinux attribute file is not on procfs",
-        ));
-    }
+    let mut f = sys::open_thread_attr("SELinux", file)?;
     f.write_all(bytes)
 }
 

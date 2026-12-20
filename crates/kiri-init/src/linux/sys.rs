@@ -5,7 +5,7 @@ pub use kiri_common::mounts::{ReadOnlyKind, is_wsl, unescape_mount_path};
 use kiri_common::mounts::{ZFS_SUPER_MAGIC, format_readonly_storage_error, is_zfs_mountinfo, mountinfo_readonly, proc_mounts_readonly};
 use std::ffi::{CStr, CString};
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -474,6 +474,58 @@ pub fn openat2(dir: BorrowedFd<'_>, path: &CStr, flags: i32, mode: u64, resolve:
     }
     // SAFETY: a fresh descriptor nothing else owns.
     Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+/// `statfs.f_type` of procfs.
+const PROC_SUPER_MAGIC: i64 = 0x9fa0;
+
+/// Refuses, with `message`, a descriptor that is not on procfs.
+fn check_procfs(fd: BorrowedFd<'_>, message: &str) -> io::Result<()> {
+    // SAFETY: fstatfs fills a zeroed struct for an open descriptor.
+    let st = unsafe {
+        let mut st: libc::statfs = std::mem::zeroed();
+        if libc::fstatfs(fd.as_raw_fd(), &mut st) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        st
+    };
+    #[allow(clippy::unnecessary_cast)]
+    if st.f_type as i64 != PROC_SUPER_MAGIC {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
+    }
+    Ok(())
+}
+
+/// Opens a file of /proc for writing, strictly inside procfs: no mount
+/// boundary is crossed and no symlink followed (blocks CVE-2025-52881
+/// bind-mount redirection over `/proc/thread-self/attr/*`).
+fn open_proc_attr(rel: &str) -> io::Result<OwnedFd> {
+    // SAFETY: open with a constant path; the result is owned right away.
+    let fd = unsafe { libc::open(c"/proc".as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a fresh descriptor.
+    let proc_dir = unsafe { OwnedFd::from_raw_fd(fd) };
+    check_procfs(proc_dir.as_fd(), "/proc is not procfs")?;
+    let rel = CString::new(rel).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_XDEV | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS;
+    openat2(proc_dir.as_fd(), &rel, libc::O_WRONLY | libc::O_CLOEXEC, 0, resolve)
+}
+
+/// Opens for writing the calling thread's attribute `file` (`exec` or
+/// `current`) of a security module, `lsm` being its name as people write it:
+/// `attr/<lsm>/<file>`, or `attr/<file>` on kernels without that directory.
+/// Neither a volume nor a bind-mounted procfs file can redirect the write.
+pub fn open_thread_attr(lsm: &str, file: &str) -> io::Result<std::fs::File> {
+    // SAFETY: getpid and gettid have no preconditions.
+    let (pid, tid) = unsafe { (libc::getpid(), libc::syscall(libc::SYS_gettid)) };
+    let fd = match open_proc_attr(&format!("{pid}/task/{tid}/attr/{}/{file}", lsm.to_ascii_lowercase())) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => open_proc_attr(&format!("{pid}/task/{tid}/attr/{file}"))?,
+        r => r?,
+    };
+    check_procfs(fd.as_fd(), &format!("the {lsm} attribute file is not on procfs"))?;
+    Ok(fd.into())
 }
 
 /// Writes all of `data`, giving up silently on an error: a status byte or
