@@ -826,7 +826,10 @@ mod tests {
         let engine = engine();
         let c = opening(&engine);
         c.write(b"HTTP/1.1 101 UPGRADED\r\n\r\n43\r\n").unwrap();
-        pause();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while super::LOGS.pid.lock().unwrap().is_none() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         let mut pid = super::LOGS.pid.lock().unwrap();
         assert_eq!(*pid, Some(43));
         // It ends while the next log is taking its place.

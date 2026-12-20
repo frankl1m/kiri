@@ -473,9 +473,12 @@ mod tests {
                 }
                 c.write_all(b"HTTP/1.1 500 no\r\nContent-Length: 18\r\n\r\n{\"message\":\"gone\"}").unwrap();
                 drop(c);
-                std::thread::sleep(Duration::from_millis(300));
-                let shown = EMITTED.lock().unwrap().iter().any(|e| e.contains(r#""kind":"error""#));
-                assert_eq!(shown, !left, "{what}, left: {left}");
+                let shown = || EMITTED.lock().unwrap().iter().any(|e| e.contains(r#""kind":"error""#));
+                let until = std::time::Instant::now() + Duration::from_secs(if left { 1 } else { 20 });
+                while !shown() && std::time::Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert_eq!(shown(), !left, "{what}, left: {left}");
             }
         }
     }

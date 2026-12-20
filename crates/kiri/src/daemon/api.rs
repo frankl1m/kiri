@@ -8773,6 +8773,7 @@ mod tests {
         }
 
         // 2. Chunked request with trailers followed by GET /_ping on the same connection.
+        //    `[]` is refused at once; `{}` would log in to Docker Hub for real.
         {
             let (mut client, server) = UnixStream::pair().unwrap();
             let served = std::thread::spawn({
@@ -8782,7 +8783,7 @@ mod tests {
             client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             client
                 .write_all(
-                    b"POST /auth HTTP/1.1\r\nHost: d\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nX-Checksum: 1\r\n\r\nGET /_ping HTTP/1.1\r\nHost: d\r\nConnection: close\r\n\r\n",
+                    b"POST /auth HTTP/1.1\r\nHost: d\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n[]\r\n0\r\nX-Checksum: 1\r\n\r\nGET /_ping HTTP/1.1\r\nHost: d\r\nConnection: close\r\n\r\n",
                 )
                 .unwrap();
             let mut got = Vec::new();
@@ -8808,13 +8809,13 @@ mod tests {
             let mut interim = [0u8; 25];
             client.read_exact(&mut interim).unwrap();
             assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
-            client.write_all(b"{}").unwrap();
+            client.write_all(b"[]").unwrap();
             let mut rest = Vec::new();
             client.read_to_end(&mut rest).unwrap();
             drop(client);
             served.join().unwrap().unwrap();
             let rest = String::from_utf8_lossy(&rest);
-            assert!(rest.starts_with("HTTP/1.1 400 ") || rest.starts_with("HTTP/1.1 200 "), "{rest}");
+            assert!(rest.starts_with("HTTP/1.1 400 "), "{rest}");
         }
 
         // 4. Streamed 404 (PUT /archive on missing container) and early 400 (bad import repo)
