@@ -373,11 +373,6 @@ pub fn best_binary() -> Option<ForgeBinary> {
     resolve_binaries().0
 }
 
-#[allow(dead_code)]
-pub fn best_binary_path() -> Option<PathBuf> {
-    best_binary().map(|b| b.path)
-}
-
 /// Computes the worker Unix domain socket path for `state_dir`, falling back to
 /// a short `0700` directory in `/private/tmp` or `/tmp` when `state_dir` would
 /// overflow `sun_path`.

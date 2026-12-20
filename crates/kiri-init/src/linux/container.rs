@@ -1801,24 +1801,8 @@ fn map_rofs_error(base: &Path, writable: bool, err: io::Error) -> io::Error {
 static VOLATILE_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Mounts a container's root: its image layers under its writable layer,
-/// at `<containers>/<id>/rootfs`. Returns that path. Only `roots` calls
-/// this, which keeps it to one mount per container.
-#[allow(dead_code)]
-pub(super) fn mount_rootfs(paths: &Paths, id: &str, image_layers: &[&str], writable: bool) -> io::Result<PathBuf> {
-    mount_rootfs_opts_labeled(paths, id, image_layers, writable, false, None)
-}
-
-pub(super) fn mount_rootfs_opts_labeled(
-    paths: &Paths,
-    id: &str,
-    image_layers: &[&str],
-    writable: bool,
-    volatile: bool,
-    mount_label: Option<&str>,
-) -> io::Result<PathBuf> {
-    mount_rootfs_opts_userns(paths, id, image_layers, writable, volatile, mount_label, None)
-}
-
+/// at `<containers>/<id>/rootfs`. Returns that path. Only `roots` and the
+/// keeper call this, which keeps it to one mount per container.
 pub(super) fn mount_rootfs_opts_userns(
     paths: &Paths,
     id: &str,

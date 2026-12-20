@@ -1744,19 +1744,10 @@ impl Store {
         if require_seen { seen } else { true }
     }
 
-    /// Returns whether every image in `images.json` that references `digest`
-    /// has a registry pull source (and at least one image references it).
-    /// Locally loaded, built, committed, or imported layers have no registry
-    /// source and must keep their original host blobs so `docker save`
-    /// preserves `rootfs.diff_ids` and config digests (#1478).
-    pub fn is_blob_refetchable(&self, digest: &str) -> bool {
-        self.images()
-            .map(|images| Self::images_has_refetchable_only(&images, digest, true))
-            .unwrap_or(false)
-    }
-
     /// Evicts `digest` only if every referencing image in `images.json` can
-    /// re-fetch it from a registry (`is_blob_refetchable`). Holds `INDEX_LOCK`
+    /// re-fetch it from a registry. A layer loaded, built, committed or
+    /// imported here has no registry to come back from and keeps its blob, so
+    /// `docker save` preserves `rootfs.diff_ids` (#1478). Holds `INDEX_LOCK`
     /// across the index check and `BLOB_LOCK` pin-check/unlink so a concurrent
     /// local load cannot publish a shared layer and release its pin in between.
     pub fn evict_refetchable_blob(&self, digest: &str) -> u64 {
