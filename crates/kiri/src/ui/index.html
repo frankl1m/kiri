@@ -1260,7 +1260,7 @@ tr.row:hover td.actions .acts-row { background: linear-gradient(var(--fwd), tran
 .ssrow.has-def { grid-template-columns: auto minmax(0, 1fr) 12px; }
 .ssrow .ss-def { justify-self: end; max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-family: var(--ui-font); font-size: var(--fs-small); color: var(--muted); }
 .logbar .ssb, .port-row .ssb { height: 30px; }
-.port-row .ssb { background: var(--bg); font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+.port-row .ssb { background: var(--bg); font-family: var(--mono-font); }
 .bl-bar .ssb { height: 28px; }
 .regmenu .wpanel .ssb, .htpop .ssb { height: 26px; border-radius: 6px; padding-inline: 8px 6px; }
 .regmenu .wpanel .ssb { border: 1px solid var(--line); background: var(--panel); }
@@ -1521,11 +1521,11 @@ button.st-chip { cursor: pointer; } button.st-chip:hover { border-color: color-m
 #ports-form { max-height: calc(100% - 32px); grid-template-rows: auto auto auto minmax(0, 1fr) auto; overflow: hidden; }
 .port-list { display: grid; gap: 10px; align-content: start; overflow-y: auto; min-height: 0; padding: 2px; margin: -2px; }
 .port-row { display: grid; grid-template-columns: 1fr 18px 1fr 74px 30px; gap: 8px; align-items: center; }
-.port-row input, .port-row select { height: 30px; padding: 0 9px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font: var(--fs) ui-monospace, "SF Mono", Menlo, monospace; min-width: 0; }
+.port-row input, .port-row select { height: 30px; padding: 0 9px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font: var(--fs) var(--mono-font); min-width: 0; }
 .port-row .arrow { color: var(--faint); text-align: center; }
 .port-head { display: grid; grid-template-columns: 1fr 18px 1fr 74px 30px; gap: 8px; font-size: var(--fs-small); font-weight: 600; color: var(--faint); text-transform: uppercase; letter-spacing: .05em; }
 .dialog .row-end { display: flex; justify-content: space-between; gap: 8px; }
-.toasts { position: fixed; inset-inline-end: 18px; bottom: 18px; display: grid; gap: 8px; z-index: 9; }
+.toasts { position: fixed; inset-inline-end: 18px; bottom: var(--toasts-bottom, 36px); display: grid; gap: 8px; z-index: 9; }
 /* Images → Run: the "Started" note beside the button, pointing at it. */
 .run-tip { position: fixed; z-index: 9; transform: translate(calc(-100% - 10px), -50%); display: flex; align-items: center; gap: 8px; padding-block: 7px; padding-inline: 10px 8px;
            background: var(--raised); border: 1px solid color-mix(in srgb, var(--moss) 45%, var(--line)); border-radius: 9px; white-space: nowrap;
@@ -3476,7 +3476,10 @@ function applyPrefs() {
   const base = prefs.font === "System" ? '-apple-system, BlinkMacSystemFont, "SF Pro Text"' : `${quote(prefs.font)}, -apple-system`;
   r.setProperty("--ui-base", base);
   r.setProperty("--ui-font", `${base}, ${cjkFonts()}sans-serif`);
-  r.setProperty("--mono-font", prefs.mono === "System Mono" ? 'ui-monospace, "SF Mono", Menlo, monospace' : `${quote(prefs.mono)}, ui-monospace, Menlo, monospace`);
+  // On Linux WebKitGTK, `ui-monospace` is passed to Fontconfig as a literal
+  // name and can resolve to a proportional font instead of `monospace`.
+  const monoSys = LINUX ? "monospace" : 'ui-monospace, "SF Mono", Menlo, monospace';
+  r.setProperty("--mono-font", prefs.mono === "System Mono" ? monoSys : `${quote(prefs.mono)}, ${monoSys}`);
   const fpx = Number(prefs.fontSize);
   if (Number.isFinite(fpx) && Math.round(fpx) !== FONT_FS.def) {
     const px = Math.max(FONT_FS.min, Math.min(FONT_FS.max, Math.round(fpx)));
@@ -5158,7 +5161,7 @@ function ctxStep(e) {
 
 function drawCtxCard() {
   const el = $("ctxcard"), c = ctx.card;
-  if (!c) { el.hidden = true; el.innerHTML = ""; renderImportStrip(); return; }
+  if (!c) { el.hidden = true; el.innerHTML = ""; positionToasts(); renderImportStrip(); return; }
   const label = esc(ctxLabel(c.from)), app = esc(ui.status?.app || "Kiri"), n = c.done + c.failed;
   const body = !c.total ? `<div class="sub">${tr("Your {engine} images stay there. Bring them over any time from Settings → Import.", { engine: label })}</div>`
     : c.finished ? `<div class="sub">${c.failed ? trn(c.done, "Brought {n} item over from {engine}; {failed} failed (Settings → Import says why).", "Brought {n} items over from {engine}; {failed} failed (Settings → Import says why).", { engine: label, failed: c.failed }) : trn(c.done, "Brought {n} item over from {engine}.", "Brought {n} items over from {engine}.", { engine: label })}</div>`
@@ -5167,6 +5170,7 @@ function drawCtxCard() {
     <div class="head"><div class="ic ok">${UPD_ICON.ok}</div><div class="txt"><h4>${tr("docker now uses {app}", { app })}</h4>${body}</div></div>
     <div class="row-end"><span></span><span><button class="btn sm" data-ctxback>${tr("Switch back")}</button>${c.total ? ` <button class="btn sm" data-ctximages>${tr("Show Images")}</button>` : ""}</span></div>`;
   el.hidden = false;
+  positionToasts();
 }
 
 $("ctxcard").addEventListener("click", (ev) => {
@@ -8926,6 +8930,7 @@ function renderUpdate() {
       ${ui.forgeSnoozing ? `<span class="snooze">${btn(tr("Tomorrow"), 'data-forgeupd="snooze1"')}${btn(tr("In a week"), 'data-forgeupd="snooze7"')}</span>` : btn(tr("Snooze ▾"), 'data-forgeupd="snooze" aria-haspopup="true"')}
       <button class="skip" data-forgeupd="skip">${tr("Skip this version")}</button></div>`);
   } else el.innerHTML = crashCard();
+  positionToasts();
 }
 
 function forgeAction(a) {
@@ -9484,7 +9489,7 @@ function listenToast(e) {
   el.innerHTML = `<div class="yard" aria-hidden="true"><i></i><i></i><i class="box"></i><span class="tick">${TICK}</span></div>
     <div class="txt">${tr("{name} is listening on {ports}", { name: esc(e.name), ports: esc(listenPorts(e.ports)) })}<div class="dg-tacts"><button class="lnk" data-listenpub="${esc(e.id)}">${tr("Publish on {targets}", { targets: esc(listenTargets(e.ports)) })}</button></div></div><div class="life"></div>`;
   el.querySelector("[data-listenpub]").addEventListener("click", () => publishListening(e.id));
-  $("toasts").append(el);
+  appendToast(el);
   retire(el, 15000);
 }
 function publishListening(id) {
@@ -9515,7 +9520,7 @@ function oomToast(title, sub) {
   el.className = "oom toast"; el.setAttribute("role", "alert");
   el.innerHTML = `<span class="oic">${MEM_IC}</span><span class="t">${rlm()}<b>${esc(title)}</b> <span class="s">${esc(sub)}</span></span>${btn(tr("More memory"), "data-memmore")}<button class="btn ghost" data-oomx aria-label="${tr("Dismiss")}">✕</button>`;
   el.addEventListener("click", (ev) => { if (ev.target.closest("[data-oomx]")) el.remove(); else if (ev.target.closest("[data-memmore]")) { el.remove(); memMore(); } });
-  $("toasts").append(el);
+  appendToast(el);
   setTimeout(() => el.remove(), 15000);
 }
 function memMore() { prefs.tab = "resources"; show("settings"); }
@@ -9554,6 +9559,26 @@ function toastErrorKey(text) {
   }
   return s;
 }
+/* Keep corner toasts stacked above any visible bottom-right card (update,
+   crash, or context-switch card) so notifications never cover card buttons. */
+function positionToasts() {
+  const host = $("toasts");
+  if (!host) return;
+  let top = Infinity;
+  for (const el of [document.querySelector("#updcard .updcard"), $("ctxcard")]) {
+    if (!el || el.hidden) continue;
+    const r = el.getBoundingClientRect();
+    if (r.height > 0 && r.top < top) top = r.top;
+  }
+  if (Number.isFinite(top)) host.style.setProperty("--toasts-bottom", `${Math.max(36, Math.ceil(window.innerHeight - top + 8))}px`);
+  else host.style.removeProperty("--toasts-bottom");
+}
+function appendToast(el) {
+  positionToasts();
+  $("toasts").append(el);
+}
+window.addEventListener("resize", positionToasts);
+
 /* `open`: a container the toast is about; View opens its page. */
 function toast(kind, text, op, open, act, why) {
   const error = kind === "error", ms = error ? (op ? 10000 : 6000) : act ? 8000 : 3500;
@@ -9590,7 +9615,7 @@ function toast(kind, text, op, open, act, why) {
     el.dataset.errKey = errKey;
     recentErrToasts.set(errKey, { el, at: Date.now() });
   }
-  $("toasts").append(el);
+  appendToast(el);
   retire(el, ms, errKey ? () => {
     const cur = recentErrToasts.get(errKey);
     if (cur?.el === el) recentErrToasts.delete(errKey);
@@ -10286,7 +10311,7 @@ function removedToast(e) {
   el.setAttribute("role", "status");
   el.innerHTML = `<div class="yard" aria-hidden="true"><i></i><i></i><i class="box"></i></div>
     <div class="txt"><b>${tr("Removed {name}", { name: esc(e.name) })}</b><span class="sub">${freed}</span></div><div class="life"></div>`;
-  $("toasts").append(el);
+  appendToast(el);
   retire(el, 3500);
 }
 
@@ -10300,7 +10325,7 @@ function engineToast(e) {
   el.innerHTML = `<div class="yard" aria-hidden="true"><i></i><i></i><i class="box"></i>
       <span class="tick">${TICK}</span></div>
     <div class="txt"><b>${tr("Engine updated")}</b><span class="sub">${tr("Running Kiri {version} · back in {time}", { version: esc(e.version || ""), time: secs })}</span></div><div class="life"></div>`;
-  $("toasts").append(el);
+  appendToast(el);
   retire(el, 4000);
 }
 
@@ -10320,7 +10345,7 @@ function pulledToast(e) {
     const n = parseInt(e.icon[0], 16), lum = (0.2126 * (n >> 16) + 0.7152 * (n >> 8 & 255) + 0.0722 * (n & 255)) / 255;
     if (lum >= 0.22) el.querySelector(".box").style.background = `#${e.icon[0]}`;
   }
-  $("toasts").append(el);
+  appendToast(el);
   // The image list refreshes a moment after the pull; add the size when it does.
   const fill = () => {
     const img = ui.images.find((i) => i.RepoTags?.includes(e.name));
@@ -12580,7 +12605,7 @@ function shCapToast() {
     else if (ev.target.closest("[data-capdetails]")) { shCard(null); sh.open = null; show("share"); }
   });
   closable(el, () => el.remove());
-  $("toasts").append(el);
+  appendToast(el);
   if (ui.view === "containers" || K8S_VIEWS.has(ui.view)) render();
 }
 /* Closes a tunnel the window didn't open; one on another computer asks first. */
@@ -14056,7 +14081,7 @@ function holdRemove(v, xs, what) {
     <div class="txt"><b></b><span class="sub">${freed ? tr("Frees {size}", { size: `<em>${size(freed)}</em>` }) : xs.length === 1 ? tr("Undo brings it back") : tr("Undo brings them back")}</span></div>
     <button class="linkish" data-undo>${tr("Undo")}</button><div class="life"></div>`;
   el.querySelector("b").textContent = xs.length === 1 ? tr("Removed {name}", { name: L.name(xs[0]) }) : tr("Removed {n} {what}", { n: xs.length, what: tr(what || L.noun) });
-  $("toasts").append(el);
+  appendToast(el);
   const leave = retire(el, 6000, () => (b.undone ? dropBatch(b) : goBatch(b)));
   el.querySelector("[data-undo]").addEventListener("click", () => { b.undone = true; leave(); });
 }
@@ -14090,7 +14115,7 @@ function goneToast(b) {
   el.innerHTML = `<div class="yard" aria-hidden="true"><i></i><i></i>${'<i class="box"></i>'.repeat(Math.min(gone.length, 3))}</div>
     <div class="txt"><b></b>${freed ? `<span class="sub">${tr("Frees {size}", { size: `<em>${size(freed)}</em>` })}</span>` : ""}</div><div class="life"></div>`;
   el.querySelector("b").textContent = b.n === 1 ? tr("Removed {name}", { name: L.name(b.items[0]) }) : gone.length < b.n ? tr("Removed {gone} of {n} {what}", { gone: gone.length, n: b.n, what: tr(what) }) : tr("Removed {n} {what}", { n: b.n, what: tr(what) });
-  $("toasts").append(el);
+  appendToast(el);
   retire(el, gone.length > 1 ? 4500 : 3500);
 }
 // A batch's own removals don't each say so.

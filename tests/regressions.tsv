@@ -944,3 +944,7 @@ crates/kiri/src/daemon/ports.rs::a_held_connection_is_answered_once_the_port_too
 crates/kiri/src/hostrelay.rs::each_gateway_client_makes_one_connection	#1357	A client the relay didn't recognise made a second connection to the Windows service
 crates/kiri/src/hostrelay.rs::a_closed_port_is_refused_to_a_bridged_container	#1357	With br_netfilter the reset came from the relay's port, so a closed port hung instead of being refused
 crates/kiri/src/hostrelay.rs::neither_loopback_waits_for_the_other	#1357	Windows takes 2 s to refuse, so an IPv6-only service took that long to answer and a closed port 4 s
+crates/kiri/src/stale.rs::appimage_resolves_local_kiri_without_falling_back_to_distro_package	#1500	Linux AppImage window fell through to /usr/bin/kiri and falsely warned users to remove its own /usr/local/bin/kiri on PATH
+crates/kiri/src/hostaccess.rs::install_from_appimage_updates_existing_appimage_unit_even_with_distro_unit_present	#1500	Clicking Restart engine in a newer AppImage skipped updating /usr/local/bin/kiri when a distro kiri.service also existed, restarting the old engine binary
+tests/ui/toast-no-overlap-updcard.js	#1500	Corner toasts overlapped the update/restart card and obscured its action buttons
+tests/ui/linux-mono-font.js	#1500	Linux WebKitGTK resolved ui-monospace through Fontconfig to a proportional font, breaking terminal column alignment for ls and monospace text
