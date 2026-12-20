@@ -4,6 +4,8 @@
 pub mod b64;
 pub mod cgroup;
 pub mod frame;
+#[cfg(unix)]
+pub mod held;
 pub mod host;
 #[cfg(unix)]
 pub mod localtime;

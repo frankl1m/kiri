@@ -938,3 +938,4 @@ crates/kiri-init/src/linux/relay.rs::host_udp_sessions_relay_datagrams_from_brid
 crates/kiri/src/daemon/ports.rs::host_udp_refuses_what_host_bound_refuses	#1328	The host's UDP relay dialed the loopback for what the TCP one refuses
 crates/kiri-init/src/linux/relay.rs::stalled_half_closed_relay_is_retired_and_frees_its_descriptors	#1329	The guest relay worker retired a half-closed session only when its peer sent FIN, so a FIN_WAIT2 peer held two descriptors forever until RLIMIT_NOFILE was spent and every outbound TCP connection in the VM was reset
 crates/kiri/src/daemon/api.rs::an_image_pulled_by_digest_is_listed_by_it	#1507	docker images hid an image pulled by digest, and the window offered it for removal as untagged
+crates/kiri/src/hostrelay.rs::a_port_closed_on_windows_is_refused_through_the_gateway	#1357	In WSL every port of host.docker.internal accepted the connection, so a closed one looked open

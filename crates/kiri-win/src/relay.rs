@@ -165,7 +165,7 @@ fn start(distro: Option<String>, kiri: String) -> io::Result<Arc<Relay>> {
     });
     // Ask WSL immediately to bind 192.168.65.254 and install its nftables DNAT.
     // An older `kiri hostrelay` ignores unknown frame kinds cleanly.
-    let _ = hostrelay::send(&relay.out, hostrelay::LISTEN_HOST, 0, &[]);
+    let _ = hostrelay::send(&relay.out, hostrelay::LISTEN_HOST, 0, &hostrelay::listen_host());
     let r = relay.clone();
     if let Err(e) = crate::win::spawn_thread("kiri-hostrelay", move || {
         let (a, p, h) = (r.clone(), r.clone(), r.clone());

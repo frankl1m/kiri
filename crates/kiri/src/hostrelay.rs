@@ -24,6 +24,11 @@
 #![allow(dead_code)]
 
 use kiri_common::frame::{header, read_frame};
+#[cfg(target_os = "linux")]
+use kiri_common::{
+    held::{self, Holds, Key},
+    netlink::{NF_ACCEPT, Queue},
+};
 use std::collections::HashMap;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -31,8 +36,11 @@ use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
-/// WSL → Windows: a connection to the proxy or host-gateway on the port in the data (u16 BE).
+/// WSL → Windows: a connection to the proxy or host-gateway on the port in the data (u16 BE);
+/// then 1 to be told with OPENED when it is made.
 pub const OPEN: u8 = 1;
 pub const DATA: u8 = 2;
 /// No more data from this side (a half-close).
@@ -45,17 +53,26 @@ pub const LISTEN: u8 = 6;
 /// it (both u16 BE); 0 when it could not listen.
 pub const LISTENING: u8 = 7;
 /// Windows → WSL: start the dynamic `192.168.65.254` catch-all host-gateway
-/// listener (empty data, or 4-byte IPv4 override).
+/// listener (empty data, or a 4-byte IPv4 override; then 1 when this end
+/// knows OPENED).
 pub const LISTEN_HOST: u8 = 8;
 /// WSL → Windows: the distro's catch-all host-gateway port (u16 BE), or 0
 /// when it could not listen or configure nftables.
 pub const LISTENING_HOST: u8 = 9;
+/// Windows → WSL: the connection asked for with OPEN is made (#1357).
+pub const OPENED: u8 = 10;
 
 /// What `host.docker.internal`, `host.kiri.internal`, and `host-gateway`
 /// resolve to inside WSL 2 containers when the Windows host relay is active,
 /// matching Docker Desktop.
 pub const WSL_HOST_ADDR: [u8; 4] = [192, 168, 65, 254];
 pub const WSL_HOST_ADDR_STR: &str = "192.168.65.254";
+
+/// LISTEN_HOST's data from this version: `dial_side` knows OPENED.
+pub fn listen_host() -> [u8; 5] {
+    let [a, b, c, d] = WSL_HOST_ADDR;
+    [a, b, c, d, 1]
+}
 
 /// True when running under Microsoft's WSL 2 kernel.
 pub fn is_wsl() -> bool {
@@ -393,7 +410,7 @@ pub fn listen_side(input: impl Read, out: &Out) -> io::Result<()> {
                     Some(hg) => hg.port,
                     None => {
                         let addr: [u8; 4] = data.get(..4).and_then(|b| b.try_into().ok()).unwrap_or(WSL_HOST_ADDR);
-                        match start_host_gateway(addr, &conns, out, &next) {
+                        match start_host_gateway(addr, data.get(4) == Some(&1), &conns, out, &next) {
                             Ok(hg) => {
                                 let p = hg.port;
                                 host_gateway = Some(hg);
@@ -407,7 +424,13 @@ pub fn listen_side(input: impl Read, out: &Out) -> io::Result<()> {
                 let port: u16 = 0;
                 send(out, LISTENING_HOST, 0, &port.to_be_bytes())?;
             }
-            _ => conns.dispatch(kind, id, data),
+            _ => {
+                #[cfg(target_os = "linux")]
+                if let (OPENED | CLOSE, Some(g)) = (kind, host_gateway.as_ref().and_then(|g| g.gate.as_ref())) {
+                    g.answer(id, kind == OPENED);
+                }
+                conns.dispatch(kind, id, data);
+            }
         }
     }
     Ok(())
@@ -508,6 +531,7 @@ struct HostGateway {
     addr: [u8; 4],
     port: u16,
     pid: u32,
+    gate: Option<Arc<Gate>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -547,55 +571,134 @@ fn original_dst_port(fd: std::os::fd::RawFd, host_addr: [u8; 4]) -> Option<u16> 
     }
 }
 
-/// Assigns `addr/32` to `lo`, binds a catch-all TCP listener on `addr:0`,
-/// installs `table ip kiri_host` nftables DNAT + input guard rules, and spawns
-/// the accept loop that extracts each connection's target port via
-/// `SO_ORIGINAL_DST`.
+/// Connections to the host gateway wait here for Windows' answer, so a port
+/// nobody listens on there is refused (see `kiri_common::held`).
 #[cfg(target_os = "linux")]
-fn start_host_gateway(addr: [u8; 4], conns: &Arc<Conns>, out: &Out, next: &Arc<AtomicU32>) -> io::Result<HostGateway> {
+struct Gate {
+    queue: Queue,
+    /// By the client's connection: the relay's, and what came for it already.
+    holds: Mutex<Holds<(u32, Receiver<Op>)>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Gate {
+    fn new() -> io::Result<Gate> {
+        let mut last = io::Error::from(io::ErrorKind::AddrInUse);
+        for num in held::QUEUES {
+            match Queue::bind(host_net::socket(libc::NETLINK_NETFILTER)?, num, held::COPY_RANGE) {
+                Ok(queue) => return Ok(Gate { queue, holds: Mutex::default() }),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    fn holds(&self) -> std::sync::MutexGuard<'_, Holds<(u32, Receiver<Op>)>> {
+        self.holds.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn release(&self, packets: &[u32], open: bool) {
+        for &p in packets {
+            self.queue.verdict(p, NF_ACCEPT, (!open).then_some(held::REFUSED));
+        }
+    }
+
+    /// Windows said whether connection `id` is made.
+    fn answer(&self, id: u32, open: bool) {
+        let mut holds = self.holds();
+        let key = holds.waiting().find(|(_, c)| c.0 == id).map(|(k, _)| k);
+        if let Some(key) = key {
+            let packets = holds.answer(key, open, Instant::now());
+            self.release(&packets, open);
+        }
+    }
+
+    /// Asks Windows for a connection for each first packet, until the relay ends.
+    fn run(&self, conns: &Arc<Conns>, out: &Out, next: &AtomicU32) {
+        loop {
+            let packets = match self.queue.packets() {
+                Ok(p) => p,
+                // The read's timeout: a moment to look at what waited too long.
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => Vec::new(),
+                Err(_) => {
+                    std::thread::sleep(ACCEPT_ERR_BACKOFF);
+                    Vec::new()
+                }
+            };
+            if conns.state().closed {
+                return;
+            }
+            let (late, gone) = self.holds().expire(Instant::now());
+            self.release(&late, false);
+            for (id, _) in gone {
+                conns.close(id);
+                let _ = send(out, CLOSE, id, &[]);
+            }
+            for p in packets {
+                let Some(key) = held::key(&p) else {
+                    self.release(&[p.id], true);
+                    continue;
+                };
+                let mut holds = self.holds();
+                match holds.seen(key, p.id) {
+                    Some(true) => self.release(&[p.id], true),
+                    Some(false) => {}
+                    None => {
+                        let id = next.fetch_add(1, Ordering::SeqCst);
+                        let Some(rx) = conns.open(id) else { return };
+                        holds.hold(key, p.id, (id, rx), Instant::now());
+                        // Not while `out` may wait: `answer` needs the lock.
+                        drop(holds);
+                        let [hi, lo] = key.port.to_be_bytes();
+                        if send(out, OPEN, id, &[hi, lo, 1]).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The relay's connection already made for the one accepted as `s`.
+    fn claim(&self, s: &TcpStream, port: u16) -> Option<(u32, Receiver<Op>)> {
+        let std::net::SocketAddr::V4(peer) = s.peer_addr().ok()? else { return None };
+        self.holds().claim(Key { client: (peer.ip().octets(), peer.port()), port })
+    }
+}
+
+/// Binds the catch-all listener on `addr` and installs its nftables. With
+/// `answers`, connections wait for Windows' answer where the kernel can.
+#[cfg(target_os = "linux")]
+fn open_host_gateway(addr: [u8; 4], answers: bool) -> io::Result<(TcpListener, u16, Option<Arc<Gate>>)> {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::from(addr), 0))?;
+    let port = listener.local_addr()?.port();
+    if answers
+        && let Ok(gate) = Gate::new()
+        && host_net::install_nft(addr, port, Some(gate.queue.num())).is_ok()
+    {
+        return Ok((listener, port, Some(Arc::new(gate))));
+    }
+    host_net::install_nft(addr, port, None)?;
+    Ok((listener, port, None))
+}
+
+/// Takes the gateway's connections, in threads that end with the relay.
+#[cfg(target_os = "linux")]
+fn serve_host_gateway(
+    listener: TcpListener,
+    addr: [u8; 4],
+    gate: Option<Arc<Gate>>,
+    conns: &Arc<Conns>,
+    out: &Out,
+    next: &Arc<AtomicU32>,
+) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    let pid = std::process::id();
-    let (listener, port, added) = acquire_host_gateway(
-        std::path::Path::new(HOST_LOCK_FILE),
-        std::path::Path::new(HOST_PID_FILE),
-        pid,
-        || {
-            let added = host_net::add_lo_addr(addr)?;
-            let listener = match TcpListener::bind((std::net::Ipv4Addr::from(addr), 0)) {
-                Ok(l) => l,
-                Err(e) => {
-                    if added {
-                        let _ = host_net::del_lo_addr(addr);
-                    }
-                    return Err(e);
-                }
-            };
-            let port = match listener.local_addr() {
-                Ok(a) => a.port(),
-                Err(e) => {
-                    if added {
-                        let _ = host_net::del_lo_addr(addr);
-                    }
-                    return Err(e);
-                }
-            };
-            if let Err(e) = host_net::install_nft(addr, port) {
-                if added {
-                    let _ = host_net::del_lo_addr(addr);
-                }
-                return Err(e);
-            }
-            Ok((listener, port, added))
-        },
-        |(_listener, _port, added)| {
-            let _ = host_net::remove_nft();
-            if added {
-                let _ = host_net::del_lo_addr(addr);
-            }
-        },
-    )?;
+    if let Some(gate) = gate.clone() {
+        let (conns, out, next) = (conns.clone(), out.clone(), next.clone());
+        std::thread::Builder::new().name("kiri-hostrelay-hold".into()).spawn(move || gate.run(&conns, &out, &next))?;
+    }
     let (conns, out, next) = (conns.clone(), out.clone(), next.clone());
-    if let Err(e) = std::thread::Builder::new().name("kiri-hostrelay-gw".into()).spawn(move || {
+    std::thread::Builder::new().name("kiri-hostrelay-gw".into()).spawn(move || {
         for s in listener.incoming() {
             let s = match s {
                 Ok(s) => s,
@@ -610,6 +713,10 @@ fn start_host_gateway(addr: [u8; 4], conns: &Arc<Conns>, out: &Out, next: &Arc<A
                 let _ = s.shutdown(Shutdown::Both);
                 continue;
             };
+            if let Some((id, rx)) = gate.as_ref().and_then(|g| g.claim(&s, target)) {
+                attach(&conns, &out, id, rx, s);
+                continue;
+            }
             let id = next.fetch_add(1, Ordering::SeqCst);
             let Some(rx) = conns.open(id) else {
                 let _ = s.shutdown(Shutdown::Both);
@@ -622,7 +729,47 @@ fn start_host_gateway(addr: [u8; 4], conns: &Arc<Conns>, out: &Out, next: &Arc<A
             }
             attach(&conns, &out, id, rx, s);
         }
-    }) {
+    })?;
+    Ok(())
+}
+
+/// Assigns `addr/32` to `lo`, binds a catch-all TCP listener on `addr:0`,
+/// installs `table ip kiri_host` nftables DNAT + input guard rules, and spawns
+/// the accept loop that extracts each connection's target port via
+/// `SO_ORIGINAL_DST`.
+#[cfg(target_os = "linux")]
+fn start_host_gateway(
+    addr: [u8; 4],
+    answers: bool,
+    conns: &Arc<Conns>,
+    out: &Out,
+    next: &Arc<AtomicU32>,
+) -> io::Result<HostGateway> {
+    let pid = std::process::id();
+    let (listener, port, gate, added) = acquire_host_gateway(
+        std::path::Path::new(HOST_LOCK_FILE),
+        std::path::Path::new(HOST_PID_FILE),
+        pid,
+        || {
+            let added = host_net::add_lo_addr(addr)?;
+            match open_host_gateway(addr, answers) {
+                Ok((listener, port, gate)) => Ok((listener, port, gate, added)),
+                Err(e) => {
+                    if added {
+                        let _ = host_net::del_lo_addr(addr);
+                    }
+                    Err(e)
+                }
+            }
+        },
+        |(_, _, _, added)| {
+            let _ = host_net::remove_nft();
+            if added {
+                let _ = host_net::del_lo_addr(addr);
+            }
+        },
+    )?;
+    if let Err(e) = serve_host_gateway(listener, addr, gate.clone(), conns, out, next) {
         release_host_gateway(
             std::path::Path::new(HOST_LOCK_FILE),
             std::path::Path::new(HOST_PID_FILE),
@@ -636,7 +783,7 @@ fn start_host_gateway(addr: [u8; 4], conns: &Arc<Conns>, out: &Out, next: &Arc<A
         );
         return Err(e);
     }
-    Ok(HostGateway { addr, port, pid })
+    Ok(HostGateway { addr, port, pid, gate })
 }
 
 /// Minimal rtnetlink and nf_tables netlink helpers for WSL 2's catch-all
@@ -644,12 +791,13 @@ fn start_host_gateway(addr: [u8; 4], conns: &Arc<Conns>, out: &Out, next: &Arc<A
 /// WSL distros with neither `ip` nor `nft` binaries).
 #[cfg(target_os = "linux")]
 mod host_net {
+    use kiri_common::held;
+    use kiri_common::netlink::{Msg, nfgen};
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     const NLMSG_ERROR: u16 = 2;
     const NLMSG_DONE: u16 = 3;
-    const NLM_F_REQUEST: u16 = 0x1;
     const NLM_F_ACK: u16 = 0x4;
     const NLM_F_EXCL: u16 = 0x200;
     const NLM_F_CREATE: u16 = 0x400;
@@ -674,69 +822,14 @@ mod host_net {
     /// host-gateway traffic is never caught by published-port DNAT rules.
     const NAT_PRIORITY: i32 = -110;
 
-    pub struct Msg {
-        pub buf: Vec<u8>,
-        nests: Vec<usize>,
-    }
-
-    fn pad(buf: &mut Vec<u8>) {
-        while buf.len() % 4 != 0 {
-            buf.push(0);
+    pub fn socket(protocol: i32) -> io::Result<OwnedFd> {
+        // SAFETY: plain socket creation; owned immediately.
+        let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, protocol) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
         }
-    }
-
-    impl Msg {
-        fn new(ty: u16, flags: u16) -> Self {
-            let mut buf = vec![0u8; 16];
-            buf[4..6].copy_from_slice(&ty.to_ne_bytes());
-            buf[6..8].copy_from_slice(&(flags | NLM_F_REQUEST).to_ne_bytes());
-            Self { buf, nests: Vec::new() }
-        }
-
-        fn raw(&mut self, bytes: &[u8]) -> &mut Self {
-            self.buf.extend_from_slice(bytes);
-            pad(&mut self.buf);
-            self
-        }
-
-        fn attr(&mut self, ty: u16, data: &[u8]) -> &mut Self {
-            self.buf.extend_from_slice(&((4 + data.len()) as u16).to_ne_bytes());
-            self.buf.extend_from_slice(&ty.to_ne_bytes());
-            self.buf.extend_from_slice(data);
-            pad(&mut self.buf);
-            self
-        }
-
-        fn attr_str(&mut self, ty: u16, s: &str) -> &mut Self {
-            let mut v = s.as_bytes().to_vec();
-            v.push(0);
-            self.attr(ty, &v)
-        }
-
-        fn attr_be32(&mut self, ty: u16, v: u32) -> &mut Self {
-            self.attr(ty, &v.to_be_bytes())
-        }
-
-        fn nest(&mut self, ty: u16) -> &mut Self {
-            self.nests.push(self.buf.len());
-            self.buf.extend_from_slice(&[0, 0]);
-            self.buf.extend_from_slice(&(ty | 0x8000).to_ne_bytes());
-            self
-        }
-
-        fn end(&mut self) -> &mut Self {
-            let start = self.nests.pop().expect("nest() before end()");
-            let len = (self.buf.len() - start) as u16;
-            self.buf[start..start + 2].copy_from_slice(&len.to_ne_bytes());
-            self
-        }
-
-        fn finish(&mut self, seq: u32) -> &[u8] {
-            let len = self.buf.len() as u32;
-            self.buf[0..4].copy_from_slice(&len.to_ne_bytes());
-            self.buf[8..12].copy_from_slice(&seq.to_ne_bytes());
-            &self.buf
-        }
+        // SAFETY: `fd` is a fresh descriptor owned only here.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
     struct Netlink {
@@ -747,14 +840,7 @@ mod host_net {
 
     impl Netlink {
         fn open(protocol: i32) -> io::Result<Self> {
-            // SAFETY: plain socket creation; owned immediately.
-            let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, protocol) };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: `fd` is a fresh descriptor owned only here.
-            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-            Ok(Self { fd, seq: 1, buf: vec![0u8; 16 * 1024] })
+            Ok(Self { fd: socket(protocol)?, seq: 1, buf: vec![0u8; 16 * 1024] })
         }
 
         fn request(&mut self, msgs: &mut [Msg]) -> io::Result<()> {
@@ -845,13 +931,6 @@ mod host_net {
         }
     }
 
-    fn nfgen(family: u8, res_id: u16) -> [u8; 4] {
-        let mut b = [0u8; 4];
-        b[0] = family;
-        b[2..4].copy_from_slice(&res_id.to_be_bytes());
-        b
-    }
-
     fn nft(msg: u16, flags: u16) -> Msg {
         let mut m = Msg::new((NFNL_SUBSYS_NFTABLES << 8) | msg, flags);
         m.raw(&nfgen(libc::NFPROTO_IPV4 as u8, 0));
@@ -925,7 +1004,8 @@ mod host_net {
         rule
     }
 
-    pub fn install_batch(addr: [u8; 4], port: u16) -> Vec<Msg> {
+    /// With `queue`, first packets wait there before they reach the listener.
+    pub fn install_batch(addr: [u8; 4], port: u16, queue: Option<u16>) -> Vec<Msg> {
         let mut begin = Msg::new(NFNL_MSG_BATCH_BEGIN, 0);
         begin.raw(&nfgen(libc::AF_UNSPEC as u8, NFNL_SUBSYS_NFTABLES));
         let [add, delete] = clear_table();
@@ -936,7 +1016,7 @@ mod host_net {
         let input = chain("input", 1, 0, "filter");
         let mut end = Msg::new(NFNL_MSG_BATCH_END, 0);
         end.raw(&nfgen(libc::AF_UNSPEC as u8, NFNL_SUBSYS_NFTABLES));
-        vec![
+        let mut batch = vec![
             begin,
             add,
             delete,
@@ -947,13 +1027,26 @@ mod host_net {
             dnat_rule("prerouting", addr, port, true),
             dnat_rule("output", addr, port, false),
             input_guard_rule(addr),
-            end,
-        ]
+        ];
+        if let Some(queue) = queue {
+            batch.extend([
+                chain("mark_pre", 0, held::MARK_PRIORITY, "filter"),
+                chain("mark_out", 3, held::MARK_PRIORITY, "filter"),
+                chain("hold", 1, held::HOLD_PRIORITY, "filter"),
+                chain("refuse", 1, held::REFUSE_PRIORITY, "filter"),
+                held::mark_rule(TABLE, "mark_pre", addr, true),
+                held::mark_rule(TABLE, "mark_out", addr, false),
+                held::hold_rule(TABLE, "hold", port, queue),
+                held::refuse_rule(TABLE, "refuse"),
+            ]);
+        }
+        batch.push(end);
+        batch
     }
 
-    pub fn install_nft(addr: [u8; 4], port: u16) -> io::Result<()> {
+    pub fn install_nft(addr: [u8; 4], port: u16, queue: Option<u16>) -> io::Result<()> {
         let mut nl = Netlink::open(libc::NETLINK_NETFILTER)?;
-        nl.request(&mut install_batch(addr, port))
+        nl.request(&mut install_batch(addr, port, queue))
     }
 
     pub fn remove_nft() -> io::Result<()> {
@@ -993,11 +1086,18 @@ pub fn dial_side_with_host(
                     send(out, CLOSE, id, &[])?;
                     continue;
                 };
+                let answer = data.get(2) == Some(&1);
                 // Data that arrives while it dials waits in the queue.
                 let Some(rx) = conns.open(id) else { continue };
                 let (c, o) = (conns.clone(), out.clone());
                 let dialling = std::thread::Builder::new().spawn(move || match dial(target) {
-                    Ok(s) => attach(&c, &o, id, rx, s),
+                    Ok(s) => {
+                        // First: the WSL end lets the client in on this.
+                        if answer {
+                            let _ = send(&o, OPENED, id, &[]);
+                        }
+                        attach(&c, &o, id, rx, s);
+                    }
                     Err(_) => {
                         c.close(id);
                         let _ = send(&o, CLOSE, id, &[]);
@@ -1658,9 +1758,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn host_gateway_nft_batch_matches_bridges_output_and_guards_input() {
-        let batch = host_net::install_batch(WSL_HOST_ADDR, 45678);
+        let batch = host_net::install_batch(WSL_HOST_ADDR, 45678, None);
         assert_eq!(batch.len(), 11);
-        let has = |m: &host_net::Msg, needle: &[u8]| m.buf.windows(needle.len()).any(|w| w == needle);
+        assert_eq!(host_net::install_batch(WSL_HOST_ADDR, 45678, Some(1)).len(), 19, "the chains and rules that hold");
+        let has = |m: &kiri_common::netlink::Msg, needle: &[u8]| m.buf.windows(needle.len()).any(|w| w == needle);
         let pre = &batch[7];
         let out = &batch[8];
         let guard = &batch[9];
@@ -1673,5 +1774,115 @@ mod tests {
         let mut lo_full = [0u8; 16];
         lo_full[..2].copy_from_slice(b"lo");
         assert!(has(guard, b"input\0") && has(guard, &WSL_HOST_ADDR) && has(guard, &lo_full));
+    }
+
+    /// Runs the calling test again in a network and a /run of its own; true
+    /// in that run. Where the system doesn't allow one, the test ends there.
+    #[cfg(target_os = "linux")]
+    fn in_own_network(test: &str) -> bool {
+        use std::os::unix::process::CommandExt;
+        const VAR: &str = "KIRI_TEST_OWN_NETWORK";
+        if std::env::var_os(VAR).is_some() {
+            // SAFETY: this process's own mounts and its own loopback.
+            unsafe {
+                assert_eq!(libc::mount(c"tmpfs".as_ptr(), c"/run".as_ptr(), c"tmpfs".as_ptr(), 0, std::ptr::null()), 0, "{}", io::Error::last_os_error());
+                let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+                let mut ifr: libc::ifreq = std::mem::zeroed();
+                ifr.ifr_name[0] = b'l' as _;
+                ifr.ifr_name[1] = b'o' as _;
+                ifr.ifr_ifru.ifru_flags = libc::IFF_UP as _;
+                assert_eq!(libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &ifr), 0, "{}", io::Error::last_os_error());
+                libc::close(fd);
+            }
+            return true;
+        }
+        // SAFETY: neither call has preconditions.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let maps = [("uid_map", format!("0 {uid} 1")), ("setgroups", "deny".into()), ("gid_map", format!("0 {gid} 1"))];
+        let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+        again.args(["--exact", test, "--nocapture"]).env(VAR, "1");
+        // SAFETY: the child only makes system calls and small allocations, which glibc allows after a fork.
+        unsafe {
+            again.pre_exec(move || {
+                if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWNS) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                for (file, text) in &maps {
+                    std::fs::write(format!("/proc/self/{file}"), text)?;
+                }
+                Ok(())
+            });
+        }
+        match again.status() {
+            Ok(status) => assert!(status.success(), "{status}"),
+            Err(e) => eprintln!("skipped: no network of its own here: {e}"),
+        }
+        false
+    }
+
+    /// Both ends with the host gateway up; `data` is LISTEN_HOST's.
+    #[cfg(target_os = "linux")]
+    fn gateway(data: &[u8]) -> Out {
+        let (wsl, win) = UnixStream::pair().unwrap();
+        let wsl_out: Out = Arc::new(Mutex::new(wsl.try_clone().unwrap()));
+        let win_out: Out = Arc::new(Mutex::new(win.try_clone().unwrap()));
+        std::thread::spawn(move || listen_side(wsl, &wsl_out));
+        let (o, (up, is_up)) = (win_out.clone(), std::sync::mpsc::channel());
+        std::thread::spawn(move || dial_side_with_host(win, &o, |_| true, |_, _| {}, move |p| up.send(p).unwrap()));
+        send(&win_out, LISTEN_HOST, 0, data).unwrap();
+        assert_ne!(is_up.recv_timeout(Duration::from_secs(10)).unwrap(), 0, "no gateway");
+        win_out
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_port_closed_on_windows_is_refused_through_the_gateway() {
+        if !in_own_network("hostrelay::tests::a_port_closed_on_windows_is_refused_through_the_gateway") {
+            return;
+        }
+        let connect = |port: u16| TcpStream::connect_timeout(&(WSL_HOST_ADDR, port).into(), Duration::from_secs(8));
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = server.local_addr().unwrap().port();
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let taken = Arc::new(AtomicU32::new(0));
+        let t = taken.clone();
+        std::thread::spawn(move || {
+            for s in server.incoming() {
+                t.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut s = s.unwrap();
+                    // Speaks first, as SSH or MySQL do: it can arrive before the client is let in.
+                    s.write_all(b"hi ").unwrap();
+                    let mut got = Vec::new();
+                    s.read_to_end(&mut got).unwrap();
+                    s.write_all(&got).unwrap();
+                });
+            }
+        });
+
+        let out = gateway(&listen_host());
+        let clients: Vec<_> = (0..40u32)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    let e = connect(closed).expect_err("a closed port looked open");
+                    assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused, "{e}");
+                    let mut s = connect(open).unwrap();
+                    s.write_all(i.to_string().as_bytes()).unwrap();
+                    s.shutdown(Shutdown::Write).unwrap();
+                    let mut got = String::new();
+                    s.read_to_string(&mut got).unwrap();
+                    assert_eq!(got, format!("hi {i}"));
+                })
+            })
+            .collect();
+        for c in clients {
+            c.join().unwrap();
+        }
+        assert_eq!(taken.load(Ordering::SeqCst), 40, "one connection to the service for each client");
+        drop(out);
+
+        // A Windows end from before this one doesn't answer: taken at once, as then.
+        let _old = gateway(&WSL_HOST_ADDR);
+        connect(closed).expect("without answers every port is let in");
     }
 }
