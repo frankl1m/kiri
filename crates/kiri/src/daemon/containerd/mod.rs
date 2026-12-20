@@ -47,7 +47,7 @@ pub mod version;
 
 use std::collections::HashMap;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -177,7 +177,7 @@ pub fn start(engine: Arc<Engine>) -> io::Result<PathBuf> {
     // containerd/CRI state exists outside node mode) CRI/task state until the
     // first client connects on cri.sock or an engine client arrives via vsock,
     // so daemons serving only the Docker API do not fault gRPC/CRI pages into RSS.
-    let wake_r = match make_wake_pipe() {
+    let wake_r = match kiri_vmm::wake_pipe() {
         Ok((r, w)) => {
             let _ = GRPC_WAKE.set(w);
             Some(r)
@@ -248,26 +248,6 @@ static LISTENING: OnceLock<()> = OnceLock::new();
 
 static GRPC_WAKE: OnceLock<OwnedFd> = OnceLock::new();
 static GRPC_READY: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
-
-fn make_wake_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [-1i32; 2];
-    // SAFETY: valid 2-int array for pipe(2).
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    for fd in fds {
-        // SAFETY: setting FD_CLOEXEC and O_NONBLOCK on freshly created pipe fds.
-        unsafe {
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            let fl = libc::fcntl(fd, libc::F_GETFL);
-            if fl >= 0 {
-                libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
-            }
-        }
-    }
-    // SAFETY: fresh owned descriptors returned by pipe(2).
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
-}
 
 fn wait_for_first_client(listener_fd: std::os::fd::RawFd, wake_r: Option<OwnedFd>) {
     let mut pfds = [

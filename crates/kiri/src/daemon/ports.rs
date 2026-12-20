@@ -1001,7 +1001,7 @@ impl Forwards {
         let mut wake = Vec::new();
         let mut threads = Vec::new();
         if let Some(l) = listener {
-            let (wake_r, wake_w) = pipe().unwrap();
+            let (wake_r, wake_w) = kiri_vmm::pipe().unwrap();
             wake.push(wake_w);
             threads.push(
                 std::thread::Builder::new()
@@ -1061,32 +1061,6 @@ impl Drop for Forwards {
             f();
         }
     }
-}
-
-/// A wake pipe: closing the write end stops a listener's thread. Both ends
-/// are close-on-exec: a child the daemon starts later (on a Linux host, the
-/// agent) would otherwise hold a copy of the write end, the pipe would never
-/// close, and stopping the listener would wait forever.
-pub(super) fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0; 2];
-    // SAFETY: `fds` has room for the two descriptors pipe2/pipe writes.
-    #[cfg(target_os = "linux")]
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    #[cfg(not(target_os = "linux"))]
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: pipe succeeded, so both are fresh and ours.
-    let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    for fd in [&r, &w] {
-        // SAFETY: F_SETFD on a descriptor we own.
-        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok((r, w))
 }
 
 fn kernel_host_ip(ip: &str) -> Option<[u8; 4]> {
@@ -1645,7 +1619,7 @@ fn start_checked(
         listeners = res.relay_tcp;
     }
     for (b, rep_ip, _bind_ip, port, loopback_only, sock) in udp {
-        let (wake_r, wake_w) = pipe()?;
+        let (wake_r, wake_w) = kiri_vmm::pipe()?;
         fw.wake.push(wake_w);
         let vm = vm.clone();
         let container_port = b.container_port;
@@ -1691,7 +1665,7 @@ fn start_checked(
         }
     }
     for ((b, rep_ip, _bind_ip, port, loopback_only, listener), nat) in listeners.into_iter().zip(nat) {
-        let (wake_r, wake_w) = pipe()?;
+        let (wake_r, wake_w) = kiri_vmm::pipe()?;
         fw.wake.push(wake_w);
         let vm = vm.clone();
         let container_port = b.container_port;
@@ -2161,13 +2135,7 @@ fn splice_all(mut from: &TcpStream, mut to: &TcpStream) -> io::Result<()> {
 /// Moves everything `from` sends to `to` until its end, through a pipe.
 #[cfg(target_os = "linux")]
 fn splice_all(from: &TcpStream, to: &TcpStream) -> io::Result<()> {
-    let mut fds = [0; 2];
-    // SAFETY: `fds` has room for the two descriptors pipe2 writes.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: pipe2 succeeded, so both are fresh and ours.
-    let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    let (r, w) = kiri_vmm::pipe()?;
     // A bigger pipe is an optimisation only; the default 64 KiB works too.
     // SAFETY: fcntl on a pipe we own.
     let size = match unsafe { libc::fcntl(w.as_raw_fd(), libc::F_SETPIPE_SZ, SPLICE_PIPE) } {
@@ -4966,7 +4934,7 @@ fn relay_engine_api_with(
     let (api, ours) = std::os::unix::net::UnixStream::pair()?;
     let api_fd = api.as_raw_fd();
     set_nonblocking_cloexec(api_fd)?;
-    let (done_r, done_w) = pipe()?;
+    let (done_r, done_w) = kiri_vmm::pipe()?;
     set_nonblocking_cloexec(done_r.as_raw_fd())?;
     let signal = DoneSignal {
         ours: ours.try_clone()?,
@@ -5255,7 +5223,7 @@ mod tests {
             assert!(cloexec(&super::bind_socket_on_if("127.0.0.1:0".parse().unwrap(), udp, true).unwrap()));
         }
 
-        let (pipe_r, pipe_w) = super::pipe().unwrap();
+        let (pipe_r, pipe_w) = kiri_vmm::pipe().unwrap();
         assert!(cloexec(&pipe_r) && cloexec(&pipe_w));
 
         // Bind outside the OS ephemeral port range (32768..65535) so parallel
@@ -6892,7 +6860,7 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
             sock.set_nonblocking(true).unwrap();
             let port = sock.local_addr().unwrap().port();
             assert_eq!(bound_if(sock.as_raw_fd(), false), 0);
-            let (wake_r, wake_w) = super::pipe().unwrap();
+            let (wake_r, wake_w) = kiri_vmm::pipe().unwrap();
             let sock_ref = sock.try_clone().unwrap();
             let (closed_tx, closed_rx) = std::sync::mpsc::channel::<()>();
             let t = std::thread::spawn(move || {

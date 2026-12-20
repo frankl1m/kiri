@@ -19,7 +19,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
@@ -176,7 +176,7 @@ impl KeeperLink {
         F: Fn(KeeperEvent<'_>) + Send + 'static,
     {
         stream.set_nonblocking(true)?;
-        let (wake_r, wake_w) = make_nonblocking_pipe()?;
+        let (wake_r, wake_w) = kiri_vmm::wake_pipe()?;
         let shared = Arc::new(Shared {
             next_id: AtomicU64::new(1),
             late_replies: AtomicU64::new(0),
@@ -609,24 +609,6 @@ fn send_nonblocking(fd: RawFd, data: &[u8]) -> io::Result<Option<usize>> {
             _ => return Err(err),
         }
     }
-}
-
-fn make_nonblocking_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0 as RawFd; 2];
-    // SAFETY: `fds` is a valid 2-int array.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    for &fd in &fds {
-        // SAFETY: setting CLOEXEC and NONBLOCK on freshly opened pipe fds.
-        unsafe {
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            let fl = libc::fcntl(fd, libc::F_GETFL);
-            libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
-        }
-    }
-    // SAFETY: ownership transferred to `OwnedFd`.
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
 #[cfg(test)]

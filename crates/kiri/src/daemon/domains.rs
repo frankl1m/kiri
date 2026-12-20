@@ -60,7 +60,7 @@ impl Router {
         let mut out = Vec::new();
         for listener in listeners {
             listener.set_nonblocking(true)?;
-            let (wake_r, wake_w) = super::ports::pipe()?;
+            let (wake_r, wake_w) = kiri_vmm::pipe()?;
             let me = self.clone();
             let name = if self.tls.is_some() { "kiri-domains-tls" } else { "kiri-domains" };
             out.push((wake_w, std::thread::Builder::new().name(name.into()).spawn(move || me.accept(&listener, &wake_r))?));
