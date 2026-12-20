@@ -48,13 +48,6 @@ fn source() -> PathBuf {
     PathBuf::from(format!("/Library/PrivilegedHelperTools/{LABEL}.source"))
 }
 
-/// This binary's SHA-256, as hex.
-fn digest(path: &Path) -> io::Result<String> {
-    use sha2::{Digest, Sha256};
-    let bytes = std::fs::read(path)?;
-    Ok(kiri_image::hex(&Sha256::digest(&bytes)))
-}
-
 /// Whether the installed helper was copied from this Kiri. (Not compared
 /// byte for byte: the copy is signed again on its own, see `install`.)
 fn current() -> bool {
@@ -62,7 +55,7 @@ fn current() -> bool {
         return false;
     }
     let (Ok(me), Ok(installed)) = (std::env::current_exe(), std::fs::read_to_string(source())) else { return false };
-    digest(&me).is_ok_and(|d| d == installed.trim())
+    crate::tools::sha256(&me).is_ok_and(|d| d == installed.trim())
 }
 
 /// Installs (or replaces) the helper: the one administrator prompt.
@@ -71,7 +64,7 @@ fn install() -> io::Result<()> {
     let (bin, plist, label) = (binary(), plist(), LABEL.get());
     // SAFETY: getuid has no preconditions.
     let uid = unsafe { libc::getuid() };
-    let sum = digest(&me)?;
+    let sum = crate::tools::sha256(&me)?;
     let mut command = install_script(&me, &bin, &source(), &plist, label, uid, &sum)?;
     if !crate::flavor::dev()
         && let Some(mig) = crate::setup::docker_socket_migration_script()

@@ -454,12 +454,6 @@ fn find_docker_socket_helper() -> io::Result<PathBuf> {
     Ok(found.canonicalize().unwrap_or(found))
 }
 
-fn sha256_file_hex(path: &Path) -> io::Result<String> {
-    use sha2::{Digest, Sha256};
-    let bytes = std::fs::read(path)?;
-    Ok(kiri_image::hex(&Sha256::digest(&bytes)))
-}
-
 fn parse_codesign_team_id(stderr: &str) -> Option<String> {
     let team = stderr
         .lines()
@@ -587,7 +581,7 @@ fn docker_socket_script() -> io::Result<Option<String>> {
     }
     let helper_src = find_docker_socket_helper()?;
     verify_helper_signature(&helper_src, team_id.as_deref())?;
-    let sum = sha256_file_hex(&helper_src)?;
+    let sum = crate::tools::sha256(&helper_src)?;
     docker_socket_command_for(&ours, &helper_src, &sum, team_id.as_deref(), link_now).map(Some)
 }
 
@@ -613,7 +607,7 @@ pub(crate) fn docker_socket_migration_script() -> Option<String> {
     let link_now = docker_sock_at_ours(&ours) == Endpoint::Kiri;
     let helper_src = find_docker_socket_helper().ok()?;
     verify_helper_signature(&helper_src, team_id.as_deref()).ok()?;
-    let sum = sha256_file_hex(&helper_src).ok()?;
+    let sum = crate::tools::sha256(&helper_src).ok()?;
     docker_socket_command_for(&ours, &helper_src, &sum, team_id.as_deref(), link_now).ok()
 }
 
@@ -3697,7 +3691,7 @@ mod tests {
 
         // Execute migration while Kiri's socket is live (`[ -e sock_dst ]` is true!): must succeed (exit 0),
         // install helper + plist atomically, and keep `sock_dst -> ours`.
-        let sum = super::sha256_file_hex(&bundled_helper).unwrap();
+        let sum = crate::tools::sha256(&bundled_helper).unwrap();
         let mig_cmd = super::docker_socket_command_in(
             &ours,
             &bundled_helper,
@@ -3748,7 +3742,7 @@ mod tests {
         assert!(!Command::new("/bin/sh").args(["-c", &tampered_cmd]).status().unwrap().success());
         let piggybacked = format!("({tampered_cmd}) || true");
         assert!(Command::new("/bin/sh").args(["-c", &piggybacked]).status().unwrap().success());
-        assert_eq!(super::sha256_file_hex(&helper_dst).unwrap(), sum, "installed helper must not be overwritten on SHA-256 mismatch");
+        assert_eq!(crate::tools::sha256(&helper_dst).unwrap(), sum, "installed helper must not be overwritten on SHA-256 mismatch");
         assert!(!PathBuf::from(format!("{}.new", helper_dst.display())).exists());
 
         // When another engine (e.g. stopped OrbStack with a dangling symlink) owns `/var/run/docker.sock`,

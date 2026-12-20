@@ -1370,13 +1370,13 @@ mod tests {
         let d = scratch("fail");
         let (root, target, config) = (d.join("kiri"), d.join("external/kiri"), d.join("state/storage.json"));
         data(&root);
-        let before = treecopy::sha256(&root.join("vm/mac")).unwrap();
+        let before = crate::tools::sha256(&root.join("vm/mac")).unwrap();
         let choice = Choice { path: target.clone(), previous: Some(root.clone()) };
         let e = migrate(&one(&root, &target), &config, &choice, &mut |_, _| Err(io::Error::other("the drive went away"))).unwrap_err();
         assert!(e.to_string().contains("went away"));
         assert!(!target.join(MOVING).exists() && !target.exists(), "the staging folder and the folder made for it are gone");
         assert_eq!(chosen::read_at(&config).unwrap(), None, "no commit");
-        assert_eq!(treecopy::sha256(&root.join("vm/mac")).unwrap(), before);
+        assert_eq!(crate::tools::sha256(&root.join("vm/mac")).unwrap(), before);
         assert!(root.join("images.json").is_file() && root.join("blobs/sha256").read_dir().unwrap().next().is_some());
         let _ = std::fs::remove_dir_all(&d);
     }
