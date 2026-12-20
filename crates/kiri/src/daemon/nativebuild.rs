@@ -219,11 +219,7 @@ fn named_contexts(v: &Value) -> Result<BTreeMap<String, NamedContext>, Error> {
 }
 
 fn host_platform() -> Platform {
-    let arch = match std::env::consts::ARCH {
-        "x86_64" => "amd64",
-        "aarch64" => "arm64",
-        a => a,
-    };
+    let arch = kiri_image::Platform::host_arch();
     Platform {
         os: "linux".into(),
         architecture: arch.into(),

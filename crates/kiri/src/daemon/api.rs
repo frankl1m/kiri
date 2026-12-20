@@ -605,17 +605,6 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
     Ok(Next::KeepAlive)
 }
 
-/// The engine's architecture as Docker names it (arm64, amd64): the Mac's
-/// VM is the Mac's own (arm64 on Apple Silicon, amd64 on Intel), a Linux
-/// host or WSL2 is whatever it runs on.
-fn go_arch() -> &'static str {
-    match std::env::consts::ARCH {
-        "aarch64" => "arm64",
-        "x86_64" => "amd64",
-        a => a,
-    }
-}
-
 /// On an Intel Mac the VM is x86-64 and there is no Rosetta for Linux:
 /// amd64 images run natively, and Kiri does not emulate Arm (no qemu), so
 /// an image with no amd64 build is refused with the reason rather than
@@ -684,7 +673,7 @@ pub(super) fn version() -> Value {
     json!({
         "Platform": {"Name": "Kiri"},
         "Components": [
-            {"Name": "Engine", "Version": ENGINE_VERSION, "Details": {"ApiVersion": http::API_VERSION, "MinAPIVersion": "1.24", "Arch": go_arch(), "Os": "linux", "KernelVersion": kernel_version(), "GoVersion": "n/a (Rust)", "GitCommit": ""}},
+            {"Name": "Engine", "Version": ENGINE_VERSION, "Details": {"ApiVersion": http::API_VERSION, "MinAPIVersion": "1.24", "Arch": kiri_image::Platform::host_arch(), "Os": "linux", "KernelVersion": kernel_version(), "GoVersion": "n/a (Rust)", "GitCommit": ""}},
             {"Name": "Kiri", "Version": kiri, "Details": {}},
         ],
         "Version": ENGINE_VERSION,
@@ -692,7 +681,7 @@ pub(super) fn version() -> Value {
         "ApiVersion": http::API_VERSION,
         "MinAPIVersion": "1.24",
         "Os": "linux",
-        "Arch": go_arch(),
+        "Arch": kiri_image::Platform::host_arch(),
         "KernelVersion": kernel_version(),
         "GitCommit": "",
         "GoVersion": "n/a (Rust)",
@@ -1139,7 +1128,7 @@ fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
     let (repo_tags, repo_digests) = collect_image_refs([&i]);
     let mut plat_parts = i.platform.split('/');
     let os = plat_parts.next().filter(|s| !s.is_empty()).unwrap_or("linux");
-    let arch = plat_parts.next().filter(|s| !s.is_empty()).unwrap_or(go_arch());
+    let arch = plat_parts.next().filter(|s| !s.is_empty()).unwrap_or(kiri_image::Platform::host_arch());
     let variant = plat_parts.next().filter(|s| !s.is_empty());
     let mut out = json!({
         "Id": i.config_digest,
@@ -7195,7 +7184,7 @@ mod tests {
     fn create_restart_policy_is_validated_before_container_creation() {
         let (root, engine) = engine_in("create-restart", false);
         let mut image = test_image("restart-create:1");
-        image.platform = format!("linux/{}", go_arch());
+        image.platform = format!("linux/{}", kiri_image::Platform::host_arch());
         engine.store.put_image(image).unwrap();
         let make = |name: &str, auto_remove: bool, policy: Value| {
             let body = json!({
@@ -7296,7 +7285,7 @@ mod tests {
     fn update_restart_policy_is_validated_before_it_is_stored() {
         let (root, engine) = engine_in("update-restart", false);
         let mut image = test_image("restart-test:1");
-        image.platform = format!("linux/{}", go_arch());
+        image.platform = format!("linux/{}", kiri_image::Platform::host_arch());
         engine.store.put_image(image).unwrap();
         for (name, auto_remove) in [("ordinary", false), ("auto-remove", true)] {
             let body = json!({
@@ -12401,7 +12390,7 @@ mod resources_disk_tests {
         // image_labels_from preserves raw labels for `docker image inspect`.
         let cfg = json!({
             "created": "2026-11-16T00:00:00Z",
-            "architecture": go_arch(),
+            "architecture": kiri_image::Platform::host_arch(),
             "os": "linux",
             "config": {
                 "Cmd": ["sh"],
@@ -12421,7 +12410,7 @@ mod resources_disk_tests {
         io::Write::write_all(&mut w, &cfg_bytes).unwrap();
         let (digest, _) = w.finish().unwrap();
         let mut img = kiri_image::archive::from_config("sec:1".into(), &digest, &cfg, Vec::new());
-        img.platform = format!("linux/{}", go_arch());
+        img.platform = format!("linux/{}", kiri_image::Platform::host_arch());
         engine.store.put_image(img).unwrap();
 
         let img_json = image_inspect(&engine, "sec:1").unwrap();

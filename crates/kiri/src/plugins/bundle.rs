@@ -320,16 +320,6 @@ pub(crate) fn resolve_catalog_bundle_url(raw: &str) -> Result<String, String> {
     Err(format!("invalid bundle reference \"{raw}\""))
 }
 
-/// The chip this Kiri runs on, as the directory names it. A plugin that runs
-/// as a container is built for one chip, and the engine's chip is this one.
-fn host_chip() -> &'static str {
-    match std::env::consts::ARCH {
-        "aarch64" => "arm64",
-        "x86_64" => "amd64",
-        other => other,
-    }
-}
-
 /// Which bundle of a directory entry to download on `chip`, and the SHA-256 it
 /// must have (when listed). An entry with a `bundles` map names one bundle for
 /// each chip (`{"arm64": {"file": …, "sha256": …}, "amd64": {…}}`) and only the
@@ -361,7 +351,7 @@ pub fn download_catalog_bundle_bytes(plugin_id: &str) -> Result<Vec<u8>, String>
         .iter()
         .find(|p| p.get("id").and_then(serde_json::Value::as_str) == Some(plugin_id))
         .ok_or_else(|| format!("plugin \"{plugin_id}\" not found in official directory"))?;
-    let (raw_bundle, want_sha) = catalog_bundle_ref(entry, host_chip()).map_err(|e| format!("plugin \"{plugin_id}\" {e}"))?;
+    let (raw_bundle, want_sha) = catalog_bundle_ref(entry, kiri_image::Platform::host_arch()).map_err(|e| format!("plugin \"{plugin_id}\" {e}"))?;
     let url = resolve_catalog_bundle_url(&raw_bundle)?;
 
     let tls = kiri_image::tls_config(&kiri_image::roots::trusted());

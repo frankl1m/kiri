@@ -940,15 +940,6 @@ pub fn status(e: meta::Error) -> Status {
     }
 }
 
-/// The guest's architecture as OCI names it.
-pub fn arch() -> &'static str {
-    match std::env::consts::ARCH {
-        "aarch64" => "arm64",
-        "x86_64" => "amd64",
-        a => a,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
