@@ -30,7 +30,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,47 @@ const FLUSH_AFTER: Duration = Duration::from_secs(1);
 const FILE: &str = "container.log";
 /// How much output a container kept in memory holds.
 const RING: usize = 1 << 20;
+/// Maximum concurrent `docker logs -f` followers per container.
+pub const MAX_FOLLOWERS: usize = 256;
+
+/// Returned when a container already has `MAX_FOLLOWERS` live log followers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TooManyFollowers;
+
+#[derive(Debug)]
+struct Follower {
+    tx: Sender<Record>,
+    alive: Weak<()>,
+}
+
+/// Live log stream handle returned to a `docker logs -f` follower.
+/// Dropping it drops its liveness token so `Log` can prune disconnected
+/// followers immediately even while a container produces no new output.
+#[derive(Debug)]
+pub struct LogReceiver {
+    rx: Receiver<Record>,
+    _alive: Arc<()>,
+}
+
+impl LogReceiver {
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<Record, mpsc::RecvTimeoutError> {
+        self.rx.recv_timeout(timeout)
+    }
+
+    pub fn try_recv(&self) -> Result<Record, mpsc::TryRecvError> {
+        self.rx.try_recv()
+    }
+
+    #[cfg(test)]
+    pub fn try_iter(&self) -> mpsc::TryIter<'_, Record> {
+        self.rx.try_iter()
+    }
+
+    #[cfg(test)]
+    pub fn iter(&self) -> mpsc::Iter<'_, Record> {
+        self.rx.iter()
+    }
+}
 
 /// One line of output (or a piece of one, without its newline).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,7 +246,7 @@ pub struct Log {
     buf: Vec<u8>,
     flushed: Instant,
     /// `docker logs -f` readers, sent each record as it is kept.
-    followers: Vec<Sender<Record>>,
+    followers: Vec<Follower>,
     /// Kept in memory, not on disk (see `keep_in_memory`).
     ring: Option<Ring>,
 }
@@ -276,7 +318,7 @@ impl Log {
         for line in split(data) {
             if !self.followers.is_empty() {
                 let rec = Record { stream, time, data: line.to_vec() };
-                self.followers.retain(|tx| tx.send(rec.clone()).is_ok());
+                self.followers.retain(|f| f.alive.strong_count() > 0 && f.tx.send(rec.clone()).is_ok());
             }
             if self.off {
                 continue;
@@ -344,14 +386,23 @@ impl Log {
     /// comes after it: taken under this log's lock, so nothing is missed or
     /// sent twice. The files are opened now, so rotation later does not
     /// move them under the reader.
-    pub fn snapshot(&mut self, follow: Option<Sender<Record>>) -> Snapshot {
+    pub fn snapshot(&mut self, follow: bool) -> Result<(Snapshot, Option<LogReceiver>), TooManyFollowers> {
+        let live = if follow && !self.off && !self.gone {
+            self.followers.retain(|f| f.alive.strong_count() > 0);
+            if self.followers.len() >= MAX_FOLLOWERS {
+                return Err(TooManyFollowers);
+            }
+            let (tx, rx) = mpsc::channel();
+            let alive = Arc::new(());
+            self.followers.push(Follower { tx, alive: Arc::downgrade(&alive) });
+            Some(LogReceiver { rx, _alive: alive })
+        } else {
+            None
+        };
         self.flush();
-        if let Some(tx) = follow {
-            self.followers.push(tx);
-        }
         let mut files = Vec::new();
         if self.off || self.gone {
-            return Snapshot { files };
+            return Ok((Snapshot { files }, live));
         }
         if let Some(ring) = &self.ring {
             // Read as a file like any other: one that is already unlinked.
@@ -359,7 +410,7 @@ impl Log {
                 Ok(f) => files.push((f, ring.records().len() as u64)),
                 Err(e) => crate::diag::warn!("reading container log failed", dir = self.dir.display(), error = e),
             }
-            return Snapshot { files };
+            return Ok((Snapshot { files }, live));
         }
         for i in (0..self.max_file).rev() {
             let p = self.file_path(i);
@@ -369,7 +420,7 @@ impl Log {
                     files.push((f, len));
                 }
         }
-        Snapshot { files }
+        Ok((Snapshot { files }, live))
     }
 
     /// `records` in a file of their own, deleted as soon as it is open.
@@ -626,7 +677,6 @@ pub fn parse_tail(s: Option<&str>) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("kiri-logtest-{name}-{}", std::process::id()));
@@ -693,22 +743,22 @@ mod tests {
         }
         log.flush();
         assert!(d.join("container.log.1").exists() && d.join("container.log.2").exists() && !d.join("container.log.3").exists());
-        let all: Vec<Record> = log.snapshot(None).tail(None).collect();
+        let all: Vec<Record> = log.snapshot(false).unwrap().0.tail(None).collect();
         // The oldest were rotated away; what is left runs to the end in order.
         assert!(all.len() > 50 && all.len() < 200, "{}", all.len());
         assert_eq!(all.last().unwrap().data, b"line 199\n");
         assert!(all.windows(2).all(|w| w[0].time + 1 == w[1].time));
-        assert_eq!(text(log.snapshot(None).tail(Some(3))), "line 197\nline 198\nline 199\n");
-        assert_eq!(log.snapshot(None).tail(Some(0)).count(), 0);
+        assert_eq!(text(log.snapshot(false).unwrap().0.tail(Some(3))), "line 197\nline 198\nline 199\n");
+        assert_eq!(log.snapshot(false).unwrap().0.tail(Some(0)).count(), 0);
         // A tail reaching into the rotated files.
         let n = all.len() - 2;
-        assert_eq!(log.snapshot(None).tail(Some(n)).next().unwrap(), all[2]);
-        assert_eq!(log.snapshot(None).tail(Some(100_000)).count(), all.len());
+        assert_eq!(log.snapshot(false).unwrap().0.tail(Some(n)).next().unwrap(), all[2]);
+        assert_eq!(log.snapshot(false).unwrap().0.tail(Some(100_000)).count(), all.len());
         // A new daemon carries on from the same files.
         drop(log);
         let mut log = Log::new(d.clone(), &config("1k", "3"));
         log.append(Stream::Stdout, 1000, b"after\n");
-        assert_eq!(text(log.snapshot(None).tail(Some(2))), "line 199\nafter\n");
+        assert_eq!(text(log.snapshot(false).unwrap().0.tail(Some(2))), "line 199\nafter\n");
         log.remove();
         assert!(!d.exists());
     }
@@ -718,8 +768,8 @@ mod tests {
         let d = tmp("memory");
         let mut log = Log::new(d.clone(), &LogConfig::default());
         log.keep_in_memory();
-        let (tx, rx) = mpsc::channel();
-        let _ = log.snapshot(Some(tx));
+        let (_, rx) = log.snapshot(true).unwrap();
+        let rx = rx.unwrap();
         let n = 3 * RING / 20;
         for i in 0..n {
             log.append(Stream::Stdout, i as u64, format!("line {i:09}\n").as_bytes());
@@ -728,19 +778,19 @@ mod tests {
         // Nothing on disk, followers still fed.
         assert!(!d.join(FILE).exists());
         assert_eq!(rx.try_iter().count(), n);
-        let all: Vec<Record> = log.snapshot(None).tail(None).collect();
+        let all: Vec<Record> = log.snapshot(false).unwrap().0.tail(None).collect();
         let kept: usize = all.iter().map(|r| 17 + r.data.len()).sum();
         assert!(kept <= RING && kept > RING - 64, "{kept}");
         assert_eq!(all.last().unwrap().data, format!("line {:09}\n", n - 1).as_bytes());
         assert!(all.windows(2).all(|w| w[0].time + 1 == w[1].time));
-        assert_eq!(text(log.snapshot(None).tail(Some(2))), format!("line {:09}\nline {:09}\n", n - 2, n - 1));
+        assert_eq!(text(log.snapshot(false).unwrap().0.tail(Some(2))), format!("line {:09}\nline {:09}\n", n - 2, n - 1));
         // Long lines are split and dropped whole, as on disk.
         log.append(Stream::Stderr, 1 << 40, &vec![b'x'; 3 * MAX_LINE]);
-        let last: Vec<Record> = log.snapshot(None).tail(Some(3)).collect();
+        let last: Vec<Record> = log.snapshot(false).unwrap().0.tail(Some(3)).collect();
         assert!(last.iter().all(|r| r.stream == Stream::Stderr && r.data.len() == MAX_LINE));
         assert!(!d.join(format!("{FILE}.memory")).exists());
         log.remove();
-        assert!(log.snapshot(None).tail(None).next().is_none());
+        assert!(log.snapshot(false).unwrap().0.tail(None).next().is_none());
     }
 
     #[test]
@@ -751,7 +801,7 @@ mod tests {
         log.keep_in_memory();
         log.append(Stream::Stdout, 2, b"still on disk\n");
         log.flush();
-        assert_eq!(text(log.snapshot(None).tail(None)), "on disk\nstill on disk\n");
+        assert_eq!(text(log.snapshot(false).unwrap().0.tail(None)), "on disk\nstill on disk\n");
         assert!(d.join(FILE).exists());
         log.remove();
     }
@@ -761,12 +811,35 @@ mod tests {
         let d = tmp("follow");
         let mut log = Log::new(d, &LogConfig::default());
         log.append(Stream::Stdout, 1, b"one\ntw");
-        let (tx, rx) = mpsc::channel();
-        let snap = log.snapshot(Some(tx));
+        let (snap, rx) = log.snapshot(true).unwrap();
+        let rx = rx.unwrap();
         log.append(Stream::Stdout, 2, b"o\nthree\n");
         log.end_follow();
         assert_eq!(text(snap.tail(None)), "one\ntw");
         assert_eq!(text(rx.iter()), "o\nthree\n");
+        log.remove();
+    }
+
+    #[test]
+    fn follower_cap_rejects_excess_and_prunes_quiet_disconnects() {
+        let d = tmp("follower-cap");
+        let mut log = Log::new(d, &LogConfig::default());
+        let mut followers = Vec::with_capacity(MAX_FOLLOWERS);
+        for _ in 0..MAX_FOLLOWERS {
+            let (_, rx) = log.snapshot(true).expect("under cap");
+            followers.push(rx.expect("live receiver"));
+        }
+        assert_eq!(log.snapshot(true).err(), Some(TooManyFollowers));
+        // Non-following log reads keep working even when live followers are full.
+        assert!(log.snapshot(false).is_ok());
+        // Dropping a follower on a silent container frees its slot immediately
+        // without waiting for another log line to be written.
+        followers.pop();
+        let (_, replacement) = log.snapshot(true).expect("dropped follower pruned on quiet container");
+        let replacement = replacement.expect("live receiver");
+        log.append(Stream::Stdout, 1, b"hello\n");
+        log.end_follow();
+        assert_eq!(text(replacement.iter()), "hello\n");
         log.remove();
     }
 
@@ -780,7 +853,7 @@ mod tests {
         OpenOptions::new().append(true).open(d.join(FILE)).unwrap().write_all(&[0, 0, 0, 20, 1, 2]).unwrap();
         let mut log = Log::new(d.clone(), &LogConfig::default());
         log.append(Stream::Stderr, 2, b"next\n");
-        assert_eq!(text(log.snapshot(None).tail(None)), "whole\nnext\n");
+        assert_eq!(text(log.snapshot(false).unwrap().0.tail(None)), "whole\nnext\n");
         log.remove();
     }
 
@@ -792,6 +865,6 @@ mod tests {
         log.flush();
         assert!(!d.exists());
         assert_eq!(log.path(), "");
-        assert_eq!(log.snapshot(None).tail(None).count(), 0);
+        assert_eq!(log.snapshot(false).unwrap().0.tail(None).count(), 0);
     }
 }

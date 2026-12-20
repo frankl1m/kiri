@@ -139,7 +139,7 @@ fn relay_one(stream: &kiri_vmm::VsockStream) {
         return;
     }
     static SAID: AtomicBool = AtomicBool::new(false);
-    if should_warn_gateway_dns(super::ports::shared_nat_active(), &SAID) {
+    if should_warn_gateway_dns(super::ports::vm_has_uplink(), &SAID) {
         crate::diag::warn!("the VM's DNS at its gateway did not answer; container lookups go through the Mac");
     }
     let scutil = cached_scutil_dns();

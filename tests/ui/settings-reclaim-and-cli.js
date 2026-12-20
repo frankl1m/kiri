@@ -106,6 +106,15 @@ t("Network: Outbound VM traffic toggles macOS NAT and Host relay", () => {
   if (!req || req.value?.shared_nat !== false) throw new Error("bad setvmnet: " + JSON.stringify(req));
   if (document.querySelector('[data-vmnat="0"]').getAttribute("aria-pressed") !== "true") throw new Error("Host relay not pressed");
 
+  // Userspace NAT enabled and running: row is read-only, neither toggle claims active, no stuck restart button.
+  kiri.on({ type: "vmnet", supported: true, shared_nat: true, env: false, userspace_nat: true, userspace_env: false, awake: true, running_shared_nat: false, running_userspace_nat: true });
+  const usOn = document.querySelector('[data-vmnat="1"]');
+  const usOff = document.querySelector('[data-vmnat="0"]');
+  if (!usOn.disabled || !usOff.disabled) throw new Error("Outbound VM traffic buttons should be disabled under userspace NAT");
+  if (usOn.getAttribute("aria-pressed") !== "false" || usOff.getAttribute("aria-pressed") !== "false") throw new Error("Neither toggle should appear pressed under userspace NAT");
+  if (document.querySelector("[data-restartvm]")) throw new Error("Restart VM button should not show when userspace NAT is already running");
+  if (!document.querySelector(".settings .pane").textContent.includes("--userspace-nat off")) throw new Error("Missing userspace NAT note");
+
   kiri.on({ type: "vmnet", supported: false });
   if (document.querySelector('[data-vmnat="0"]')) throw new Error("Outbound VM traffic should hide when unsupported");
 });

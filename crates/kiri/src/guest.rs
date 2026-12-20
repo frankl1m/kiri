@@ -147,6 +147,10 @@ pub struct BootOptions {
     /// Whether to attach `VZNATNetworkDeviceAttachment` (`InternetSharing`) on
     /// macOS (`None` reads `KIRI_SHARED_NAT` / `vm.json`'s `shared_nat`).
     pub shared_nat: Option<bool>,
+    /// Whether the macOS VM's network card goes behind Kiri's userspace NAT
+    /// instead, without InternetSharing (`None` reads `KIRI_USERSPACE_NAT` /
+    /// `vm.json`'s `userspace_nat`) (#1467).
+    pub userspace_nat: Option<bool>,
     /// The swap file the guest keeps on the data disk, in MiB; 0 removes
     /// it, and `None` leaves it as it is.
     pub swap_mib: Option<u64>,
@@ -262,6 +266,7 @@ impl Guest {
             share: None,
             rosetta_tag: None,
             nat_mac: None,
+            nat_userspace: false,
             nested_virtualization: false,
         };
         #[cfg(target_os = "macos")]
@@ -306,7 +311,8 @@ impl Guest {
     fn vm_config(opts: &BootOptions) -> io::Result<Config> {
         let dir = guest_dir();
         let cmdline = Self::kernel_cmdline(opts);
-        let shared_nat = opts.shared_nat.unwrap_or_else(crate::daemon::engine::shared_nat);
+        let userspace_nat = opts.userspace_nat.unwrap_or_else(crate::daemon::engine::userspace_nat);
+        let shared_nat = !userspace_nat && opts.shared_nat.unwrap_or_else(crate::daemon::engine::shared_nat);
         let nested_virtualization = opts.nested_virtualization.unwrap_or(false);
         let cfg = Config {
             cpus: opts.cpus.unwrap_or(2),
@@ -317,7 +323,8 @@ impl Guest {
             console: console_output(opts)?,
             agent_port: kiri_proto::HOST_PORT,
             disk: if opts.data_disk { Some(data_disk(&dir, opts.disk_gb)?) } else { None },
-            nat_mac: if opts.data_disk && shared_nat { Some(mac_address()?) } else { None },
+            nat_mac: if opts.data_disk && (shared_nat || userspace_nat) { Some(mac_address()?) } else { None },
+            nat_userspace: userspace_nat,
             // The Mac's folders a bind mount may name: /mnt/mac in the guest.
             share: opts.data_disk.then(mac_share),
             rosetta_tag: opts.data_disk.then(|| "rosetta".to_owned()),

@@ -180,10 +180,28 @@ pub mod update {
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
-        Err(io::Error::other(match last {
+        Err(io::Error::other(restart_mismatch_message(
+            last.as_deref(),
+            expect,
+            etc_unit_overrides_package(std::path::Path::new("/")),
+        )))
+    }
+
+    pub(super) fn etc_unit_overrides_package(root: &std::path::Path) -> bool {
+        let pkg_exists = ["lib/systemd/system/kiri.service", "usr/lib/systemd/system/kiri.service"]
+            .iter()
+            .any(|p| root.join(p).exists());
+        pkg_exists && root.join("etc/systemd/system/kiri.service").exists()
+    }
+
+    pub(super) fn restart_mismatch_message(last: Option<&str>, expect: &str, etc_overrides: bool) -> String {
+        match last {
+            Some(v) if etc_overrides => format!(
+                "the engine came back on {v}, not {expect}: /etc/systemd/system/kiri.service overrides the packaged service (remove it and run sudo systemctl daemon-reload && sudo systemctl restart kiri)"
+            ),
             Some(v) => format!("the engine came back on {v}, not {expect}: is the kiri package upgraded?"),
             None => "the engine did not come back: journalctl -u kiri says why".to_owned(),
-        }))
+        }
     }
 
     /// Never called: the window doesn't start Linux's engine (systemd does).
@@ -521,5 +539,13 @@ mod tests {
         let (prog, args) = super::onboarding::host_access_command_args(false, Some(appimage), false, kiri, &[], "alice");
         assert_eq!(prog, PathBuf::from(kiri));
         assert_eq!(args, vec![OsString::from("host-access"), OsString::from("alice")]);
+    }
+
+    #[test]
+    fn restart_mismatch_warns_when_etc_systemd_overrides_package() {
+        let msg = super::update::restart_mismatch_message(Some("0.0.0"), "0.3.4", true);
+        assert!(msg.contains("/etc/systemd/system/kiri.service"), "got: {msg}");
+        let plain = super::update::restart_mismatch_message(Some("0.3.2"), "0.3.4", false);
+        assert!(plain.contains("is the kiri package upgraded?"), "got: {plain}");
     }
 }

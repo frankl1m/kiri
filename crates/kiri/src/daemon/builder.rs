@@ -318,6 +318,7 @@ fn ensure_image(engine: &Engine, say: &mut dyn FnMut(&str)) -> Result<kiri_image
     if pulled.name != name {
         let _ = engine.store.remove_image(&pulled.name);
     }
+    crate::diag::info!("builder image pulled", image = IMAGE);
     engine.emit_image("pull", &pulled.config_digest, &name);
     engine
         .image(IMAGE)?

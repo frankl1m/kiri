@@ -788,6 +788,7 @@ pub fn from_config(name: String, config_digest: &str, config: &Value, layers: Ve
     // A config that names no architecture was made for this machine.
     let host = crate::registry::Platform::host_linux();
     let arch = config["architecture"].as_str().unwrap_or(&host.architecture);
+    let platform = crate::registry::format_platform_spec(os, arch, config["variant"].as_str());
     Image { mirror: None,
         name,
         // Loaded images have no registry manifest; the config names them.
@@ -796,7 +797,7 @@ pub fn from_config(name: String, config_digest: &str, config: &Value, layers: Ve
         config_digest: config_digest.to_owned(),
         size: layers.iter().map(|l| l.size).sum(),
         layers,
-        platform: format!("{os}/{arch}"),
+        platform,
         created: text(&config["created"]),
         pulled_at: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
         config: RunConfig {

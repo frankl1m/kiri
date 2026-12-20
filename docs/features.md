@@ -276,15 +276,18 @@ To trust a private certificate authority at a Kiri Share edge only, set `KIRI_SH
   "Prevent automatic sleeping when the display is off" in System Settings
   (Battery › Options on a laptop, Energy on a desktop Mac).
 
-- **`docker build --add-host name:host-gateway` with BuildKit fails** with
-  `host-gateway is not supported by the docker-container driver`. buildx
-  refuses `host-gateway` for every builder except Docker's built-in one, and
-  Kiri's builder is a docker-container builder, so the build stops before
-  Kiri sees it. Docker's own docker-container builders do the same. Until
-  Kiri has a built-in builder (planned), use the address itself
-  (`--add-host name:172.18.0.1` on Windows and Linux, the default bridge's
-  gateway; `198.19.248.254` on a Mac) or `DOCKER_BUILDKIT=0`, where Kiri
-  maps `host-gateway` itself.
+- **`docker build --add-host name:host-gateway` fails on a docker-container
+  builder** with `host-gateway is not supported by the docker-container
+  driver`. buildx refuses `host-gateway` for every builder except one using
+  the docker driver, and a builder made with `--driver docker-container`
+  is not one, so the build stops before Kiri sees it (Docker's own
+  docker-container builders do the same). Kiri's built-in builder, the
+  docker driver on Kiri's socket, supports it: Kiri adds the worker label
+  buildx reads (`org.mobyproject.buildkit.worker.moby.host-gateway-ip`) to
+  BuildKit's `ListWorkers` reply. On a docker-container builder, use the
+  address itself (`--add-host name:172.18.0.1` on Windows and Linux, the
+  default bridge's gateway; `198.19.248.254` on a Mac) or
+  `DOCKER_BUILDKIT=0`, where Kiri maps `host-gateway` itself.
 
 - **`docker build --platform linux/amd64,linux/arm64` fails** with
   `docker exporter does not currently support exporting manifest lists`:

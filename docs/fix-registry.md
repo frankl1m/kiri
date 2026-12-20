@@ -19,17 +19,11 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Caused by: -
 - Check: `crates/kiri/src/daemon/ports.rs::a_busy_vm_is_dialled_again_and_never_taken_for_an_older_one`, `crates/kiri-init/src/linux/hostopts.rs::the_agent_may_open_files_for_every_relayed_connection`, `crates/kiri/src/daemon/ports.rs::out_of_threads_closes_the_connection_and_frees_its_permit`, `crates/kiri/src/daemon/grpc.rs::out_of_threads_ends_only_that_session`, `crates/kiri/src/bridge.rs::dialling_a_pipe`
 
-### #1493 Windows: every close goes through the port and host relays; out of threads closes one connection (unreleased)
-- Fixes: no issue (kiri-win's port forwarder and the Windows end of the host relay duplicated each connection's socket with `try_clone`. On Windows, `shutdown(Write)` on such a duplicate can fail with `WSAENOTCONN`, which was ignored, so the end of stream never arrived and the connection hung after all its data had. Each connection now shares one socket through an `Arc`. Also, `thread::spawn` panics when no thread can start and release builds abort on a panic, so one connection too many ended the whole process; now only that connection closes)
+### #1500 Linux: avoid auto-pkexec loop on window open and replace AppImage shadow service on package install (unreleased)
+- Fixes: no issue (installing the Linux `.deb`/`.rpm` after previously running the AppImage left `/etc/systemd/system/kiri.service` pointing at `/usr/local/bin/kiri daemon`, which shadowed `/lib/systemd/system/kiri.service`; opening the newer window then auto-triggered `pkexec kiri host-access --restart` on every launch in an infinite loop. `crates/kiri/src/ui/mod.rs` now shows the non-blocking `enginestale` card on Linux instead of auto-launching `pkexec` on window open, `crates/kiri/src/ui/linux.rs` names `/etc/systemd/system/kiri.service` when it overrides the packaged unit, and `packaging/linux/deb/postinst` and `packaging/linux/rpm/kiri.spec` cleanly replace an AppImage-generated `/etc/systemd/system/kiri.service` and AppImage-owned `/usr/local` copies before reloading, reenabling, and restarting)
 - Caused: none known
 - Caused by: -
-- Check: `crates/kiri-win/src/ports.rs::tcp_forwarder_passes_on_every_end_of_stream`, `crates/kiri/src/hostrelay.rs::every_end_of_stream_reaches_the_host`, `crates/kiri/src/hostrelay.rs::out_of_threads_closes_only_that_connection`, `crates/kiri-init/src/linux/stepssh.rs::out_of_threads_closes_only_that_relay`
-
-### #1463 UI: Tab completes in the container Terminal prompt (unreleased)
-- Fixes: #1463 (Tab in a container's Terminal prompt did nothing since #1372 kept it from moving the focus: each command runs on its own, so no shell waits behind the prompt to complete a name. Tab now asks the container which files, or commands on PATH, the word before the caret can become, fills in what they share, and lists them when they part there)
-- Caused: none known
-- Caused by: -
-- Check: `tests/ui/detail-terminal-complete.js`
+- Check: `crates/kiri/src/ui/mod.rs::should_auto_restart_stale_engine_skips_linux_auto_pkexec`, `crates/kiri/src/ui/linux.rs::restart_mismatch_warns_when_etc_systemd_overrides_package`
 
 ### #1485 BuildKit: set `[worker.oci]` `networkMode = "bridge"` in `buildkitd.toml` (unreleased)
 - Fixes: #1479 (`buildkitd.toml` omitted `networkMode = "bridge"` under `[worker.oci]`, so BuildKit's default `auto` mode fell back to the host network namespace when CNI was not configured and let parallel Docker build `RUN` steps share a network namespace and collide on bound ports. `crates/kiri/src/daemon/builder.rs` now writes `networkMode = "bridge"` under `[worker.oci]` when the builder starts)

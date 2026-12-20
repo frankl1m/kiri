@@ -2159,5 +2159,6 @@
   "{dev} is available in WSL2 for containers started with {flag}.": "A(z) {dev} elérhető a WSL2-ben a(z) {flag} kapcsolóval indított konténerek számára.",
   "{dev} is available natively on this host for containers started with {flag}.": "A(z) {dev} natívan elérhető ezen a gépen a(z) {flag} kapcsolóval indított konténerek számára.",
   "Enable {opt} in {file} and restart WSL to expose {dev}.": "Engedélyezze a(z) {opt} beállítást a(z) {file} fájlban, majd indítsa újra a WSL-t a(z) {dev} eléréséhez.",
-  "Unavailable on this host ({dev} not found).": "Nem érhető el ezen a gépen ({dev} nem található)."
+  "Unavailable on this host ({dev} not found).": "Nem érhető el ezen a gépen ({dev} nem található).",
+  "Userspace NAT is enabled ({source}). Turn it off to choose macOS NAT or Host relay.": "A Userspace NAT engedélyezve van ({source}). Kapcsold ki a macOS NAT vagy a gazdagép-továbbítás választásához."
 }

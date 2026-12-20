@@ -690,6 +690,25 @@ pub fn shared_nat() -> bool {
     shared_nat_for(env.as_deref(), vm_shared_nat_config())
 }
 
+/// Configured `userspace_nat` from `vm.json`, if present (#1467).
+pub fn vm_userspace_nat_config() -> Option<bool> {
+    resources()["userspace_nat"].as_bool()
+}
+
+/// Explicit `KIRI_USERSPACE_NAT` override from the environment, if valid.
+pub fn userspace_nat_env() -> Option<bool> {
+    std::env::var("KIRI_USERSPACE_NAT").ok().and_then(|v| parse_bool_env(&v))
+}
+
+/// Whether the macOS VM's network card sits behind Kiri's own userspace NAT
+/// rather than shared NAT (`KIRI_USERSPACE_NAT`, else `vm.json`'s
+/// `userspace_nat`, else `false`). The VM then has `eth0` without
+/// InternetSharing: nothing claims the Mac's port 53, and UDP gets out as TCP
+/// does (#1467). When on, it takes the place of shared NAT either way.
+pub fn userspace_nat() -> bool {
+    cfg!(target_os = "macos") && userspace_nat_env().or_else(vm_userspace_nat_config).unwrap_or(false)
+}
+
 /// Configured `nested_virtualization` from `vm.json`, if present (#1437).
 pub fn vm_nested_virtualization_config() -> Option<bool> {
     resources()["nested_virtualization"].as_bool()
@@ -1680,7 +1699,7 @@ fn drop_unstarted_execs(execs: &mut HashMap<String, Exec>, container_id: &str) {
 pub struct Logs {
     pub tty: bool,
     pub past: super::logfile::Snapshot,
-    pub live: Option<Receiver<super::logfile::Record>>,
+    pub live: Option<super::logfile::LogReceiver>,
 }
 
 fn lock_log(l: &Mutex<super::logfile::Log>) -> MutexGuard<'_, super::logfile::Log> {
@@ -2411,7 +2430,11 @@ impl kiri_image::registry::LayerTee for GuestUnpack<'_> {
             }
         }
         for (digest, _, _) in &updates {
-            self.engine.store.evict_unpacked_blob(digest);
+            let has_source = image.repo_digest().is_some()
+                || image.layers.iter().any(|l| l.digest == *digest && l.source.is_some());
+            if has_source {
+                self.engine.store.evict_pulled_blob(digest);
+            }
         }
     }
 }
@@ -3639,6 +3662,9 @@ impl Engine {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "VM recovery was canceled"));
         }
         let (ceiling, cpus, disk_cfg, shared_nat, balloon, swap) = (memory_ceiling(), vm_cpus(), vm_disk_gb_config(), shared_nat(), balloon_enabled(), vm_swap_mib());
+        // Kiri's userspace NAT replaces shared NAT (InternetSharing) when on.
+        let userspace_nat = userspace_nat();
+        let shared_nat = shared_nat && !userspace_nat;
         let want_nested = nested_virtualization();
         let active_nested = if want_nested && !nested_virtualization_supported() {
             crate::diag::warn!(
@@ -3658,6 +3684,7 @@ impl Engine {
         self.balloon_enabled.store(balloon, std::sync::atomic::Ordering::Relaxed);
         self.memory_min.store(memory_min, std::sync::atomic::Ordering::Relaxed);
         super::ports::set_shared_nat_active(Some(shared_nat));
+        super::ports::set_userspace_nat_active(Some(userspace_nat));
         super::ports::set_internal_subnets(self.lock_networks().internal_subnets());
         let t0 = std::time::Instant::now();
         #[cfg(test)]
@@ -3669,6 +3696,7 @@ impl Engine {
             cpus: Some(cpus),
             disk_gb: disk_cfg,
             shared_nat: Some(shared_nat),
+            userspace_nat: Some(userspace_nat),
             swap_mib: Some(swap),
             nested_virtualization: Some(active_nested),
             ..Default::default()
@@ -3682,6 +3710,7 @@ impl Engine {
         })
         .inspect_err(|e| {
             super::ports::set_shared_nat_active(None);
+            super::ports::set_userspace_nat_active(None);
             crate::diag::error!("VM did not boot", error = e);
         })?;
         self.guest_storage_ro.store(false, std::sync::atomic::Ordering::Release);
@@ -3698,8 +3727,11 @@ impl Engine {
         if !super::ports::host_loopback() {
             crate::diag::info!("containers don't reach this Mac's loopback through host.docker.internal (KIRI_HOST_LOOPBACK=off)");
         }
-        // Outbound container TCP to VPN tunnel routes or under host egress.
+        // Outbound container TCP and ICMP echo to VPN tunnel routes or under host egress.
         vm.listen(kiri_proto::EGRESS_TCP_PORT, Box::new(super::ports::serve_egress))?;
+        if cfg!(target_os = "macos") {
+            vm.listen(kiri_proto::EGRESS_ICMP_PORT, Box::new(super::ports::serve_egress_icmp))?;
+        }
         // SSH agent forwarding, for containers that mount /run/host-services/ssh-auth.sock.
         vm.listen(super::ports::SSH_AGENT_PORT, Box::new(super::ports::serve_ssh_agent))?;
         // A build step's `RUN --mount=type=ssh`: relayed to the agent the
@@ -3772,8 +3804,11 @@ impl Engine {
             seed_durable_unpacked_map(&mut st.durable_unpacked, &inv, retained.as_deref());
         }
         #[cfg(target_os = "macos")]
-        if shared_nat {
+        if shared_nat || userspace_nat {
             self.ensure_uplink(&vm);
+            if userspace_nat {
+                self.uplink.lock().unwrap_or_else(|e| e.into_inner())["nat"] = serde_json::json!("userspace");
+            }
         } else {
             *self.uplink.lock().unwrap_or_else(|e| e.into_inner()) = serde_json::json!({"mode": "host-egress"});
         }
@@ -6103,8 +6138,24 @@ impl Engine {
         &self,
         name: &str,
     ) -> io::Result<Option<(Image, Vec<kiri_image::store::Pin>, LayerPin<'_>)>> {
+        self.image_pinned_with_layers_for_platform(name, None)
+    }
+
+    pub(super) fn image_pinned_for_platform(
+        &self,
+        name: &str,
+        platform: Option<&(String, String, Option<String>)>,
+    ) -> io::Result<Option<(Image, Vec<kiri_image::store::Pin>)>> {
+        self.pinned(|images| image_named_for_platform(images, name, platform))
+    }
+
+    pub(super) fn image_pinned_with_layers_for_platform(
+        &self,
+        name: &str,
+        platform: Option<&(String, String, Option<String>)>,
+    ) -> io::Result<Option<(Image, Vec<kiri_image::store::Pin>, LayerPin<'_>)>> {
         self.store.with_images(|images| {
-            let image = image_named(images.to_vec(), name)?;
+            let image = image_named_for_platform(images, name, platform)?;
             let pins = self.store.hold_image(&image);
             let layer_pin = self.pin_layers(image.layers.iter().map(|l| l.digest.as_str()));
             Some((image, pins, layer_pin))
@@ -6582,19 +6633,20 @@ impl Engine {
                     .is_some_and(|h| marked.contains(&format!("sha256:{}", h.to_ascii_lowercase())))
             });
             for (d, _, _) in &unpacked {
-                self.store.evict_unpacked_blob(d);
+                self.store.evict_refetchable_blob(d);
             }
         }
         Ok(unpacked)
     }
 
     /// Evicts any host compressed layer blobs of `image` that are already
-    /// durably marked unpacked in `images.json` (and skips any blob still
-    /// held by concurrent `PINNED` readers).
+    /// durably marked unpacked in `images.json` and can be re-fetched from a
+    /// registry (preserving locally loaded/built layers so `docker save` keeps
+    /// their exact `rootfs.diff_ids` and config digest, #1478).
     pub(super) fn evict_image_blobs(&self, image: &Image) {
         for l in &image.layers {
             if self.store.verified_layer_entry(&l.digest).is_some() {
-                self.store.evict_unpacked_blob(&l.digest);
+                self.store.evict_refetchable_blob(&l.digest);
             }
         }
     }
@@ -6658,7 +6710,7 @@ impl Engine {
         let unpacked = self.ensure_layers(vm, missing.iter().map(|(d, w)| (*d, w.as_str(), None)), true)?;
         drop(pins);
         for (d, _, _) in &unpacked {
-            self.store.evict_unpacked_blob(d);
+            self.store.evict_refetchable_blob(d);
         }
         Ok(())
     }
@@ -8814,13 +8866,9 @@ impl Engine {
         let log = c.log.clone();
         let mut log = lock_log(&log);
         drop(st);
-        let (tx, live) = if follow && running {
-            let (tx, rx) = mpsc::channel();
-            (Some(tx), Some(rx))
-        } else {
-            (None, None)
-        };
-        let past = log.snapshot(tx);
+        let (past, live) = log.snapshot(follow && running).map_err(|_| {
+            Error::Conflict(format!("too many concurrent log followers for container {id} (limit {})", super::logfile::MAX_FOLLOWERS))
+        })?;
         Ok(Some(Logs { tty, past, live }))
     }
 
@@ -10879,6 +10927,24 @@ fn image_is(i: &Image, name: &str, short: &str, reference: Option<&kiri_image::R
 /// The image `name` means: an exact name, reference or ID, or an ID prefix
 /// of 12 or more hex digits, whichever image comes first. Push, removal,
 /// tag, save and create resolve through this.
+fn image_named_for_platform(
+    images: &[Image],
+    name: &str,
+    platform: Option<&(String, String, Option<String>)>,
+) -> Option<Image> {
+    match platform {
+        None => image_named(images.to_vec(), name),
+        Some(wanted) => {
+            let matching: Vec<Image> = images
+                .iter()
+                .filter(|i| kiri_image::Platform::matches_spec(&i.platform, wanted))
+                .cloned()
+                .collect();
+            image_named(matching, name)
+        }
+    }
+}
+
 fn image_named(images: Vec<Image>, name: &str) -> Option<Image> {
     // Digest-addressed lookups must never match a spoofed `i.name` tag:
     // - `sha256:<hex>` resolves strictly by image config/manifest/index digest.
@@ -18219,11 +18285,12 @@ mod unpack_answer_tests {
             cw.write_all(&serde_json::to_vec(&cfg).unwrap()).unwrap();
             let (cfg_digest, _) = cw.finish().unwrap();
 
-            let layer = kiri_image::Layer::new(
+            let mut layer = kiri_image::Layer::new(
                 layer_digest.clone(),
                 layer_size,
                 "application/vnd.oci.image.layer.v1.tar".into(),
             );
+            layer.source = Some("registry.example/test".into());
             let img = kiri_image::archive::from_config(name.into(), &cfg_digest, &cfg, vec![layer]);
             engine.store.put_image(img).unwrap();
             (layer_digest, layer_size, diff, tar.len() as u64)

@@ -139,6 +139,58 @@ impl Platform {
         };
         Platform { os: "linux".into(), architecture: architecture.into() }
     }
+
+    /// Parses `os/arch[/variant]`, preserving an optional architecture variant
+    /// normalized according to OCI/containerd rules (`arm64/v8` -> `arm64`,
+    /// bare `arm` -> `arm/v7`).
+    pub fn parse_with_variant(s: &str) -> Option<(String, String, Option<String>)> {
+        let mut parts = s.split('/');
+        let _first = parts.next()?;
+        let _second = parts.next();
+        let third = parts.next();
+        if parts.next().is_some() || third == Some("") {
+            return None;
+        }
+        let base = Platform::parse(s)?;
+        Some(normalize_platform_spec(&base.os, &base.architecture, third))
+    }
+
+    /// Returns whether a stored image platform string (e.g. `linux/arm/v7` or
+    /// `linux/amd64`) matches a normalized `(os, architecture, variant)` tuple.
+    pub fn matches_spec(image_platform: &str, wanted: &(String, String, Option<String>)) -> bool {
+        Self::parse_with_variant(image_platform).is_some_and(|img| &img == wanted)
+    }
+}
+
+/// Normalizes `(os, architecture, variant)` for platform matching.
+pub fn normalize_platform_spec(os: &str, arch: &str, variant: Option<&str>) -> (String, String, Option<String>) {
+    let os = os.to_ascii_lowercase();
+    let arch = match arch.to_ascii_lowercase().as_str() {
+        "x86_64" | "x86-64" => "amd64".to_owned(),
+        "aarch64" => "arm64".to_owned(),
+        other => other.to_owned(),
+    };
+    let mut variant = variant.filter(|v| !v.is_empty()).map(str::to_ascii_lowercase);
+    if arch == "arm64" && variant.as_deref() == Some("v8") {
+        variant = None;
+    } else if arch == "arm" && variant.is_none() {
+        variant = Some("v7".to_owned());
+    }
+    (os, arch, variant)
+}
+
+/// Formats a normalized stored image platform string (`os/arch` or
+/// `os/arch/variant`), dropping redundant `v8` on `arm64` so loaded/pulled
+/// arm64 images stay `linux/arm64`.
+pub fn format_platform_spec(os: &str, arch: &str, variant: Option<&str>) -> String {
+    if arch.is_empty() {
+        return format!("{}/", os.to_ascii_lowercase());
+    }
+    let (os, arch, variant) = normalize_platform_spec(os, arch, variant);
+    match variant {
+        Some(v) => format!("{os}/{arch}/{v}"),
+        None => format!("{os}/{arch}"),
+    }
 }
 
 impl fmt::Display for Platform {

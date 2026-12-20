@@ -17,6 +17,7 @@ const NLM_F_CREATE: u16 = 0x400;
 const RTM_NEWLINK: u16 = 16;
 const RTM_DELLINK: u16 = 17;
 const RTM_NEWADDR: u16 = 20;
+const RTM_GETADDR: u16 = 22;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_DELROUTE: u16 = 25;
 const NLM_F_REPLACE: u16 = 0x100;
@@ -902,6 +903,15 @@ fn nat_chain(name: &str, hook: u32, priority: i32) -> Msg {
     chain
 }
 
+/// A filter chain on `hook` (NF_INET_*) at `priority` with policy ACCEPT.
+fn filter_chain(name: &str, hook: u32, priority: i32) -> Msg {
+    let mut chain = nft(NFT_MSG_NEWCHAIN, NLM_F_ACK | NLM_F_CREATE);
+    chain.attr_str(1, "kiri").attr_str(3, name);
+    chain.nest(4).attr_be32(1, hook).attr_be32(2, priority as u32).end();
+    chain.attr_be32(5, libc::NF_ACCEPT as u32).attr_str(7, "filter");
+    chain
+}
+
 /// Kiri's container bridges are kiri0, kiri1, … (the daemon names them).
 const BRIDGE_PREFIX: &[u8] = b"kiri";
 
@@ -979,6 +989,77 @@ fn accept_prefix_rule(chain: &str, addr: [u8; 4], prefix: u8, from_bridges: bool
     rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &[libc::IPPROTO_TCP as u8]).end().end().end();
     match_daddr_prefix(&mut rule, addr, prefix);
     rule.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 0).nest(2).nest(2).attr_be32(1, libc::NF_ACCEPT as u32).end().end().end().end();
+    rule.end();
+    rule
+}
+
+/// `meta mark <mark> accept`: skips our own injected ICMP replies.
+fn icmp_mark_accept_rule(chain: &str, mark: u32) -> Msg {
+    let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
+    rule.attr_str(1, "kiri").attr_str(2, chain);
+    rule.nest(4);
+    // meta mark (NFT_META_MARK is 3) => reg 1; cmp eq mark (host byte order)
+    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 3).end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &mark.to_ne_bytes()).end().end().end();
+    rule.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 0).nest(2).nest(2).attr_be32(1, libc::NF_ACCEPT as u32).end().end().end().end();
+    rule.end();
+    rule
+}
+
+/// `iifname <iface> accept`: exempts an `--internal` bridge from ICMP egress queueing.
+fn icmp_internal_accept_rule(chain: &str, iface: &str) -> Msg {
+    let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
+    rule.attr_str(1, "kiri").attr_str(2, chain);
+    rule.nest(4);
+    let ib = ifname_full(iface);
+    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 6).end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &ib).end().end().end();
+    rule.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 0).nest(2).nest(2).attr_be32(1, libc::NF_ACCEPT as u32).end().end().end().end();
+    rule.end();
+    rule
+}
+
+/// `[iifname "kiri*"] meta l4proto icmp ip daddr <addr>/<prefix> accept`.
+fn icmp_accept_prefix_rule(chain: &str, addr: [u8; 4], prefix: u8, from_bridges: bool) -> Msg {
+    let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
+    rule.attr_str(1, "kiri").attr_str(2, chain);
+    rule.nest(4);
+    if from_bridges {
+        rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 6).end().end();
+        rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
+    }
+    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 16).end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &[libc::IPPROTO_ICMP as u8]).end().end().end();
+    match_daddr_prefix(&mut rule, addr, prefix);
+    rule.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 0).nest(2).nest(2).attr_be32(1, libc::NF_ACCEPT as u32).end().end().end().end();
+    rule.end();
+    rule
+}
+
+/// `[iifname "kiri*"] meta l4proto icmp icmp type 8 icmp code 0 ip daddr <addr>/<prefix> queue num <queue_num> bypass`.
+fn icmp_queue_prefix_rule(chain: &str, addr: [u8; 4], prefix: u8, queue_num: u16, from_bridges: bool) -> Msg {
+    let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
+    rule.attr_str(1, "kiri").attr_str(2, chain);
+    rule.nest(4);
+    if from_bridges {
+        rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 6).end().end();
+        rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
+    }
+    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 16).end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &[libc::IPPROTO_ICMP as u8]).end().end().end();
+    // payload transport header + 0, 2 bytes => reg 1; cmp eq [8, 0] (Echo Request, code 0)
+    rule.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, 2).attr_be32(3, 0).attr_be32(4, 2).end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &[8u8, 0u8]).end().end().end();
+    match_daddr_prefix(&mut rule, addr, prefix);
+    // queue num <queue_num> total 1 flags bypass (NFT_QUEUE_FLAG_BYPASS = 1)
+    rule.nest(1)
+        .attr_str(1, "queue")
+        .nest(2)
+        .attr(1, &queue_num.to_be_bytes())
+        .attr(2, &1u16.to_be_bytes())
+        .attr(3, &1u16.to_be_bytes())
+        .end()
+        .end();
     rule.end();
     rule
 }
@@ -2159,6 +2240,40 @@ pub fn drain(fd: &OwnedFd) {
     }
 }
 
+/// Lists all IPv4 addresses currently assigned to interfaces in the calling
+/// network namespace via `RTM_GETADDR`.
+pub fn list_local_ipv4s() -> io::Result<Vec<[u8; 4]>> {
+    let mut nl = Netlink::open(libc::NETLINK_ROUTE)?;
+    let mut req = Msg::new(RTM_GETADDR, NLM_F_DUMP);
+    let mut ifa = [0u8; 8];
+    ifa[0] = libc::AF_INET as u8;
+    req.raw(&ifa);
+    let mut out = Vec::new();
+    nl.dump(&mut req, |m| {
+        if m.len() < 8 || m[0] != libc::AF_INET as u8 {
+            return;
+        }
+        let mut local: Option<[u8; 4]> = None;
+        let mut addr: Option<[u8; 4]> = None;
+        for (ty, data) in attrs(&m[8..]) {
+            if data.len() == 4 {
+                let ip = [data[0], data[1], data[2], data[3]];
+                if ty == IFA_LOCAL {
+                    local = Some(ip);
+                } else if ty == IFA_ADDRESS {
+                    addr = Some(ip);
+                }
+            }
+        }
+        if let Some(ip) = local.or(addr)
+            && !out.contains(&ip)
+        {
+            out.push(ip);
+        }
+    })?;
+    Ok(out)
+}
+
 /// Removes Kiri's table (a Linux host's engine stopping), if there is one.
 pub fn remove_nat() -> io::Result<()> {
     let mut nl = Netlink::open(libc::NETLINK_NETFILTER)?;
@@ -2221,6 +2336,61 @@ pub fn install_nat_with_egress(
         .map(|&(net, prefix)| EgressRule { net, prefix, bypass: false })
         .collect();
     install_nat_full(uplink_index, host_addr, host_port, redirect, dnat, gateway, bridges, &[], local, egress_port, &rules, egress_skip, None, &[], true)
+}
+
+const NFPROTO_BRIDGE: u8 = 7;
+
+/// In `table bridge kiri`, stamps `skb->mark = meta iif` (the unforgeable
+/// kernel ifindex of the container's host-side veth) on every bridged IPv4
+/// ICMP frame entering `PREROUTING`, so the guest ICMP egress relay can verify
+/// that the packet's IPv4 source matches the IP assigned to that exact veth.
+fn bridge_icmp_mark_iif_rule() -> Msg {
+    let mut rule = nft_in(NFPROTO_BRIDGE, NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
+    rule.attr_str(1, "kiri").attr_str(2, "icmp_ingress");
+    rule.nest(4);
+    // payload ll header + 12 (ethertype), 2 bytes => reg 1; cmp eq 0x0800 (IPv4)
+    rule.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, 0).attr_be32(3, 12).attr_be32(4, 2).end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &[0x08, 0x00]).end().end().end();
+    // payload network header + 9 (ip proto), 1 byte => reg 1; cmp eq IPPROTO_ICMP (1)
+    rule.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 9).attr_be32(4, 1).end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &[libc::IPPROTO_ICMP as u8]).end().end().end();
+    // meta load iif (NFT_META_IIF = 4) => reg 1 (NFTA_META_DREG = 1)
+    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 4).end().end();
+    // meta set mark (NFT_META_MARK = 3) <= reg 1 (NFTA_META_SREG = 3)
+    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(2, 3).attr_be32(3, 1).end().end();
+    rule.end();
+    rule
+}
+
+fn build_icmp_bridge_mark_batch(enable: bool) -> Vec<Msg> {
+    let mut begin = Msg::new(NFNL_MSG_BATCH_BEGIN, 0);
+    begin.raw(&nfgen(libc::AF_UNSPEC as u8, NFNL_SUBSYS_NFTABLES));
+    let [add, delete] = clear_table(NFPROTO_BRIDGE);
+    let mut msgs = vec![begin, add, delete];
+    if enable {
+        let mut table = nft_in(NFPROTO_BRIDGE, NFT_MSG_NEWTABLE, NLM_F_ACK | NLM_F_CREATE);
+        table.attr_str(1, "kiri");
+        let mut chain = nft_in(NFPROTO_BRIDGE, NFT_MSG_NEWCHAIN, NLM_F_ACK | NLM_F_CREATE);
+        chain.attr_str(1, "kiri").attr_str(3, "icmp_ingress");
+        // NF_BR_PRE_ROUTING = 0, priority -300
+        chain.nest(4).attr_be32(1, 0).attr_be32(2, (-300i32) as u32).end();
+        chain.attr_be32(5, libc::NF_ACCEPT as u32).attr_str(7, "filter");
+        msgs.push(table);
+        msgs.push(chain);
+        msgs.push(bridge_icmp_mark_iif_rule());
+    }
+    let mut end = Msg::new(NFNL_MSG_BATCH_END, 0);
+    end.raw(&nfgen(libc::AF_UNSPEC as u8, NFNL_SUBSYS_NFTABLES));
+    msgs.push(end);
+    msgs
+}
+
+/// Installs (or clears) `table bridge kiri` for unforgeable ingress-veth mark
+/// stamping on bridged IPv4 ICMP packets (#1413).
+pub fn install_icmp_bridge_mark(enable: bool) -> io::Result<()> {
+    let mut nl = Netlink::open(libc::NETLINK_NETFILTER)?;
+    let mut msgs = build_icmp_bridge_mark_batch(enable);
+    nl.request(&mut msgs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2432,6 +2602,38 @@ fn build_nat_batch(
             } else {
                 msgs.push(redirect_prefix_rule("prerouting", r.net, r.prefix, egress_port, true));
                 msgs.push(redirect_prefix_rule("output", r.net, r.prefix, egress_port, false));
+            }
+        }
+        // ICMP echo relay (#1413): filter chains at priority -150 (mangle) so
+        // every echo request (not only the first packet of a flow) reaches
+        // NFQUEUE, while local/bridge/bypass destinations and injected replies
+        // (marked ICMP_REPLY_MARK) are accepted untouched.
+        msgs.push(filter_chain("icmp_egress_pre", 0, -150));
+        msgs.push(filter_chain("icmp_egress_out", 3, -150));
+        msgs.push(icmp_mark_accept_rule("icmp_egress_pre", super::icmp_relay::ICMP_REPLY_MARK));
+        msgs.push(icmp_mark_accept_rule("icmp_egress_out", super::icmp_relay::ICMP_REPLY_MARK));
+        for ib in internal {
+            msgs.push(icmp_internal_accept_rule("icmp_egress_pre", &ib.name));
+        }
+        let local_skips: &[([u8; 4], u8)] = &[
+            (host_addr, 32),
+            ([0, 0, 0, 0], 8),
+            ([127, 0, 0, 0], 8),
+            ([169, 254, 0, 0], 16),
+            ([224, 0, 0, 0], 4),
+            ([240, 0, 0, 0], 4),
+        ];
+        for &(subnet, prefix) in local_skips.iter().chain(egress_skip.iter()) {
+            msgs.push(icmp_accept_prefix_rule("icmp_egress_pre", subnet, prefix, true));
+            msgs.push(icmp_accept_prefix_rule("icmp_egress_out", subnet, prefix, false));
+        }
+        for r in egress_routes {
+            if r.bypass {
+                msgs.push(icmp_accept_prefix_rule("icmp_egress_pre", r.net, r.prefix, true));
+                msgs.push(icmp_accept_prefix_rule("icmp_egress_out", r.net, r.prefix, false));
+            } else {
+                msgs.push(icmp_queue_prefix_rule("icmp_egress_pre", r.net, r.prefix, super::icmp_relay::ICMP_NFQUEUE_NUM, true));
+                msgs.push(icmp_queue_prefix_rule("icmp_egress_out", r.net, r.prefix, super::icmp_relay::ICMP_NFQUEUE_NUM, false));
             }
         }
     }
@@ -2673,6 +2875,34 @@ mod tests {
         let skip = accept_prefix_rule("prerouting", [172, 17, 0, 1], 16, true);
         assert_eq!(names(&skip), ["meta", "cmp", "meta", "cmp", "payload", "bitwise", "cmp", "immediate"]);
         assert_eq!(verdict(&skip), libc::NF_ACCEPT as u32);
+
+        let iq = icmp_queue_prefix_rule("icmp_egress_pre", [10, 0, 0, 0], 8, 1413, true);
+        assert_eq!(names(&iq), ["meta", "cmp", "meta", "cmp", "payload", "cmp", "payload", "bitwise", "cmp", "queue"]);
+        let ie = exprs(&iq);
+        assert_eq!(get(&attrs(get(&ie[3].1, 3)), 1), &[libc::IPPROTO_ICMP as u8]);
+        assert_eq!(get(&attrs(get(&ie[5].1, 3)), 1), &[8u8, 0u8], "ICMP Echo Request type=8 code=0");
+        assert_eq!(get(&ie[9].1, 1), &1413u16.to_be_bytes(), "queue num");
+        assert_eq!(get(&ie[9].1, 3), &1u16.to_be_bytes(), "queue bypass flag");
+
+        let iq0 = icmp_queue_prefix_rule("icmp_egress_out", [0, 0, 0, 0], 0, 1413, false);
+        assert_eq!(names(&iq0), ["meta", "cmp", "payload", "cmp", "queue"]);
+
+        let mark = icmp_mark_accept_rule("icmp_egress_out", super::super::icmp_relay::ICMP_REPLY_MARK);
+        assert_eq!(names(&mark), ["meta", "cmp", "immediate"]);
+        let me = exprs(&mark);
+        assert_eq!(be32(get(&me[0].1, 2)), 3, "NFT_META_MARK");
+        assert_eq!(get(&attrs(get(&me[1].1, 3)), 1), &super::super::icmp_relay::ICMP_REPLY_MARK.to_ne_bytes());
+        assert_eq!(verdict(&mark), libc::NF_ACCEPT as u32);
+
+        let br = build_icmp_bridge_mark_batch(true);
+        let br_rule = &br[br.len() - 2];
+        assert_eq!(br_rule.buf[16], NFPROTO_BRIDGE);
+        assert_eq!(names(br_rule), ["payload", "cmp", "payload", "cmp", "meta", "meta"]);
+        let bre = exprs(br_rule);
+        assert_eq!(get(&attrs(get(&bre[1].1, 3)), 1), &[0x08, 0x00], "IPv4 ethertype");
+        assert_eq!(get(&attrs(get(&bre[3].1, 3)), 1), &[libc::IPPROTO_ICMP as u8], "IPv4 ICMP proto");
+        assert_eq!((be32(get(&bre[4].1, 1)), be32(get(&bre[4].1, 2))), (1, 4), "meta load iif => reg 1");
+        assert_eq!((be32(get(&bre[5].1, 2)), be32(get(&bre[5].1, 3))), (3, 1), "meta set mark <= reg 1");
     }
 
     #[test]
@@ -3198,6 +3428,13 @@ mod tests {
             assert_eq!(verdict(last3[1]), libc::NF_ACCEPT as u32, "{chain}: /24 LAN bypass accepts second");
             assert!(names(last3[2]).contains(&"redir".to_owned()), "{chain}: /12 tunnel route redirects third");
         }
+        for chain in ["icmp_egress_pre", "icmp_egress_out"] {
+            let tail: Vec<&Msg> = batch.iter().filter(|m| msg_ty(m) == newrule && chain_of(m) == chain).collect();
+            let last3 = &tail[tail.len() - 3..];
+            assert!(names(last3[0]).contains(&"queue".to_owned()), "{chain}: /32 tunnel route queues first");
+            assert_eq!(verdict(last3[1]), libc::NF_ACCEPT as u32, "{chain}: /24 LAN bypass accepts second");
+            assert!(names(last3[2]).contains(&"queue".to_owned()), "{chain}: /12 tunnel route queues third");
+        }
     }
 
     #[test]
@@ -3566,5 +3803,11 @@ mod tests {
         let b_nofib = build_nat_batch(0, host_addr, 1026, true, &[wild], [0; 4], &["kiri0".into()], &[], Some(&addrs), 1038, &[], &[], None, &[], true);
         let nofib_pre: Vec<&Msg> = b_nofib.iter().filter(|m| msg_ty(m) == newrule && chain_of(m) == "prerouting" && names(m).contains(&"nat".to_owned())).collect();
         assert_eq!(nofib_pre.len(), 2, "NO_FIB4 emits one bridge DNAT rule per non-loopback non-host_addr local IP");
+    }
+
+    #[test]
+    fn list_local_ipv4s_includes_loopback() {
+        let ips = list_local_ipv4s().expect("RTM_GETADDR dump");
+        assert!(ips.contains(&[127, 0, 0, 1]), "expected 127.0.0.1 in {ips:?}");
     }
 }

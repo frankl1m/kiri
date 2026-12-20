@@ -154,7 +154,8 @@ pub fn run_with_stdin(args: &[String], stdin_bytes: Option<&[u8]>) -> io::Result
 /// the CLI stops at BuildKit's options ("unknown flag") and clones a Git
 /// context here, by its own rules and through this machine's names. With
 /// the plugin but without Kiri's builder, buildx picks the engine's own
-/// docker-driver builder, which Kiri does not serve: every build fails.
+/// docker-driver builder: Kiri serves that too (`POST /grpc`, `POST /session`,
+/// in the same BuildKit), but `kiri` expects its named builder to exist.
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StandaloneInvoke {

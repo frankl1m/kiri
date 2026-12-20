@@ -909,13 +909,15 @@ pub fn take_vm_relays_crash() -> bool {
 pub fn start_vm_relays(host_addr: [u8; 4], host_port: u16, egress_port: u16) -> io::Result<VmRelays> {
     let host_listener = listen_host_bound(host_port)?;
     let egress_listener = listen_host_bound(egress_port)?;
-    let worker = start_vm_relays_with(
+    let worker = start_vm_relays_inner(
         host_listener,
         egress_listener,
         host_addr,
         host_port,
+        true,
         || dial_host(HOST_VSOCK_PORT),
         || dial_host(EGRESS_VSOCK_PORT),
+        || super::transport::dial_nonblock(super::icmp_relay::EGRESS_ICMP_PORT),
     )?;
     VM_RELAYS_PID.store(worker.pid, std::sync::atomic::Ordering::Release);
     Ok(worker)
@@ -926,8 +928,31 @@ pub fn start_vm_relays_with(
     egress_listener: OwnedFd,
     host_addr: [u8; 4],
     host_port: u16,
+    dial_host_bound: impl FnMut() -> io::Result<OwnedFd>,
+    dial_egress: impl FnMut() -> io::Result<OwnedFd>,
+) -> io::Result<VmRelays> {
+    start_vm_relays_inner(
+        host_listener,
+        egress_listener,
+        host_addr,
+        host_port,
+        false,
+        dial_host_bound,
+        dial_egress,
+        || Err(io::Error::new(io::ErrorKind::Unsupported, "icmp relay disabled in test")),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_vm_relays_inner(
+    host_listener: OwnedFd,
+    egress_listener: OwnedFd,
+    host_addr: [u8; 4],
+    host_port: u16,
+    enable_icmp: bool,
     mut dial_host_bound: impl FnMut() -> io::Result<OwnedFd>,
     mut dial_egress: impl FnMut() -> io::Result<OwnedFd>,
+    mut dial_icmp: impl FnMut() -> io::Result<(OwnedFd, bool)>,
 ) -> io::Result<VmRelays> {
     let (alive_r, alive_w) = sys::pipe()?;
     let (ready_r, ready_w) = sys::pipe()?;
@@ -961,7 +986,24 @@ pub fn start_vm_relays_with(
                 libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
                 libc::prctl(libc::PR_SET_NAME, c"kiri-relay".as_ptr());
             }
-            vm_relays_loop(&host_listener, &egress_listener, &alive_r, host_addr, host_port, &mut dial_host_bound, &mut dial_egress);
+            let mut icmp = if enable_icmp {
+                super::icmp_relay::IcmpRelay::open(host_addr)
+                    .inspect_err(|e| eprintln!("kiri-relay: ICMP egress relay unavailable: {e}"))
+                    .ok()
+            } else {
+                None
+            };
+            vm_relays_loop(
+                &host_listener,
+                &egress_listener,
+                &alive_r,
+                host_addr,
+                host_port,
+                &mut icmp,
+                &mut dial_host_bound,
+                &mut dial_egress,
+                &mut dial_icmp,
+            );
             // SAFETY: exiting child without running parent destructors.
             unsafe { libc::_exit(0) }
         }
@@ -1011,14 +1053,17 @@ fn close_worker_fds(ranges: &[(libc::c_uint, libc::c_uint)]) -> bool {
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn vm_relays_loop(
     host_listener: &OwnedFd,
     egress_listener: &OwnedFd,
     alive: &OwnedFd,
     host_addr: [u8; 4],
     host_port: u16,
+    icmp: &mut Option<super::icmp_relay::IcmpRelay>,
     dial_host_bound: &mut impl FnMut() -> io::Result<OwnedFd>,
     dial_egress: &mut impl FnMut() -> io::Result<OwnedFd>,
+    dial_icmp: &mut impl FnMut() -> io::Result<(OwnedFd, bool)>,
 ) {
     let mut relays: Vec<Relay> = Vec::new();
     let mut fds: Vec<libc::pollfd> = Vec::with_capacity(16);
@@ -1027,6 +1072,11 @@ fn vm_relays_loop(
         fds.push(libc::pollfd { fd: alive.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: host_listener.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: egress_listener.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        let icmp_start = fds.len();
+        if let Some(ir) = icmp.as_ref() {
+            ir.interest(&mut fds);
+        }
+        let relays_start = fds.len();
         for r in &relays {
             r.interest(&mut fds);
         }
@@ -1056,7 +1106,14 @@ fn vm_relays_loop(
                 }
             }
         }
-        for pfd in &fds[3..] {
+        if let Some(ir) = icmp.as_mut() {
+            for pfd in &fds[icmp_start..relays_start] {
+                if pfd.revents != 0 {
+                    ir.step(pfd.fd, pfd.revents, &mut *dial_icmp);
+                }
+            }
+        }
+        for pfd in &fds[relays_start..] {
             if pfd.revents == 0 {
                 continue;
             }

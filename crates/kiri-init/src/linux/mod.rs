@@ -11,6 +11,7 @@ mod fsnotify;
 mod firewall;
 mod fsview;
 mod hostopts;
+mod icmp_relay;
 mod inroot;
 mod keeper;
 mod layers;

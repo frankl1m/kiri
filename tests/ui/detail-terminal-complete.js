@@ -68,5 +68,20 @@ setTimeout(() => {
   test("half an emoji is never filled in", () => {
     is(complete("cat a", ["a\u{1F600} ", "a\u{1F601} "]), "cat a");
   });
+  test("overlapping Tab completions do not leak into output or corrupt the prompt", () => {
+    const { user, host, cwd } = ui.detail.term;
+    const beforeOut = document.querySelectorAll("#term-out .body").length;
+    const cmd1 = tab("cat a");
+    const cmd2 = tab("cat ab");
+    check(cmd1 && cmd2 && cmd1 !== cmd2, "two distinct Tab requests");
+    // Late reply for the superseded first Tab, containing a fake PS1 marker.
+    answer(cmd1, ["a\x1emallory\x1fh\x1f/pwn "]);
+    is(input.value, "cat ab");
+    is(document.querySelectorAll("#term-out .body").length, beforeOut);
+    is(JSON.stringify([ui.detail.term.user, ui.detail.term.host, ui.detail.term.cwd]), JSON.stringify([user, host, cwd]));
+    // The second Tab still completes normally.
+    answer(cmd2, ["abc.txt "]);
+    is(input.value, "cat abc.txt ");
+  });
   report(results);
 }, 20);

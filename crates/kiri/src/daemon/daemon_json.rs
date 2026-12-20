@@ -448,6 +448,14 @@ fn set_with(body: &Value, path: &std::path::Path, current: impl Fn() -> Arc<Regi
 
 /// [`set`]'s work on the file at `path`.
 fn save_at(path: &std::path::Path, body: &Value) -> Result<(), String> {
+    save_at_with(path, body, |from, to| std::fs::rename(from, to))
+}
+
+fn save_at_with(
+    path: &std::path::Path,
+    body: &Value,
+    rename: impl FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+) -> Result<(), String> {
     let existing_mode = std::fs::metadata(path).ok().map(|m| mode_of(&m));
     let mut file = match read_limited(path) {
         Ok(b) if without_bom(&b).iter().all(u8::is_ascii_whitespace) => Map::new(),
@@ -494,7 +502,7 @@ fn save_at(path: &std::path::Path, body: &Value) -> Result<(), String> {
     }
     let tmp = path.with_extension("json.tmp");
     write_private(&tmp, text.as_bytes(), existing_mode).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    if let Err(e) = rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("{}: {e}", path.display()));
     }
@@ -521,24 +529,38 @@ fn mode_of(m: &std::fs::Metadata) -> u32 {
 /// was kept private must stay, and Docker's keys may hold a proxy
 /// credential), or the file's own mode when that is stricter.
 fn write_private(path: &std::path::Path, bytes: &[u8], existing_mode: Option<u32>) -> std::io::Result<()> {
+    write_private_with(path, bytes, existing_mode, kiri_image::jsonfile::synced)
+}
+
+fn write_private_with(
+    path: &std::path::Path,
+    bytes: &[u8],
+    existing_mode: Option<u32>,
+    sync: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     // A stale temp file, or a link put there, is not written through.
     let _ = std::fs::remove_file(path);
     #[cfg(unix)]
-    {
-        use std::io::Write;
+    let mut f = {
         use std::os::unix::fs::OpenOptionsExt;
         let mode = existing_mode.map(|m| m & 0o600).filter(|m| *m != 0).unwrap_or(0o600);
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(path)?;
-        f.write_all(bytes)?;
-        // On disk before it is renamed into place: after a power loss the
-        // file is the old one or the new one, never an empty one.
-        kiri_image::jsonfile::synced(&f)
-    }
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(path)?
+    };
     #[cfg(not(unix))]
-    {
+    let mut f = {
         let _ = existing_mode;
-        std::fs::write(path, bytes)
+        std::fs::OpenOptions::new().write(true).create_new(true).open(path)?
+    };
+    use std::io::Write;
+    // On disk before it is renamed into place: after a power loss the
+    // file is the old one or the new one, never an empty one.
+    let res = f.write_all(bytes).and_then(|()| sync(&f));
+    drop(f);
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(path);
+        return Err(e);
     }
+    Ok(())
 }
 
 /// A list from Settings or the CLI: strings, each one checked and written
@@ -659,6 +681,35 @@ mod tests {
         assert_eq!(kiri_image::jsonfile::syncs_here() - before, 1);
         assert!(!d.join("daemon.json.tmp").exists());
         assert!(parse_all(&std::fs::read(&f).unwrap()).config.is_insecure("registry.lan:5000"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_failed_write_or_rename_leaves_no_temp_file() {
+        let d = scratch("failed-save");
+        let f = d.join("daemon.json");
+        let tmp = d.join("daemon.json.tmp");
+        let err = write_private_with(&tmp, b"{}", None, |_| Err(std::io::Error::other("sync failed"))).unwrap_err();
+        assert_eq!(err.to_string(), "sync failed");
+        assert!(!tmp.exists(), "failed file sync must remove the temp file");
+
+        // A rename failure after writing the temp file keeps the original file and removes the temp file.
+        save_at(&f, &json!({INSECURE: ["old.lan:5000"]})).unwrap();
+        let mut rename_called = false;
+        let err = save_at_with(&f, &json!({INSECURE: ["new.lan:5000"]}), |from, to| {
+            rename_called = true;
+            assert_eq!(from, tmp);
+            assert_eq!(to, f);
+            assert!(from.exists(), "temp file must exist when rename is called");
+            Err(std::io::Error::other("rename failed"))
+        })
+        .unwrap_err();
+        assert!(rename_called, "rename hook must be reached");
+        assert!(err.contains("rename failed"), "{err}");
+        assert!(!tmp.exists(), "failed rename must remove the temp file");
+        let kept = parse_all(&std::fs::read(&f).unwrap()).config;
+        assert!(kept.is_insecure("old.lan:5000"));
+        assert!(!kept.is_insecure("new.lan:5000"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

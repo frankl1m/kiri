@@ -58,6 +58,7 @@ elif mode == "multi":
     children = []
     for arch in ("amd64", "arm64"):
         c = dict(cfg_doc, architecture=arch, os="linux", created="2026-11-24T00:00:02Z")
+        c.pop("variant", None)
         md, ms = make_manifest(blobs, json.dumps(c).encode(), layer_bytes, layer_mt)
         children.append({
             "mediaType": "application/vnd.oci.image.manifest.v1+json",

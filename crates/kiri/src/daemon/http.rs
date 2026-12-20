@@ -8,7 +8,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 
 /// API version this daemon speaks. The Docker CLI negotiates down to it.
-pub const API_VERSION: &str = "1.47";
+pub const API_VERSION: &str = "1.48";
 /// The oldest API version served; a request path naming an older one is
 /// refused, as Docker does. A newer one than [`API_VERSION`] is still
 /// served: clients built against a newer Docker that don't negotiate work

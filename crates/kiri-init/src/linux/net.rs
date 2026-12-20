@@ -839,6 +839,11 @@ fn install_nat(nat: Nat) -> io::Result<()> {
     if r.is_ok() {
         let redirect = nat.redirect;
         *NAT.lock().unwrap_or_else(|e| e.into_inner()) = Some(nat);
+        if redirect {
+            if let Err(e) = netlink::install_icmp_bridge_mark(has_active_egress(&egress)) {
+                eprintln!("kiri-init: bridge ICMP ingress mark unavailable: {e}");
+            }
+        }
         if redirect || !internal.is_empty() {
             let nat6 = NAT6.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let _ = refresh_nat6(&nat6.0, &nat6.1);
@@ -1618,6 +1623,11 @@ fn attach_with_ns(
         delete_retired(host);
         netlink::create_veth(host, host_ifname, bridge_index, netns, CONTAINER_MTU, &ifname, mac, no_icc)?;
     }
+    if !no_ipv4 && !internal
+        && let Ok(veth_idx) = netlink::index_of(host_ifname)
+    {
+        super::icmp_relay::register_peer(host_ifname, veth_idx as u32, bridge_index as u32, ip);
+    }
     // Enter the container's network namespace once to resolve the peer index,
     // disable IPv6 link-local when IPv6 is off, and open the inner route socket.
     let (index, mut inner) = netlink::in_netns(netns, || {
@@ -1674,6 +1684,9 @@ pub fn retire(veths: &[String]) {
     if veths.is_empty() {
         return;
     }
+    for v in veths {
+        super::icmp_relay::unregister_peer(v);
+    }
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(veths);
     HAS_RETIRED.store(true, std::sync::atomic::Ordering::Release);
 }
@@ -1691,6 +1704,7 @@ fn delete_retired(nl: &mut Netlink) {
 
 /// Unplugs a container's extra network by its host-side veth.
 pub fn detach(host_ifname: &str) -> io::Result<()> {
+    super::icmp_relay::unregister_peer(host_ifname);
     let mut host = Netlink::open(libc::NETLINK_ROUTE)?;
     netlink::delete_link(&mut host, host_ifname)
 }

@@ -2159,5 +2159,6 @@
   "{dev} is available in WSL2 for containers started with {flag}.": "{flag} తో ప్రారంభించిన కంటైనర్లకు WSL2 లో {dev} అందుబాటులో ఉంది.",
   "{dev} is available natively on this host for containers started with {flag}.": "{flag} తో ప్రారంభించిన కంటైనర్లకు ఈ హోస్ట్‌లో {dev} నేరుగా అందుబాటులో ఉంది.",
   "Enable {opt} in {file} and restart WSL to expose {dev}.": "{dev} ను అందుబాటులోకి తేవడానికి {file} లో {opt} ను ప్రారంభించి WSL ను రీస్టార్ట్ చేయండి.",
-  "Unavailable on this host ({dev} not found).": "ఈ హోస్ట్‌లో అందుబాటులో లేదు ({dev} కనుగొనబడలేదు)."
+  "Unavailable on this host ({dev} not found).": "ఈ హోస్ట్‌లో అందుబాటులో లేదు ({dev} కనుగొనబడలేదు).",
+  "Userspace NAT is enabled ({source}). Turn it off to choose macOS NAT or Host relay.": "Userspace NAT ప్రారంభించబడింది ({source}). macOS NAT లేదా హోస్ట్ రిలేను ఎంచుకోవడానికి దాన్ని ఆపివేయండి."
 }

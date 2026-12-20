@@ -2159,5 +2159,6 @@
   "{dev} is available in WSL2 for containers started with {flag}.": "{dev} доступний у WSL2 для контейнерів, запущених із {flag}.",
   "{dev} is available natively on this host for containers started with {flag}.": "{dev} доступний напряму на цьому хості для контейнерів, запущених із {flag}.",
   "Enable {opt} in {file} and restart WSL to expose {dev}.": "Увімкніть {opt} у {file} і перезапустіть WSL, щоб відкрити {dev}.",
-  "Unavailable on this host ({dev} not found).": "Недоступно на цьому хості ({dev} не знайдено)."
+  "Unavailable on this host ({dev} not found).": "Недоступно на цьому хості ({dev} не знайдено).",
+  "Userspace NAT is enabled ({source}). Turn it off to choose macOS NAT or Host relay.": "Userspace NAT увімкнено ({source}). Вимкніть його, щоб вибрати macOS NAT або ретрансляцію через хост."
 }

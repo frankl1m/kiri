@@ -2159,5 +2159,6 @@
   "{dev} is available in WSL2 for containers started with {flag}.": "Το {dev} είναι διαθέσιμο στο WSL2 για containers που ξεκινούν με {flag}.",
   "{dev} is available natively on this host for containers started with {flag}.": "Το {dev} είναι διαθέσιμο εγγενώς σε αυτόν τον υπολογιστή για containers που ξεκινούν με {flag}.",
   "Enable {opt} in {file} and restart WSL to expose {dev}.": "Ενεργοποιήστε το {opt} στο {file} και επανεκκινήστε το WSL για να εκθέσετε το {dev}.",
-  "Unavailable on this host ({dev} not found).": "Μη διαθέσιμο σε αυτόν τον υπολογιστή (δεν βρέθηκε το {dev})."
+  "Unavailable on this host ({dev} not found).": "Μη διαθέσιμο σε αυτόν τον υπολογιστή (δεν βρέθηκε το {dev}).",
+  "Userspace NAT is enabled ({source}). Turn it off to choose macOS NAT or Host relay.": "Το Userspace NAT είναι ενεργοποιημένο ({source}). Απενεργοποιήστε το για να επιλέξετε macOS NAT ή αναμετάδοση κεντρικού υπολογιστή."
 }

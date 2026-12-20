@@ -118,6 +118,8 @@ image-labels-api-empty	#596	an image without labels did not show Docker's empty 
 container-labels-inherited	#596	a container did not inherit its image's labels
 container-labels-override	#596	a container's own --label did not win over its image's
 commit-keeps-labels	#596	docker commit dropped the image's labels
+crates/kiri/src/ui/mod.rs::page_commands_need_a_real_link_number	#1396	sharelock, unshare and shareopen parsed the page link id with unwrap_or(0) instead of refusing missing, zero, or malformed link numbers
+crates/kiri-win/src/engine.rs::windows_share_commands_need_a_real_link_number	#1396	Windows sharelock, unshare and shareopen parsed the page link id with unwrap_or(0) instead of refusing missing, zero, or malformed link numbers
 link-missing	#600	a missing --link container was a 404, so the docker CLI pulled the image first
 netns-missing	#600	a missing --network container: was a 404, so the docker CLI pulled the image first
 limit-shares-default	#612	--cpu-shares 1024, Docker's default, gave less CPU weight than setting nothing
@@ -230,6 +232,10 @@ dockerfw-docker-kept-apart	#247	letting Kiri's containers through Docker's firew
 import-dir-mtime	#676	every directory of an image layer had the time Kiri unpacked it, not the layer's
 buildx-copy-then-start	#83	buildx's bootstrap failed with "connection reset by peer": the engine answered the copy into the new BuildKit container, then closed the connection without saying so, and the start sent next on it was lost
 buildx-bootstrap-loop	#83	about one buildx docker-container bootstrap in six failed at the BuildKit container's start with "connection reset by peer", leaving it created
+buildx-docker-driver-load	#49	docker buildx build on the docker driver (the context default builder) failed its first-run handshake: BuildKit cold pull exceeded the handshake timeout
+buildx-docker-driver-add-host-gateway	#49	--add-host name:host-gateway failed in a build because the worker lacked the host-gateway-ip label
+crates/kiri/src/daemon/grpc.rs::list_workers_expansion_respects_conn_and_stream_windows	#1307	rewriting a ListWorkers response past the client's remaining HTTP/2 connection or stream window dropped host-gateway injection or overran stream flow control
+crates/kiri/src/daemon/grpc.rs::list_workers_padded_and_interleaved_fragments_still_rewrite_host_gateway	#1307	padded DATA frames or interleaved sibling HTTP/2 stream frames permanently aborted ListWorkers host-gateway-ip rewriting
 taken-default-bridge-moves	#489	the default bridge kept a subnet Docker's docker0 had taken while Kiri was stopped, so its containers could not reach their gateway
 taken-pool-network-moves	#489	a network made without --subnet kept a subnet another engine's bridge had taken since, so its containers could not reach their gateway
 taken-user-subnet-refused	#489	a network whose --subnet another engine's bridge holds started containers that could not reach their gateway, with no word why
@@ -253,6 +259,8 @@ layers-125-lifecycle	#253	a container of 125 layers must take exec, restart, sto
 layer-hardlink-symlinks	#409	a hard link to a symlink failed to unpack (Nix images such as supabase/postgres); dangling, relative, chained and cross-directory ones too
 layer-special-files	#679	device nodes and fifos in a layer were not unpacked as such; a time of 0 became 1 (#684)
 load-no-layers-run	#685	an image with no layers did not start
+crates/kiri/src/daemon/logfile.rs::follower_cap_rejects_excess_and_prunes_quiet_disconnects	#1395	docker logs -f allowed unbounded concurrent log followers per container and left disconnected followers in the list on quiet containers
+crates/kiri/src/daemon/api.rs::logs_follow_over_cap_returns_409_conflict	#1395	GET /containers/{id}/logs?follow=1 did not return HTTP 409 Conflict when a container reached MAX_FOLLOWERS live followers
 rmi-during-save	#661	a docker rmi during a docker save deleted a layer the save was still sending
 frame-limit-request-alone	#658	a request over the agent's frame limit ended the agent and every container with it
 user-boundaries	#664	a numeric user not in /etc/passwd did not get group 0
@@ -348,6 +356,7 @@ clone3-seccomp-fallback	#529	when an outer seccomp filter blocks clone3 with ENO
 finder-symlink-is-link	#648	the Finder NFS mount reported container symlinks as their targets instead of symlinks, so directory symlink loops (/usr/bin/X11 -> .) caused infinite Finder and Spotlight recursion
 finder-no-proc-sys	#648	the Finder NFS mount exposed the kernel's /proc and /sys filesystems, whose symlink cycles and pseudo-files kept Spotlight and the VM at 100% CPU
 container-marker	#131	containers lacked /.dockerenv (empty regular file, 0755, root:root), breaking SDK container detection under cgroup v2 namespaces
+tests/ui/ports-dialog-scroll.js	#1494	the Ports dialog grew past the window height without scrolling when a container had many ports, pushing the header and Save/Cancel buttons off-screen
 container-marker-nonroot	#131	/.dockerenv must exist and be readable by non-root container users
 container-marker-readonly	#131	/.dockerenv must be created before a --read-only rootfs is remounted read-only
 container-marker-readonly-nonroot	#131	/.dockerenv must exist and be readable on a --read-only rootfs for non-root users
@@ -378,6 +387,7 @@ limit-memory-swap-refused	#523	invalid --memory-swap values on create and update
 limit-memory-swap-update	#523	docker update dropped --memory-swap or failed to keep an existing custom or unlimited swap limit (#690)
 limit-memory-swap	#523	every container with --memory was pinned to memory.swap.max = 0 instead of getting Docker's 2x default or --memory-swap (#690)
 stats-cpu-throttling	#537	container stats always reported zero for cpu_stats.throttling_data even when a CPU-limited container was throttled
+tests/ui/html-template.js	#1364	untracked template interpolations in Compose and environment views risked HTML injection or double-escaped markup via raw() boundaries
 cp-created-volume-out	#245	GET /containers/{id}/archive (docker cp out) on a created or stopped container opened only the overlay rootfs without mounting named volumes, returning 404 for files in the volume (Supabase CLI PG_VERSION check)
 cp-created-volume-in	#245	PUT /containers/{id}/archive (docker cp in) on a created or stopped container wrote into the overlay under the mountpoint instead of into the mounted named volume, while docker export must stay rootfs-only
 cp-created-volume-copyup	#245	docker cp on a created container with a fresh empty named volume did not populate it from the image directory (unless nocopy is set)
@@ -424,8 +434,11 @@ leave-first-running-reconnect	#789	reconnecting a running container after leavin
 leave-first-running-promote	#789	disconnecting a running container's first network when attached to a second network failed to isolate the left network, promote the default route, or rebind published ports
 crates/kiri/src/hostrelay.rs::dial_side_with_host_allows_dynamic_ipv4_and_ipv6_ports_and_rejects_port_zero	#550	on Windows (WSL 2), host.docker.internal resolved to the WSL bridge gateway (172.17.0.1) instead of 192.168.65.254 relayed to Windows 127.0.0.1 and [::1]
 crates/kiri-win/src/ports.rs::plans_udp_and_non_loopback_tcp_forwards	#640	WSL 2's localhostForwarding only forwards loopback TCP, so published UDP container ports and non-loopback Windows host-IP or 0.0.0.0 LAN TCP bindings were unreachable on Windows (#218)
-crates/kiri-win/src/ports.rs::tcp_forwarder_passes_on_every_end_of_stream	#1493	the Windows TCP forwarder ignored WSAENOTCONN from shutdown on a try_clone of its connect_timeout socket, so a client's end of stream sometimes never reached the container and the connection hung
-crates/kiri/src/hostrelay.rs::every_end_of_stream_reaches_the_host	#1493	the Windows end of the host relay ignored the same WSAENOTCONN, so a container's end of stream sometimes never reached a service on Windows' loopback (host.docker.internal) and the connection hung
+crates/kiri-win/src/ports.rs::tcp_forwarder_passes_on_every_end_of_stream	#1267	the Windows TCP forwarder ignored WSAENOTCONN from shutdown on a try_clone of its connect_timeout socket, so a client's end of stream sometimes never reached the container and the connection hung
+crates/kiri/src/hostrelay.rs::every_end_of_stream_reaches_the_host	#1267	the Windows end of the host relay ignored the same WSAENOTCONN, so a container's end of stream sometimes never reached a service on Windows' loopback (host.docker.internal) and the connection hung
+crates/kiri-init/src/linux/stepssh.rs::out_of_threads_closes_only_that_relay	#1493	when spawning a stepssh relay thread hit EAGAIN, thread::spawn panicked and crashed the whole process instead of closing only that relay
+crates/kiri/src/hostrelay.rs::out_of_threads_closes_only_that_connection	#1493	when spawning a hostrelay thread hit EAGAIN, thread::spawn panicked and crashed the whole daemon instead of closing only that connection
+tests/ui/detail-terminal-complete.js	#1463	Tab in a container's Terminal prompt did nothing, so file and command names had to be typed whole
 crates/kiri/src/daemon/ports.rs::ipconfig_parser_extracts_windows_interface_ips_and_excludes_gateways_and_masks	#218	publishing a container port on a Windows host interface IP (-p IP:port:port) failed inside WSL 2 with EADDRNOTAVAIL (os error 99) instead of binding WSL's eth0 address for kiri-win to forward, and macOS lacked KIRI_HOST_LOOPBACK=off to block untrusted containers from reaching host loopback services (#995)
 crates/kiri/src/daemon/ports.rs::a_list_from_windows_answers_without_running_ipconfig	#1109	starting a container with a published port on Windows waited 10 s on ipconfig.exe because WSL's NAT eth0 address was not in kiri-win's host IP list
 crates/kiri/src/daemon/ports.rs::persisted_windows_host_ips_round_trip_without_running_ipconfig	#1109	restarting the WSL daemon lost the authoritative kiri-win flag on win-host-ips.json and fell back to spawning ipconfig.exe
@@ -481,6 +494,8 @@ crates/kiri/src/daemon/rofs.rs::macos_readonly_message_distinguishes_host_low_di
 crates/kiri-proto/src/lib.rs::fmt_err_chain_preserves_nested_os_errors_without_duplicates	#1143	formatting tar unpack io::Error values with Display omitted Error::source(), hiding No space left on device (os error 28) behind failed to unpack
 crates/kiri-init/src/linux/layers.rs::layer_unpack_surfaces_enospc_os_cause_and_cleans_staging	#1143	unpacking an image layer onto a full guest ext4 disk hid No space left on device (os error 28) in the unpack error message
 crates/kiri/src/daemon/rofs.rs::nospace_guidance_preserves_os_error_and_ignores_container_tmpfs	#1143	guest storage ENOSPC errors on macOS and WSL lacked docker system prune and Settings -> Resources / Settings -> Storage recovery guidance
+crates/kiri/src/daemon/api.rs::save_keeps_loaded_layer_diff_ids_after_eviction_check	#1478	evicting unpacked host blobs for locally loaded or built layers forced docker save to repack them from the guest with different rootfs.diff_ids and config IDs, breaking Paketo Buildpacks and Spring Boot build-image
+save-loaded-keeps-diffid	#1478	creating a container from a locally loaded non-canonical image evicted its host blob so a subsequent docker save changed its rootfs.diff_ids and image ID
 tests/ui/import-result-layout.js	#1458	global .have::before pull-picker dot bled into .irow.have after import completion, shifting the checkbox and wrapping the Imported status onto a second row in Settings -> Import and the Review Import modal
 crates/kiri-init/src/linux/netlink.rs::netlink_open_enlarges_rcvbuf_enables_cap_ack_and_retries_enobufs_dump	#1132	Netlink::open left SO_RCVBUF at 212 KB without NETLINK_CAP_ACK and Netlink::dump did not retry on ENOBUFS, failing k3s and multi-bridge dumps with os error 105
 crates/kiri/src/client.rs::response_error_falls_back_to_http_status_when_message_or_body_is_empty	#590	Response::error returned an empty string when a non-2xx response carried an empty message or empty body
@@ -564,6 +579,14 @@ crates/kiri/src/dockerctx.rs::windows_config_repair_heals_wiped_config_plugins_a
 crates/kiri-proto/src/lib.rs::round_trip	#381	`start_on_vm` spawned the container process before attaching `spec.extra_networks`, causing fast `docker compose run` commands on secondary external networks to run before `eth1` and its IPv4 default route were attached
 crates/kiri/src/daemon/binds.rs::wsl_distro_path_translation_and_confinement	#420	WSL distro bind translation rewrote `/run/host-services/ssh-auth.sock` and `/sys` paths into `/mnt/wsl/kiri/roots/<distro>/...`, local `o=bind` volumes did not resolve `device` relative to the calling WSL distro or Windows drive, and `on_drive` passed `/mnt/wslg/distro` through to Kiri's own WSL rootfs (#1013)
 image-load-diffid-mismatch-refused	#1013	docker load accepted archives whose uncompressed layer SHA-256 did not match rootfs.diff_ids
+crates/kiri/src/daemon/api.rs::save_filters_by_platform_and_reports_api_1_48	#1322	daemon advertised API 1.47 and GET /images/get ignored platform, rejecting docker save --platform
+save-platform	#1322	docker save --platform failed against Kiri because API_VERSION was 1.47 and /images/get did not filter by platform
+save-platform-mismatch	#1322	docker save --platform for a non-matching platform must fail instead of returning another platform's image
+crates/kiri/src/daemon/ops.rs::history_honours_platform_query	#1337	GET /images/{name}/history ignored the platform query after API 1.48 was advertised, returning another platform's history
+history-platform	#1337	docker history --platform must succeed for the stored platform after API 1.48 was advertised
+history-platform-mismatch	#1337	docker history --platform for a non-matching platform must fail instead of returning another platform's history
+history-platform-http-mismatch	#1337	history must return HTTP 404 for an unavailable platform
+history-platform-http-invalid	#1337	history must return HTTP 400 for malformed platform JSON
 crates/kiri-image/src/diffid.rs::bounded_parallelism_and_per_layer_and_per_image_zip_bomb_caps	#1013	image pull and load did not verify uncompressed layer SHA-256 digests against rootfs.diff_ids or bound multi-layer decompression
 crates/kiri-zstd/src/lib.rs::checked_gzip_multi_member_and_trailing_byte_rejection	#1013	zstd and gzip layer decompression lacked multi-frame zstd block/checksum verification and trailing-byte gzip rejection
 crates/kiri/src/daemon/builder.rs::builder_image_pin_rejects_spoofed_and_accepts_retagged_genuine	#1013	managed privileged BuildKit container trusted mutable local moby/buildkit:buildx-stable-1 tags without verifying pinned config digest and layer diff_ids
@@ -604,6 +627,16 @@ crates/kiri/src/daemon/apparmor.rs::what_start_finds	#1013	Linux hosts with AppA
 crates/kiri/src/kubeconfig.rs::rejects_exec_auth_provider_and_host_file_read_payloads	#1013	kubeconfig::from_k3s passed untrusted k3s YAML lines through to ~/.kube/config without an inline credential allowlist and k8s.rs did not pin rancher/k3s by digest
 crates/kiri/src/weburl.rs::bypasses_are_refused	#1013	WebView link opening, localUrl domain labels, CSP, navigation policy, and i18n markup parity needed shared strict validation
 tests/ui/csp.js	#1013	assembled UI HTML lacked a SHA-256 script Content-Security-Policy blocking injected scripts
+crates/kiri/src/setup.rs::rewriting_the_launch_agent_keeps_run_at_load_off	#1055	On the Mac the first launch wrote the LaunchAgent with RunAtLoad true without asking, and setting the login step up again undid a person's Off
+tests/ui/welcome-startlogin.js	#1055	The welcome dialog gave no choice about starting Kiri at sign-in
+crates/kiri/src/setup.rs::off_launch_agent_plist_has_no_successful_exit_keep_alive	#1055	Choosing Off for Start Kiri at sign-in still started Kiri at sign-in, because KeepAlive SuccessfulExit makes launchd ignore RunAtLoad false
+crates/kiri/src/setup.rs::flipping_an_old_style_launch_agent_plist_to_off_converts_keep_alive	#1055	A LaunchAgent plist an older version wrote (RunAtLoad false with KeepAlive SuccessfulExit) still started at sign-in after choosing Off
+crates/kiri/src/setup.rs::launch_agent_plist_on_off_on_round_trips	#1055	Turning Start Kiri at sign-in Off and On again left the LaunchAgent plist's KeepAlive out of step with RunAtLoad
+crates/kiri/src/setup.rs::rewriting_the_launch_agent_converts_an_old_off_plist	#1055	Setting the login step up again kept an old Off plist's KeepAlive that overrides RunAtLoad false
+crates/kiri/src/setup.rs::set_start_at_login_at_keeps_keep_alive_in_step_on_disk	#1055	Turning Start Kiri at sign-in Off in Settings left an old-style plist's KeepAlive SuccessfulExit on disk, so launchd still started Kiri at sign-in
+crates/kiri/src/setup.rs::first_launch_converts_only_an_old_style_off_plist	#1055	People who chose Off with an older Kiri kept RunAtLoad false beside KeepAlive SuccessfulExit, which launchd ignores, so Kiri still started at sign-in
+crates/kiri/src/setup.rs::agent_builds_its_plist_from_the_one_on_disk	#1055	Setting the login step up again rewrote the LaunchAgent without reading the existing one, so a person's Off was undone
+crates/kiri/src/setup.rs::kickstart_reports_failure_after_bootstrap	#1055	kickstart after launchctl bootstrap ignored failure instead of returning an error naming the job
 tests/ui/domain-label.js	#1013	localUrl accepted non-plain hostnames or rendered non-HTTP domain URLs
 tests/ui/container-menu-open.js	#1111	the container's More menu closed without sending the selected local address to the browser
 tests/ui/tr-markup.js	#1013	localized strings were not sanitized for safe inline tags and attribute parity at runtime
@@ -725,6 +758,9 @@ crates/kiri-win/src/storage.rs::sparse_vhdx_runs_fstrim_only_and_skips_compact_v
 crates/kiri-image/src/store.rs::layer_tar_lru_eviction_keeps_newest_and_pinned_and_regenerates_evicted	#1217	unpacked layer tars in layer-tars grew without bound across builds, lacked hit mtime refresh, and needed LRU eviction with transparent regeneration from blobs/sha256
 crates/kiri-image/src/store.rs::layer_tar_zero_sleep_evicts_hit_before_newly_created_on_coarse_tick	#1217	on Linux ext4 coarse jiffy ticks, newly created layer tars inherited an mtime older than a preceding CLOCK_REALTIME cache hit and were evicted before the older hit
 crates/kiri-image/src/store.rs::layer_tar_cap_zero_evicts_all_unpinned_while_sparing_pinned	#1217	evict_layer_tars(0) must immediately evict all unpinned layer tars while sparing any entry currently held by a Pin
+crates/kiri-vmm/src/usernet.rs::a_socket_link_carries_frames_both_ways	#1467	opt-in macOS userspace NAT socket link must carry Ethernet frames bidirectionally without InternetSharing claiming host port 53
+crates/kiri-vmm/src/usernet.rs::udp_nat_forwards_matching_peer_drops_spoofed_and_oversized_datagrams	#1467	userspace UDP NAT must verify peer source address and drop >1472B replies instead of misattributing spoofed packets or silently truncating datagrams
+crates/kiri-vmm/src/usernet.rs::tcp_nat_enforces_flow_cap_and_to_host_buffer_bound	#1467	userspace TCP NAT must cap concurrent TCP flows and bound per-flow guest-to-host queued bytes
 crates/kiri-image/src/store.rs::concurrent_layer_tar_and_eviction_never_drops_pinned_tars	#1217	concurrent layer_tar unpacks and evict_layer_tars sweeps must obey the BLOB_LOCK ordering without deleting pinned tars
 crates/kiri/src/daemon/buildports.rs::post_build_drop_evicts_oldest_layer_tars_and_next_build_regenerates_from_blob	#1217	Ports::drop did not enforce the post-build layer-tars cap after releasing build pins, nor verify transparent fetch_layer regeneration from blobs/sha256
 crates/kiri/src/daemon/engine.rs::prune_blobs_evicts_layer_tars_over_cap_and_preserves_blobs	#1217	Engine::prune_blobs and storage::reclaim did not evict cached layer-tars exceeding cap while sparing pinned tars and canonical blobs
@@ -865,11 +901,22 @@ crates/kiri-init/src/linux/layers.rs::inventory_past_its_budget_reports_unmeasur
 crates/kiri-init/src/linux/layers.rs::recording_a_size_neither_revives_a_marker_nor_follows_a_link	#1476	Recording a layer's size must not bring back the marker of a layer retired meanwhile, clobber a concurrently replaced marker inode, or write through a link at the temporary name
 crates/kiri-init/src/linux/layers.rs::layers_left_unmeasured_are_measured_by_a_child	#1476	A layer larger than the boot's measuring budget was cut short at every boot and never measured, costing the whole budget each time
 crates/kiri-init/src/linux/layers.rs::failed_or_non_dir_layer_walk_returns_none	#1476	A failed or incomplete layer disk walk returned 0 or a partial count and would persist it permanently in the .done marker
-tests/ui/detail-terminal-complete.js	#1463	Tab in a container's Terminal prompt did nothing, so file and command names had to be typed whole
 crates/kiri/src/daemon/engine.rs::a_dropped_engine_is_freed	#1327	the engine's plugins held the engine that owns them, so each engine a unit test made kept its threads and mac-build ran out of them
+crates/kiri/src/ui/mod.rs::should_auto_restart_stale_engine_skips_linux_auto_pkexec	#1500	Linux window auto-invoked pkexec host-access --restart on every launch when engine version lagged behind app version instead of showing the non-blocking restart card
+crates/kiri/src/ui/linux.rs::restart_mismatch_warns_when_etc_systemd_overrides_package	#1500	Linux engine restart error did not explain when a leftover AppImage /etc/systemd/system/kiri.service was shadowing the packaged systemd unit
+crates/kiri/src/daemon/daemon_json.rs::a_save_syncs_the_file_to_disk	#1498	daemon.json was renamed into place without its contents being synced first, so a power loss could leave it empty
 crates/kiri/src/bridge.rs::dialling_a_pipe	#1365	The containerd bridge said it was ready before it took pipe dials, so one made at once was refused
 crates/kiri/src/daemon/ports.rs::out_of_threads_closes_the_connection_and_frees_its_permit	#1490	A published port, or a container reaching the host, closes one connection when no thread can start for it, and frees its place
 crates/kiri/src/daemon/grpc.rs::out_of_threads_ends_only_that_session	#1490	An image build session ended the engine when no thread could start for it
 crates/kiri/src/daemon/ports.rs::a_busy_vm_is_dialled_again_and_never_taken_for_an_older_one	#1499	One dial the VM refused in a burst closed that connection and moved every later one to the port that can lose a reply's end
 crates/kiri-init/src/linux/hostopts.rs::the_agent_may_open_files_for_every_relayed_connection	#1499	Some 500 connections at once to published ports used up the VM agent's 1024 open files, and the rest were closed unanswered
-crates/kiri/src/daemon/daemon_json.rs::a_save_syncs_the_file_to_disk	#1498	daemon.json was renamed into place without its contents being synced first, so a power loss could leave it empty
+guest/kernel/patches/0021-net-core-per-netns-socket-buffer-sysctls.patch	#1288	macOS guest kernel kept net.core.{r,w}mem_{max,default} read-only outside init_net so containers passing --sysctl net.core.rmem_max failed with EACCES
+sysctl-netns-rmem	#1288	macOS guest kernel refused --sysctl net.core.rmem_max inside container netns with EACCES
+sysctl-netns-rmem-isolated	#1288	Per-netns net.core.rmem_max must stay isolated from other containers
+sysctl-netns-rmem-effective	#1288	Raised per-netns net.core.rmem_max must take effect in sock_setsockopt SO_RCVBUF and SO_SNDBUF clamping
+sysctl-netns-rmem-host-refused	#1288	--sysctl net.core.rmem_max with --network host must remain refused
+crates/kiri/src/daemon/ports.rs::icmp_egress_rewrites_echo_and_error_replies_and_caps_flows_per_source	#1413	macOS host-egress ICMP relay must rewrite Echo Reply and ICMP Error identifiers and cap flows per container
+crates/kiri-init/src/linux/icmp_relay.rs::parses_ipv4_icmp_echo_and_rejects_non_echo_or_fragments	#1413	Guest ICMP egress parser must accept only non-fragmented IPv4 Echo Requests
+crates/kiri-init/src/linux/icmp_relay.rs::encodes_and_decodes_icmp_relay_frame_and_nfq_messages	#1413	Guest ICMP egress NFQUEUE packet/verdict encoding and vsock framing round-trip
+crates/kiri-init/src/linux/icmp_relay.rs::icmp_egress_dst_policy_blocks_local_and_host_addr	#1413	Guest ICMP egress must refuse loopback, link-local, multicast, unspecified, and host.docker.internal targets
+crates/kiri-init/src/linux/icmp_relay.rs::bridge_source_validation_rejects_spoofed_ips_and_mismatched_macs	#1413	Guest ICMP egress must validate container source IP against ingress bridge subnet and ARP MAC before relaying

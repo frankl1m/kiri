@@ -35,6 +35,9 @@ pub use apple::*;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod hvf;
 
+#[cfg(target_os = "macos")]
+pub mod usernet;
+
 #[cfg(any(target_os = "linux", all(test, unix)))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod process;

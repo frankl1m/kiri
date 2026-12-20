@@ -1919,14 +1919,21 @@ fn builder_settings(save: Option<serde_json::Value>) {
 
 #[cfg(target_os = "macos")]
 fn vm_net(save: Option<serde_json::Value>) {
-    let saved = save.and_then(|body| body["shared_nat"].as_bool().map(crate::vm_cli::set_shared_nat));
+    let userspace_nat = crate::daemon::engine::userspace_nat();
+    let userspace_env = crate::daemon::engine::userspace_nat_env().is_some();
+    let saved = if userspace_nat {
+        None
+    } else {
+        save.and_then(|body| body["shared_nat"].as_bool().map(crate::vm_cli::set_shared_nat))
+    };
     let configured = crate::daemon::engine::vm_shared_nat_config();
     let env_override = crate::daemon::engine::shared_nat_env();
     let effective = env_override.or(configured).unwrap_or(true);
     let info = client::get_background("/info").ok();
     let awake = info.as_ref().is_some_and(|i| i["KiriVmAwake"] == true);
     let running = info.as_ref().is_some_and(|i| awake || i["KiriStopped"] != true);
-    let running_shared_nat = awake.then(|| info.as_ref().and_then(|i| i["KiriVmUplink"]["mode"].as_str()).is_none_or(|m| m != "host-egress"));
+    let running_userspace_nat = awake && info.as_ref().and_then(|i| i["KiriVmUplink"]["nat"].as_str()) == Some("userspace");
+    let running_shared_nat = awake.then(|| !running_userspace_nat && info.as_ref().and_then(|i| i["KiriVmUplink"]["mode"].as_str()).is_none_or(|m| m != "host-egress"));
     match saved {
         Some(Ok(())) => emit(serde_json::json!({"type": "notice", "kind": "ok", "text": tr("Outbound VM traffic setting saved. Restart the VM to apply."), "act": if running { "restartvm" } else { "" }}).to_string()),
         Some(Err(e)) => emit(notice("error", &trf("Could not save VM networking setting: {error}", &[("error", &e)]))),
@@ -1939,8 +1946,11 @@ fn vm_net(save: Option<serde_json::Value>) {
             "shared_nat": effective,
             "configured": configured,
             "env": env_override.is_some(),
+            "userspace_nat": userspace_nat,
+            "userspace_env": userspace_env,
             "awake": awake,
             "running_shared_nat": running_shared_nat,
+            "running_userspace_nat": running_userspace_nat,
         })
         .to_string(),
     );
@@ -2089,17 +2099,23 @@ fn update_check(manual: bool) {
     if let Some(v) = crate::client::request("GET", "/version", None).ok().filter(|r| r.ok()).and_then(|r| crate::client::kiri_version(&r.json()).map(str::to_owned))
         && update::newer(env!("CARGO_PKG_VERSION"), &v)
     {
-        // An update went in and the engine still runs the old build: move it
-        // over now, rather than asking. The card shows only if that fails.
-        if manual {
-            emit(serde_json::json!({"type": "enginestale", "version": v}).to_string());
-        } else {
+        // An update went in and the engine still runs the old build: on macOS
+        // move it over automatically; on Linux restarting kiri.service triggers
+        // a pkexec password prompt, so show the non-blocking restart card
+        // instead of ambushing every launch with an admin dialog.
+        if should_auto_restart_stale_engine(manual, cfg!(target_os = "linux")) {
             diag::info!("the engine runs an older Kiri; restarting it", engine = v, app = env!("CARGO_PKG_VERSION"));
             restart_engine_now();
+        } else {
+            emit(serde_json::json!({"type": "enginestale", "version": v}).to_string());
         }
     }
     std::thread::spawn(move || forge_check_bg(manual));
     feed_check_inner(manual);
+}
+
+fn should_auto_restart_stale_engine(manual: bool, is_linux: bool) -> bool {
+    !manual && !is_linux
 }
 
 /// Restarts the engine on this build, and tells the page: the engine toast
@@ -3620,6 +3636,13 @@ fn connect_if_allowed(tx: &Sender<Cmd>, autostart: bool) {
     connect_gate(tx, autostart);
 }
 
+/// The link number a page command names. `sharing` numbers links from 1, so
+/// a missing, zero, or unparseable id is refused instead of being turned into
+/// link 0.
+fn link_id(s: &str) -> Option<u64> {
+    s.trim().parse::<u64>().ok().filter(|n| *n > 0)
+}
+
 fn handle_with(
     text: &str,
     tx: &Sender<Cmd>,
@@ -3867,7 +3890,10 @@ fn handle_with(
             Ok(())
         }
         "sharelock" => {
-            sharing::set_auth(msg.id.parse().unwrap_or(0), msg.value.as_str().map(str::to_owned));
+            match link_id(&msg.id) {
+                Some(id) => sharing::set_auth(id, msg.value.as_str().map(str::to_owned)),
+                None => diag::warn!("share lock needs a link number", id = msg.id.as_str()),
+            }
             Ok(())
         }
         "shareusage" => {
@@ -3897,11 +3923,17 @@ fn handle_with(
             Ok(())
         }
         "unshare" => {
-            sharing::close(msg.id.parse().unwrap_or(0));
+            match link_id(&msg.id) {
+                Some(id) => sharing::close(id),
+                None => diag::warn!("unshare needs a link number", id = msg.id.as_str()),
+            }
             Ok(())
         }
         "shareopen" => {
-            sharing::browse(msg.id.parse().unwrap_or(0));
+            match link_id(&msg.id) {
+                Some(id) => sharing::browse(id),
+                None => diag::warn!("share open needs a link number", id = msg.id.as_str()),
+            }
             Ok(())
         }
         "sharelogin" => {
@@ -4693,6 +4725,17 @@ mod webview_reload_tests {
     }
 
     #[test]
+    fn page_commands_need_a_real_link_number() {
+        use super::link_id;
+        assert_eq!(link_id("1"), Some(1));
+        assert_eq!(link_id(" 42 "), Some(42));
+        assert_eq!(link_id("0"), None, "sharing numbers links from 1");
+        assert_eq!(link_id(""), None);
+        assert_eq!(link_id("one"), None);
+        assert_eq!(link_id("-1"), None);
+    }
+
+    #[test]
     fn queue_or_pass_bounds_buffered_scripts_while_reloading() {
         let mut queued = Some(VecDeque::new());
         for i in 0..(MAX_QUEUED + 5) {
@@ -4702,5 +4745,13 @@ mod webview_reload_tests {
         assert_eq!(q.len(), MAX_QUEUED);
         assert_eq!(q.front().map(String::as_str), Some("s5"));
         assert_eq!(q.back().map(String::as_str), Some("s68"));
+    }
+
+    #[test]
+    fn should_auto_restart_stale_engine_skips_linux_auto_pkexec() {
+        assert!(!super::should_auto_restart_stale_engine(false, true), "Linux must not auto-invoke pkexec on window open");
+        assert!(!super::should_auto_restart_stale_engine(true, true));
+        assert!(!super::should_auto_restart_stale_engine(true, false));
+        assert!(super::should_auto_restart_stale_engine(false, false), "macOS auto-restarts silently on background update check");
     }
 }

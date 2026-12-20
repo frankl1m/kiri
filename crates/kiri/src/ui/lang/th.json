@@ -2159,5 +2159,6 @@
   "{dev} is available in WSL2 for containers started with {flag}.": "{dev} พร้อมใช้งานใน WSL2 สำหรับคอนเทนเนอร์ที่เริ่มด้วย {flag}",
   "{dev} is available natively on this host for containers started with {flag}.": "{dev} พร้อมใช้งานโดยตรงบนโฮสต์นี้สำหรับคอนเทนเนอร์ที่เริ่มด้วย {flag}",
   "Enable {opt} in {file} and restart WSL to expose {dev}.": "เปิดใช้ {opt} ใน {file} แล้วรีสตาร์ท WSL เพื่อเปิดใช้งาน {dev}",
-  "Unavailable on this host ({dev} not found).": "ไม่พร้อมใช้งานบนโฮสต์นี้ (ไม่พบ {dev})"
+  "Unavailable on this host ({dev} not found).": "ไม่พร้อมใช้งานบนโฮสต์นี้ (ไม่พบ {dev})",
+  "Userspace NAT is enabled ({source}). Turn it off to choose macOS NAT or Host relay.": "Userspace NAT เปิดใช้งานอยู่ ({source}) ปิดการใช้งานเพื่อเลือก macOS NAT หรือการส่งต่อผ่านโฮสต์"
 }

@@ -2159,5 +2159,6 @@
   "{dev} is available in WSL2 for containers started with {flag}.": "{dev} ສາມາດໃຊ້ໄດ້ໃນ WSL2 ສຳລັບຄອນເທນເນີທີ່ເລີ່ມດ້ວຍ {flag}.",
   "{dev} is available natively on this host for containers started with {flag}.": "{dev} ສາມາດໃຊ້ໄດ້ໂດຍກົງໃນເຄື່ອງນີ້ສຳລັບຄອນເທນເນີທີ່ເລີ່ມດ້ວຍ {flag}.",
   "Enable {opt} in {file} and restart WSL to expose {dev}.": "ເປີດໃຊ້ {opt} ໃນ {file} ແລະ ເລີ່ມ WSL ໃໝ່ເພື່ອເປີດເຜີຍ {dev}.",
-  "Unavailable on this host ({dev} not found).": "ບໍ່ສາມາດໃຊ້ໄດ້ໃນເຄື່ອງນີ້ (ບໍ່ພົບ {dev})."
+  "Unavailable on this host ({dev} not found).": "ບໍ່ສາມາດໃຊ້ໄດ້ໃນເຄື່ອງນີ້ (ບໍ່ພົບ {dev}).",
+  "Userspace NAT is enabled ({source}). Turn it off to choose macOS NAT or Host relay.": "Userspace NAT ເປີດໃຊ້ງານຢູ່ ({source}). ປິດມັນເພື່ອເລືອກ macOS NAT ຫຼື ຕົວສົ່ງຕໍ່ໂຮສຕ໌."
 }

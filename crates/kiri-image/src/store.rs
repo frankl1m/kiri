@@ -1727,6 +1727,61 @@ impl Store {
         Ok(matched)
     }
 
+    fn images_has_refetchable_only(images: &[Image], digest: &str, require_seen: bool) -> bool {
+        let mut seen = false;
+        for img in images {
+            let fallback = img.repo_digest().and_then(|_| crate::Reference::parse(img.repo()).ok()).is_some();
+            for l in &img.layers {
+                if l.digest == digest {
+                    seen = true;
+                    if l.source.is_none() && !fallback {
+                        return false;
+                    }
+                }
+            }
+        }
+        if require_seen { seen } else { true }
+    }
+
+    /// Returns whether every image in `images.json` that references `digest`
+    /// has a registry pull source (and at least one image references it).
+    /// Locally loaded, built, committed, or imported layers have no registry
+    /// source and must keep their original host blobs so `docker save`
+    /// preserves `rootfs.diff_ids` and config digests (#1478).
+    pub fn is_blob_refetchable(&self, digest: &str) -> bool {
+        self.images()
+            .map(|images| Self::images_has_refetchable_only(&images, digest, true))
+            .unwrap_or(false)
+    }
+
+    /// Evicts `digest` only if every referencing image in `images.json` can
+    /// re-fetch it from a registry (`is_blob_refetchable`). Holds `INDEX_LOCK`
+    /// across the index check and `BLOB_LOCK` pin-check/unlink so a concurrent
+    /// local load cannot publish a shared layer and release its pin in between.
+    pub fn evict_refetchable_blob(&self, digest: &str) -> u64 {
+        self.with_images(|images| {
+            if !Self::images_has_refetchable_only(images, digest, true) {
+                return 0;
+            }
+            self.evict_unpacked_blob(digest)
+        })
+        .unwrap_or(0)
+    }
+
+    /// Evicts a layer unpacked during a registry pull (before the newly pulled
+    /// image is written to `images.json`), unless an existing local image in
+    /// `images.json` already depends on `digest` without a registry source.
+    /// Holds `INDEX_LOCK` across the index check and `BLOB_LOCK` unlink.
+    pub fn evict_pulled_blob(&self, digest: &str) -> u64 {
+        self.with_images(|images| {
+            if !Self::images_has_refetchable_only(images, digest, false) {
+                return 0;
+            }
+            self.evict_unpacked_blob(digest)
+        })
+        .unwrap_or(0)
+    }
+
     /// Evicts a layer's host compressed blob (`blobs/sha256/<hex>`) and any
     /// cached `layer-tars/<hex>` under `BLOB_LOCK` once durably unpacked in the
     /// guest. Never evicts a blob currently pinned in `PINNED`. Returns bytes
@@ -3594,6 +3649,63 @@ mod integ_tests {
         assert_eq!(rep_empty_host_gone.removed[0].name, "asleep:1");
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_local_load_prevents_shared_blob_eviction() {
+        use std::sync::{Arc, Barrier};
+
+        for iter in 0..32 {
+            let (root, store) = fresh(&format!("concurrent-shared-local-{iter}"));
+            let store = Arc::new(store);
+            let shared_blob = put_blob(&store, b"shared layer bytes for pull and local load");
+
+            // Record a pulled image that references the shared blob with a registry source.
+            let mut pulled = image(&store, "registry.example/app:1", &[shared_blob.clone()]);
+            pulled.digest = sha256_digest(b"manifest-digest-pulled");
+            pulled.layers[0].source = Some("registry.example/app".into());
+            store.put_image(pulled).unwrap();
+
+            // Local load holds a pin until after its image is published to images.json.
+            let local_pin = store.pin(&shared_blob.0);
+            let mut local = image(&store, "local-loaded:1", &[shared_blob.clone()]);
+            local.digest = local.config_digest.clone();
+            local.layers[0].source = None;
+
+            let barrier = Arc::new(Barrier::new(3));
+            let s_evict1 = Arc::clone(&store);
+            let b_evict1 = Arc::clone(&barrier);
+            let d1 = shared_blob.0.clone();
+            let t_evict1 = std::thread::spawn(move || {
+                b_evict1.wait();
+                for _ in 0..16 {
+                    s_evict1.evict_refetchable_blob(&d1);
+                }
+            });
+
+            let s_evict2 = Arc::clone(&store);
+            let b_evict2 = Arc::clone(&barrier);
+            let d2 = shared_blob.0.clone();
+            let t_evict2 = std::thread::spawn(move || {
+                b_evict2.wait();
+                for _ in 0..16 {
+                    s_evict2.evict_pulled_blob(&d2);
+                }
+            });
+
+            barrier.wait();
+            store.put_image(local).unwrap();
+            drop(local_pin);
+
+            t_evict1.join().unwrap();
+            t_evict2.join().unwrap();
+
+            assert!(
+                store.blob_path(&shared_blob.0).unwrap().exists(),
+                "iter {iter}: shared blob was evicted despite concurrent local image publish"
+            );
+            fs::remove_dir_all(&root).unwrap();
+        }
     }
 
     /// The kill tests run the write in a child process (this test binary

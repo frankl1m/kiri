@@ -2159,5 +2159,6 @@
   "{dev} is available in WSL2 for containers started with {flag}.": "{dev}, {flag} ile başlatılan kapsayıcılar için WSL2'de kullanılabilir.",
   "{dev} is available natively on this host for containers started with {flag}.": "{dev}, {flag} ile başlatılan kapsayıcılar için bu ana bilgisayarda doğrudan kullanılabilir.",
   "Enable {opt} in {file} and restart WSL to expose {dev}.": "{dev} aygıtını açmak için {file} dosyasında {opt} ayarını etkinleştirip WSL'yi yeniden başlatın.",
-  "Unavailable on this host ({dev} not found).": "Bu ana bilgisayarda kullanılamıyor ({dev} bulunamadı)."
+  "Unavailable on this host ({dev} not found).": "Bu ana bilgisayarda kullanılamıyor ({dev} bulunamadı).",
+  "Userspace NAT is enabled ({source}). Turn it off to choose macOS NAT or Host relay.": "Userspace NAT etkin ({source}). macOS NAT veya ana bilgisayar aktarımını seçmek için kapatın."
 }

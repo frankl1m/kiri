@@ -278,7 +278,7 @@ as_plain() { $D tag "$KIRI_REG/$1" "$1" >/dev/null 2>&1 && $D rmi "$KIRI_REG/$1"
 
 section "engine"
 t version-server "Kiri" $D version
-t version-api "1.47" $D version --format '{{.Server.APIVersion}}'
+t version-api "1.48" $D version --format '{{.Server.APIVersion}}'
 # What Testcontainers needs (#222, #121), asked as docker-java asks: a Docker
 # Engine version (Kiri's own beside it), the image's CMD for "Cmd": [], the
 # connection kept after a copy, log follow, one timestamp a line.
@@ -345,6 +345,48 @@ t image-inspect-rootfs-diffid "same" bash -c "cfg=blobs/sha256/\$($D image inspe
 # A pulled layer Kiri dropped once unpacked comes back from its registry for
 # a save: rebuilt from the guest, the saved config and image ID changed (#1424).
 t save-keeps-pulled-config "same" bash -c "f=\$(mktemp); $D save alpine > \$f; cfg=\$(tar -xOf \$f manifest.json | sed -n 's/.*\"Config\":\"blobs\/sha256\/\([0-9a-f]*\)\".*/\1/p'); [ \"sha256:\$cfg\" = \"\$($D image inspect -f '{{.Id}}' alpine)\" ] && tar -tf \$f | grep -qx index.json && tar -tf \$f | grep -qx oci-layout && echo same; rm -f \$f"
+# Locally loaded/built layers have no registry source to re-fetch from: keep
+# their compressed blobs after container create so docker save preserves exact
+# rootfs.diff_ids and config digest (Paketo Buildpacks / Spring Boot, #1478).
+t save-loaded-keeps-diffid "same" bash -c "
+  set -e
+  td=\$(mktemp -d)
+  trap 'rm -rf \"\$td\"; $D rm -f kiri-1478-c >/dev/null 2>&1 || true; $D rmi -f kiri-test/nc-1478:1 >/dev/null 2>&1 || true' EXIT
+  python3 - \"\$td/img.tar\" <<'PY'
+import gzip, hashlib, io, json, sys, tarfile
+lb = io.BytesIO()
+with tarfile.open(fileobj=lb, mode='w', format=tarfile.USTAR_FORMAT) as tf:
+    for name, body in [('b.txt', b'two\n'), ('a.txt', b'one\n')]:
+        ti = tarfile.TarInfo(name)
+        ti.size = len(body); ti.mode = 0o644; ti.mtime = 315532800; ti.uname = 'root'; ti.gname = 'root'
+        tf.addfile(ti, io.BytesIO(body))
+raw = lb.getvalue()
+diff_id = 'sha256:' + hashlib.sha256(raw).hexdigest()
+gz = gzip.compress(raw, mtime=0)
+cfg = json.dumps({'os': 'linux', 'architecture': 'amd64', 'config': {}, 'rootfs': {'type': 'layers', 'diff_ids': [diff_id]}}).encode()
+cfg_h = hashlib.sha256(cfg).hexdigest()
+man = json.dumps([{'Config': f'{cfg_h}.json', 'RepoTags': ['kiri-test/nc-1478:1'], 'Layers': ['layer.tar.gz']}]).encode()
+with tarfile.open(sys.argv[1], 'w') as out:
+    for n, b in [(f'{cfg_h}.json', cfg), ('layer.tar.gz', gz), ('manifest.json', man)]:
+        ti = tarfile.TarInfo(n); ti.size = len(b); ti.mode = 0o644; out.addfile(ti, io.BytesIO(b))
+PY
+  $D load -i \"\$td/img.tar\" >/dev/null
+  want_id=\$($D image inspect -f '{{.Id}}' kiri-test/nc-1478:1)
+  want_diff=\$($D image inspect -f '{{index .RootFS.Layers 0}}' kiri-test/nc-1478:1)
+  $D create --name kiri-1478-c kiri-test/nc-1478:1 /bin/true >/dev/null
+  $D save kiri-test/nc-1478:1 -o \"\$td/saved.tar\"
+  python3 - \"\$td/saved.tar\" \"\$want_id\" \"\$want_diff\" <<'PY'
+import hashlib, json, sys, tarfile
+with tarfile.open(sys.argv[1], 'r') as tf:
+    man = json.loads(tf.extractfile('manifest.json').read())
+    cfg_bytes = tf.extractfile(man[0]['Config']).read()
+cfg_id = 'sha256:' + hashlib.sha256(cfg_bytes).hexdigest()
+diff = json.loads(cfg_bytes)['rootfs']['diff_ids'][0]
+assert cfg_id == sys.argv[2], f'id {cfg_id} != {sys.argv[2]}'
+assert diff == sys.argv[3], f'diff {diff} != {sys.argv[3]}'
+print('same')
+PY
+"
 code pull-missing 1 $D pull "$KIRI_REG/kiri-does-not-exist/nope:none"
 t rmi "Untagged" $D rmi "$KIRI_REG/alpine:3.21"
 code rmi-missing 1 $D rmi "$KIRI_REG/alpine:3.21"
@@ -687,11 +729,9 @@ t on-failure "2" bash -c "$D run -d --name flaky --restart on-failure:2 alpine s
 t always "true" bash -c "$D run -d --name alw --restart always alpine sh -c 'sleep 0.2' >/dev/null; sleep 1.5; $D inspect -f '{{gt .RestartCount 0}}' alw"
 t stop-ends-always "Exited" bash -c "$D stop alw >/dev/null; sleep 1; $D ps -a --filter name=alw --format '{{.Status}}'"
 code rm-with-restart-refused 125 $D run --rm --restart always alpine true
-# Single-copy layer loss recovery contract: when a host layer blob was already
-# evicted after durable guest unpack, deleting the single unpacked copy from
-# the guest disk makes `docker start` refuse with `Conflict` (`is gone from
-# the engine`) rather than silently reading a vanished host blob, without
-# affecting shared base layers.
+# Locally loaded layers keep their host blobs (#1478), so deleting the unpacked
+# copy from the guest disk lets `docker start` restore the layer from the host
+# blob and succeed without affecting shared base layers.
 RELAYER_PY='import hashlib, io, json, sys, tarfile
 tag, arch, base_diff = sys.argv[1:4]
 def add(tf, name, data):
@@ -710,9 +750,9 @@ with tarfile.open(fileobj=out, mode="w") as tf:
     add(tf, "manifest.json", json.dumps([{"Config": "config.json", "RepoTags": [tag], "Layers": ["base.tar", "top.tar"]}]).encode())
 sys.stdout.buffer.write(out.getvalue())'
 if [ "$SYS" = mac ]; then
-  t start-restores-layer "conflict-ok: " bash -c "set -o pipefail; $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; arch=\$($D version --format '{{.Server.Arch}}'); bdiff=\$($D image inspect -f '{{index .RootFS.Layers 0}}' busybox:1.36); if python3 -c \"\$1\" e2e-relayer-img:1 \"\$arch\" \"\$bdiff\" | $D load -q >/dev/null && $D run --name relayer e2e-relayer-img:1 sh -c 'cat /relayer-marker >/dev/null' && $D run --rm --privileged alpine sh -c 'mkdir -p /m && mount -t ext4 /dev/vda /m && for d in /m/layers/*/; do [ -e \$d/relayer-marker ] && rm -rf \$d \${d%/}.done; done; umount /m'; then out=\$($D start -a relayer 2>&1); rc=\$?; $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; [ \"\$rc\" -ne 0 ] && [[ \"\$out\" == *\"is gone from the engine\"* ]] && echo \"conflict-ok: \$out\" || echo \"unexpected(rc=\$rc): \$out\"; else $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; echo setup-failed; fi" _ "$RELAYER_PY"
+  t start-restores-layer "restored-ok: marker" bash -c "set -o pipefail; $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; arch=\$($D version --format '{{.Server.Arch}}'); bdiff=\$($D image inspect -f '{{index .RootFS.Layers 0}}' busybox:1.36); if python3 -c \"\$1\" e2e-relayer-img:1 \"\$arch\" \"\$bdiff\" | $D load -q >/dev/null && $D run --name relayer e2e-relayer-img:1 sh -c 'cat /relayer-marker' >/dev/null && $D run --rm --privileged alpine sh -c 'mkdir -p /m && mount -t ext4 /dev/vda /m && for d in /m/layers/*/; do [ -e \$d/relayer-marker ] && rm -rf \$d \${d%/}.done; done; umount /m'; then out=\$($D start -a relayer 2>&1); rc=\$?; $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; [ \"\$rc\" -eq 0 ] && echo \"restored-ok: \$out\" || echo \"unexpected(rc=\$rc): \$out\"; else $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; echo setup-failed; fi" _ "$RELAYER_PY"
 else
-  t start-restores-layer "conflict-ok: " bash -c "set -o pipefail; $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; arch=\$($D version --format '{{.Server.Arch}}'); bdiff=\$($D image inspect -f '{{index .RootFS.Layers 0}}' busybox:1.36); if python3 -c \"\$1\" e2e-relayer-img:1 \"\$arch\" \"\$bdiff\" | $D load -q >/dev/null && $D run --name relayer e2e-relayer-img:1 sh -c 'cat /relayer-marker >/dev/null' && $D run --rm --privileged --pid host alpine nsenter -t 1 -m -- sh -c 'for d in /var/lib/kiri/layers/*/; do [ -e \$d/relayer-marker ] && rm -rf \$d \${d%/}.done; done; true'; then out=\$($D start -a relayer 2>&1); rc=\$?; $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; [ \"\$rc\" -ne 0 ] && [[ \"\$out\" == *\"is gone from the engine\"* ]] && echo \"conflict-ok: \$out\" || echo \"unexpected(rc=\$rc): \$out\"; else $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; echo setup-failed; fi" _ "$RELAYER_PY"
+  t start-restores-layer "restored-ok: marker" bash -c "set -o pipefail; $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; arch=\$($D version --format '{{.Server.Arch}}'); bdiff=\$($D image inspect -f '{{index .RootFS.Layers 0}}' busybox:1.36); if python3 -c \"\$1\" e2e-relayer-img:1 \"\$arch\" \"\$bdiff\" | $D load -q >/dev/null && $D run --name relayer e2e-relayer-img:1 sh -c 'cat /relayer-marker' >/dev/null && $D run --rm --privileged --pid host alpine nsenter -t 1 -m -- sh -c 'for d in /var/lib/kiri/layers/*/; do [ -e \$d/relayer-marker ] && rm -rf \$d \${d%/}.done; done; true'; then out=\$($D start -a relayer 2>&1); rc=\$?; $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; [ \"\$rc\" -eq 0 ] && echo \"restored-ok: \$out\" || echo \"unexpected(rc=\$rc): \$out\"; else $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; echo setup-failed; fi" _ "$RELAYER_PY"
 fi
 
 section "engine Stop and Start"
@@ -2211,6 +2251,13 @@ t load-oci-native "Loaded image: kiri-test/oci-multi:1" $D load -i "$IMD/oci-mul
 t load-oci-platform "linux/amd64" bash -c "curl -s -X POST --unix-socket '$SOCK' 'http://localhost/v1.47/images/load?platform=linux%2Famd64' --data-binary @'$IMD/oci-multi.tar' | grep -q 'Loaded image: kiri-test/oci-multi:1' && $D image inspect -f '{{.Os}}/{{.Architecture}}' kiri-test/oci-multi:1"
 t load-oci-platform-json "linux/arm64" bash -c "curl -s -X POST --unix-socket '$SOCK' 'http://localhost/v1.47/images/load?platform=%7B%22architecture%22%3A%22arm64%22%2C%22os%22%3A%22linux%22%7D' --data-binary @'$IMD/oci-multi.tar' | grep -q 'Loaded image: kiri-test/oci-multi:1' && $D image inspect -f '{{.Os}}/{{.Architecture}}' kiri-test/oci-multi:1"
 t load-oci-no-platform "not found" curl -s -X POST --unix-socket "$SOCK" 'http://localhost/v1.47/images/load?platform=linux%2Fs390x' --data-binary @"$IMD/oci-multi.tar"
+t save-platform "ok" bash -c "curl -sf -X POST --unix-socket '$SOCK' 'http://localhost/v1.48/images/load?platform=linux%2Famd64' --data-binary @'$IMD/oci-multi.tar' >/dev/null && $D save --platform linux/amd64 kiri-test/oci-multi:1 | tar -t >/dev/null && echo ok"
+code save-platform-mismatch 1 $D save --platform linux/s390x -o /dev/null kiri-test/oci-multi:1
+t history-platform "ok" bash -c "$D history --platform linux/amd64 kiri-test/oci-multi:1 >/dev/null && echo ok"
+code history-platform-mismatch 1 $D history --platform linux/arm64 kiri-test/oci-multi:1
+history_url=http://localhost/v1.48/images/kiri-test/oci-multi:1/history
+t history-platform-http-mismatch "404" curl -sS --unix-socket "$SOCK" -o /dev/null -w '%{http_code}' "$history_url?platform=linux%2Farm64"
+t history-platform-http-invalid "400" curl -sS --unix-socket "$SOCK" -o /dev/null -w '%{http_code}' "$history_url?platform=%7B"
 printf 'FROM %s/alpine:latest\nRUN echo oci-works > /msg\nCMD ["cat","/msg"]\n' "$KIRI_REG" > "$IMD/Dockerfile"
 needs buildx t load-oci-buildx "Loaded image: kiri-test/oci-bx:1" bash -c "cd '$IMD' && BUILDX_BUILDER='$BX' perl -e 'alarm 300; exec @ARGV' docker buildx build --output type=oci,dest='$IMD/bx.tar' -t kiri-test/oci-bx:1 . >/dev/null 2>&1 && $D load -i '$IMD/bx.tar'"
 needs buildx t load-oci-buildx-runs "oci-works" $D run --rm kiri-test/oci-bx:1
@@ -2489,6 +2536,14 @@ needs buildx t build-dns "Address" bash -c "cd $BD && printf 'FROM $FA\nRUN nslo
 # A step has no process or core-size limit either, as on Docker Engine.
 needs buildx t build-ulimits "Max core file size unlimited unlimited bytes Max processes unlimited unlimited processes" bash -c "cd $BD && printf 'FROM $FA\nRUN %s\n' \"$LIMS\" > Dockerfile.lim && BUILDX_BUILDER=$BX perl -e 'alarm 300; exec @ARGV' $D build --no-cache --progress plain -f Dockerfile.lim . 2>&1"
 t build-fails "exit code: 3" bash -c "cd $BD && printf 'FROM $FA\nRUN exit 3\n' > Dockerfile.bad && BUILDX_BUILDER=$BX $D build -f Dockerfile.bad . 2>&1"
+# buildx's docker driver (the context's own builder, no docker-container
+# builder: what `docker buildx build` does on a fresh install) builds through
+# the engine's /grpc and /session (#49). Env as compose-parallel-23-grpc: the
+# CLI's `default` builder is bound to this engine's socket.
+needs buildx t buildx-docker-driver-load "docker-driver-ok" bash -c "cd $BD && printf 'FROM $FA\nRUN echo docker-driver-ok > /ok\nCMD [\"cat\",\"/ok\"]\n' > Dockerfile.dd && env -u DOCKER_CONTEXT DOCKER_HOST=unix://$(printf %q "$SOCK") BUILDX_BUILDER=default perl -e 'alarm 300; exec @ARGV' $D buildx build --load --no-cache -f Dockerfile.dd -t kiri-test/dd . >/dev/null 2>&1 && $D run --rm kiri-test/dd"
+# host-gateway in --add-host is the host's address in a build too (#49): the
+# worker label the build needs is host-gateway-ip, as for a container's.
+needs buildx t buildx-docker-driver-add-host-gateway "gw-ok" bash -c "cd $BD && printf 'FROM $FA\nRUN grep -E \"^[0-9.]+[[:space:]]+foo\" /etc/hosts\n' > Dockerfile.gw && want=\$($D run --rm --add-host foo:host-gateway $FA sh -c 'grep -E \"^[0-9.]+[[:space:]]+foo\" /etc/hosts | cut -d\" \" -f1 | cut -f1') && [ -n \"\$want\" ] && env -u DOCKER_CONTEXT DOCKER_HOST=unix://$(printf %q "$SOCK") BUILDX_BUILDER=default perl -e 'alarm 300; exec @ARGV' $D buildx build --no-cache --progress plain --add-host foo:host-gateway -f Dockerfile.gw . 2>&1 | grep -qE \"^#[0-9]+ [0-9.]+ \$want[[:space:]]+foo\" && echo gw-ok"
 # An image of 65 layers (alpine and 64 RUN lines) starts (#253): the
 # overlay's options naming each layer by digest no longer fit in one page.
 { echo "FROM $FA"; for i in $(seq 1 64); do echo "RUN echo $i > /layer-$i"; done; } > "$BD/Dockerfile.layers"
@@ -2502,7 +2557,7 @@ t build-no-layers-run "no such file" bash -c "cd $BD && printf 'FROM scratch\nLA
 # and `POST /session`) must complete without hitting a 16-stream Solve cap or
 # HTTP/2 GOAWAY ("the connection is draining", #1082).
 needs buildx t compose-parallel-23-grpc "1 17 23" bash -c "pb=\$(mktemp -d) && { echo 'services:'; for i in \$(seq 1 23); do mkdir -p \"\$pb/s\$i\"; printf 'FROM %s\nRUN echo %s > /id\n' $(printf %q "$FA") \"\$i\" > \"\$pb/s\$i/Dockerfile\"; printf '  s%s:\n    build: ./s%s\n    image: kiri-test/parbuild-s%s\n' \"\$i\" \"\$i\" \"\$i\"; done; } > \"\$pb/compose.yaml\" && (cd \"\$pb\" && env -u DOCKER_CONTEXT DOCKER_HOST=unix://$(printf %q "$SOCK") BUILDX_BUILDER=default perl -e 'alarm 180; exec @ARGV' $D compose build --no-cache >/dev/null 2>&1) && echo \"\$($D run --rm kiri-test/parbuild-s1 cat /id) \$($D run --rm kiri-test/parbuild-s17 cat /id) \$($D run --rm kiri-test/parbuild-s23 cat /id)\"; for i in \$(seq 1 23); do $D rmi kiri-test/parbuild-s\$i >/dev/null 2>&1; done; rm -rf \"\$pb\""
-$D rmi kiri-test/built kiri-test/net kiri-test/layers65 kiri-test/nolayers >/dev/null 2>&1; rm -rf "$BD"
+$D rmi kiri-test/built kiri-test/net kiri-test/dd kiri-test/layers65 kiri-test/nolayers >/dev/null 2>&1; rm -rf "$BD"
 
 section "registry: login, push, pull"
 REG=$(mktemp -d)
@@ -3142,6 +3197,24 @@ t unpriv-ping-range "0	2147483647" $D run --rm alpine cat /proc/sys/net/ipv4/pin
 t unpriv-listen-80 "listening" $D run --rm -u 1000 alpine sh -c 'nc -lk -p 80 >/dev/null 2>&1 & sleep 0.5; netstat -ltn | grep -q ":80 " && echo listening'
 t unpriv-sysctl-wins "1024" $D run --rm --sysctl net.ipv4.ip_unprivileged_port_start=1024 alpine cat /proc/sys/net/ipv4/ip_unprivileged_port_start
 t unpriv-port-host-net "$HOST_UPS" $D run --rm --network host alpine cat /proc/sys/net/ipv4/ip_unprivileged_port_start
+# Per-netns socket buffer sysctls in Kiri's guest kernel (#1288): --sysctl
+# net.core.{r,w}mem_{max,default} applies inside the container's netns (raising
+# SO_RCVBUF/SO_SNDBUF clamps), stays isolated from other containers, and stays
+# refused with --network host.
+only mac t sysctl-netns-rmem "7500000" $D run --rm --sysctl net.core.rmem_max=7500000 alpine cat /proc/sys/net/core/rmem_max
+only mac t sysctl-netns-rmem-isolated "4194304" $D run --rm alpine cat /proc/sys/net/core/rmem_max
+only mac t sysctl-netns-rmem-effective "effective-ok" $D run --rm --sysctl net.core.rmem_max=7500000 --sysctl net.core.wmem_max=7500000 python:3.13-alpine python -c '
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 7500000)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 7500000)
+got_r = s.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+got_w = s.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+assert got_r >= 15000000, f"expected doubled SO_RCVBUF >= 15000000, got {got_r}"
+assert got_w >= 15000000, f"expected doubled SO_SNDBUF >= 15000000, got {got_w}"
+print("effective-ok")
+'
+only mac t sysctl-netns-rmem-host-refused "not allowed in host network namespace" $D run --rm --network host --sysctl net.core.rmem_max=7500000 alpine true
 t seccomp-on "Seccomp:	2" $D run --rm alpine grep Seccomp: /proc/self/status
 t seccomp-userns "not permitted" $D run --rm alpine unshare -U true
 t seccomp-keyctl "not permitted" bash -c "$D run --rm alpine sh -c 'apk add -q keyutils >/dev/null 2>&1; keyctl show 2>&1'"

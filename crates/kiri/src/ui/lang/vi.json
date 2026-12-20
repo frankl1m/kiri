@@ -2159,5 +2159,6 @@
   "{dev} is available in WSL2 for containers started with {flag}.": "{dev} khả dụng trong WSL2 cho các container chạy với {flag}.",
   "{dev} is available natively on this host for containers started with {flag}.": "{dev} khả dụng trực tiếp trên máy chủ này cho các container chạy với {flag}.",
   "Enable {opt} in {file} and restart WSL to expose {dev}.": "Bật {opt} trong {file} và khởi động lại WSL để cung cấp {dev}.",
-  "Unavailable on this host ({dev} not found).": "Không khả dụng trên máy chủ này (không tìm thấy {dev})."
+  "Unavailable on this host ({dev} not found).": "Không khả dụng trên máy chủ này (không tìm thấy {dev}).",
+  "Userspace NAT is enabled ({source}). Turn it off to choose macOS NAT or Host relay.": "Userspace NAT đang bật ({source}). Tắt nó để chọn macOS NAT hoặc chuyển tiếp qua máy chủ."
 }

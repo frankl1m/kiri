@@ -37,7 +37,7 @@ use ffi::{
 };
 use fs::VirtioFs;
 use mem::{AllocKind, GuestMemory, RAM_BASE, ReclaimMode};
-use net::{NetHost, VirtioNet, parse_mac, spawn_net_worker};
+use net::{NetHost, VirtioLink, VirtioNet, parse_mac, spawn_net_worker};
 use rng::VirtioRng;
 use vcpu::{CpuStart, CpuWakeSlot, VmShared, run_vcpu};
 use virtio::{VirtioBalloon, VirtioConsole, VirtioMmio};
@@ -296,7 +296,7 @@ impl HvfVm {
                         Arc::clone(&mem),
                         VirtioNet::new(mac, Arc::clone(&nh)),
                     )));
-                    let nt = spawn_net_worker(Arc::clone(&nh), nwake_r, Arc::clone(&nm))?;
+                    let nt = spawn_net_worker(Arc::clone(&nh), nwake_r, VirtioLink(Arc::clone(&nm)))?;
                     (Some(nh), Some(nm), Some(nt))
                 }
                 None => (None, None, None),
@@ -761,6 +761,7 @@ mod tests {
             share: None,
             rosetta_tag: None,
             nat_mac: None,
+            nat_userspace: false,
             nested_virtualization: true,
         };
         let e = HvfVm::start(cfg).err().expect("refused");

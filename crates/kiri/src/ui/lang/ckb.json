@@ -2159,5 +2159,6 @@
   "{dev} is available in WSL2 for containers started with {flag}.": "{dev} لە WSL2 دا بۆ کۆنتێنەرە دەستپێکراوەکان بە {flag} بەردەستە.",
   "{dev} is available natively on this host for containers started with {flag}.": "{dev} بەشێوەی ڕەسەن لەسەر ئەم خانەخوێیە بۆ کۆنتێنەرە دەستپێکراوەکان بە {flag} بەردەستە.",
   "Enable {opt} in {file} and restart WSL to expose {dev}.": "{opt} لە {file} دا چالاک بکە و WSL دووبارە دەست پێ بکەرەوە بۆ بەردەستکردنی {dev}.",
-  "Unavailable on this host ({dev} not found).": "لەسەر ئەم خانەخوێیە بەردەست نییە ({dev} نەدۆزرایەوە)."
+  "Unavailable on this host ({dev} not found).": "لەسەر ئەم خانەخوێیە بەردەست نییە ({dev} نەدۆزرایەوە).",
+  "Userspace NAT is enabled ({source}). Turn it off to choose macOS NAT or Host relay.": "Userspace NAT چالاککراوە ({source}). بیکوژێنەرەوە بۆ هەڵبژاردنی macOS NAT یان گواستنەوەی میواندار."
 }

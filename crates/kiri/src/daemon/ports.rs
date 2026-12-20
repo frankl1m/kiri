@@ -163,6 +163,34 @@ pub fn shared_nat_active() -> bool {
     }
 }
 
+/// Running VM's userspace NAT state on macOS, encoded as `SHARED_NAT_STATE`.
+/// With it the VM has `eth0` but no InternetSharing: no `vmnet` bridge the Mac
+/// can dial the guest on, so published ports stay relayed over vsock (#1467).
+static USERSPACE_NAT_STATE: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_userspace_nat_active(active: Option<bool>) {
+    let val = match active {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    USERSPACE_NAT_STATE.store(val, Ordering::Relaxed);
+}
+
+pub fn userspace_nat_active() -> bool {
+    match USERSPACE_NAT_STATE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => super::engine::userspace_nat(),
+    }
+}
+
+/// Whether the VM has a network card of its own (`eth0`), behind shared NAT
+/// or Kiri's userspace NAT, rather than host egress over vsock.
+pub fn vm_has_uplink() -> bool {
+    shared_nat_active() || userspace_nat_active()
+}
+
 static HOST_PORT_53_BINDS: AtomicUsize = AtomicUsize::new(0);
 
 struct HostPort53Guard;
@@ -2487,6 +2515,631 @@ fn egress(stream: kiri_vmm::VsockStream) -> io::Result<()> {
     res
 }
 
+const MAX_ICMP_SESSIONS: usize = 4;
+const MAX_ICMP_FLOWS: usize = 128;
+const MAX_ICMP_PER_SRC: usize = 32;
+const MAX_ICMP_TRACKED_SEQS: usize = 32;
+const MAX_ICMP_RECV_PER_TICK: usize = 32;
+const ICMP_FLOW_IDLE: Duration = Duration::from_secs(15);
+const MAX_ICMP_OUT_BUF: usize = 256 * 1024;
+const MAX_ICMP_IN_BUF: usize = 64 * 1024;
+const ICMP_FRAME_HDR_LEN: usize = 10;
+
+static ICMP_SESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct IcmpSessionGuard;
+impl IcmpSessionGuard {
+    fn acquire() -> Option<Self> {
+        let mut cur = ICMP_SESSIONS.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if cur >= MAX_ICMP_SESSIONS {
+                return None;
+            }
+            match ICMP_SESSIONS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+impl Drop for IcmpSessionGuard {
+    fn drop(&mut self) {
+        ICMP_SESSIONS.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Global ICMP flow quota and host Echo ID allocator shared across all active
+/// `serve_egress_icmp` sessions so global caps (128 total, 32 per source) and
+/// unique host Echo IDs hold even across overlapping sessions.
+struct IcmpGlobalQuota {
+    max_total: usize,
+    max_per_src: usize,
+    total: usize,
+    per_src: std::collections::HashMap<[u8; 4], usize>,
+    used_ids: std::collections::HashSet<u16>,
+    next_id: u16,
+}
+
+impl IcmpGlobalQuota {
+    fn new(max_total: usize, max_per_src: usize) -> Self {
+        // Start in the high ephemeral range to minimize collisions with host `ping`.
+        Self {
+            max_total,
+            max_per_src,
+            total: 0,
+            per_src: std::collections::HashMap::new(),
+            used_ids: std::collections::HashSet::new(),
+            next_id: 0x8000,
+        }
+    }
+
+    fn alloc(&mut self, guest_src: [u8; 4]) -> Option<u16> {
+        if self.total >= self.max_total {
+            return None;
+        }
+        let src_count = self.per_src.get(&guest_src).copied().unwrap_or(0);
+        if src_count >= self.max_per_src {
+            return None;
+        }
+        let mut candidate = self.next_id;
+        for _ in 0..=u16::MAX {
+            if candidate != 0 && !self.used_ids.contains(&candidate) {
+                self.used_ids.insert(candidate);
+                self.next_id = candidate.wrapping_add(1);
+                if self.next_id == 0 {
+                    self.next_id = 0x8000;
+                }
+                self.total += 1;
+                *self.per_src.entry(guest_src).or_insert(0) += 1;
+                return Some(candidate);
+            }
+            candidate = candidate.wrapping_add(1);
+        }
+        None
+    }
+
+    fn release(&mut self, guest_src: [u8; 4], host_id: u16) {
+        if self.used_ids.remove(&host_id) {
+            self.total = self.total.saturating_sub(1);
+            if let Some(c) = self.per_src.get_mut(&guest_src) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    self.per_src.remove(&guest_src);
+                }
+            }
+        }
+    }
+}
+
+fn global_icmp_quota() -> &'static Arc<Mutex<IcmpGlobalQuota>> {
+    static QUOTA: std::sync::OnceLock<Arc<Mutex<IcmpGlobalQuota>>> = std::sync::OnceLock::new();
+    QUOTA.get_or_init(|| Arc::new(Mutex::new(IcmpGlobalQuota::new(MAX_ICMP_FLOWS, MAX_ICMP_PER_SRC))))
+}
+
+fn icmp_checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut chunks = data.chunks_exact(2);
+    for c in &mut chunks {
+        sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+    }
+    if let Some(&b) = chunks.remainder().first() {
+        sum += (b as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn csum_replace_u16(old_csum: u16, old_val: u16, new_val: u16) -> u16 {
+    let mut sum = (!old_csum as u32) + (!old_val as u16 as u32) + (new_val as u32);
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn encode_icmp_frame(ip_a: [u8; 4], ip_b: [u8; 4], ttl: u8, icmp: &[u8]) -> Option<Vec<u8>> {
+    let body_len = ICMP_FRAME_HDR_LEN.checked_add(icmp.len())?;
+    if !(kiri_proto::EGRESS_ICMP_MIN_FRAME..=kiri_proto::EGRESS_ICMP_MAX_FRAME).contains(&body_len) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(2 + body_len);
+    out.extend_from_slice(&(body_len as u16).to_be_bytes());
+    out.extend_from_slice(&ip_a);
+    out.extend_from_slice(&ip_b);
+    out.push(ttl);
+    out.push(0);
+    out.extend_from_slice(icmp);
+    Some(out)
+}
+
+fn decode_icmp_frame(body: &[u8]) -> Option<([u8; 4], [u8; 4], u8, &[u8])> {
+    if !(kiri_proto::EGRESS_ICMP_MIN_FRAME..=kiri_proto::EGRESS_ICMP_MAX_FRAME).contains(&body.len()) {
+        return None;
+    }
+    let ip_a = [body[0], body[1], body[2], body[3]];
+    let ip_b = [body[4], body[5], body[6], body[7]];
+    let ttl = body[8];
+    let icmp = &body[ICMP_FRAME_HDR_LEN..];
+    Some((ip_a, ip_b, ttl, icmp))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct IcmpFlowKey {
+    guest_src: [u8; 4],
+    dst_ip: [u8; 4],
+    guest_id: u16,
+}
+
+struct IcmpFlow {
+    key: IcmpFlowKey,
+    host_id: u16,
+    recent_seqs: std::collections::VecDeque<(u16, Instant)>,
+    last_active: Instant,
+}
+
+impl IcmpFlow {
+    fn record_seq(&mut self, seq: u16, now: Instant) {
+        self.last_active = now;
+        if let Some(entry) = self.recent_seqs.iter_mut().find(|(s, _)| *s == seq) {
+            entry.1 = now;
+            return;
+        }
+        if self.recent_seqs.len() >= MAX_ICMP_TRACKED_SEQS {
+            self.recent_seqs.pop_front();
+        }
+        self.recent_seqs.push_back((seq, now));
+    }
+
+    fn has_recent_seq(&self, seq: u16, now: Instant, idle: Duration) -> bool {
+        self.recent_seqs
+            .iter()
+            .any(|&(s, t)| s == seq && now.duration_since(t) < idle)
+    }
+}
+
+/// Session-local table of active ICMP echo flows backed by a shared
+/// [`IcmpGlobalQuota`] so global caps and unique host Echo IDs hold across
+/// all concurrent sessions.
+struct IcmpFlowTable {
+    flows: Vec<IcmpFlow>,
+    quota: Arc<Mutex<IcmpGlobalQuota>>,
+    idle: Duration,
+}
+
+impl IcmpFlowTable {
+    fn new(quota: Arc<Mutex<IcmpGlobalQuota>>, idle: Duration) -> Self {
+        Self { flows: Vec::new(), quota, idle }
+    }
+
+    fn gc(&mut self, now: Instant) {
+        let idle = self.idle;
+        let quota = &self.quota;
+        self.flows.retain(|f| {
+            let keep = now.duration_since(f.last_active) < idle;
+            if !keep {
+                quota.lock().unwrap_or_else(std::sync::PoisonError::into_inner).release(f.key.guest_src, f.host_id);
+            }
+            keep
+        });
+    }
+
+    /// Looks up or allocates a flow for `key`, records `seq`, and returns the
+    /// flow's globally unique `host_id` to stamp into the outbound Echo Request.
+    fn prepare_outbound(&mut self, key: IcmpFlowKey, seq: u16, now: Instant) -> Option<u16> {
+        if let Some(f) = self.flows.iter_mut().find(|f| f.key == key) {
+            f.record_seq(seq, now);
+            return Some(f.host_id);
+        }
+        self.gc(now);
+        let host_id = self.quota.lock().unwrap_or_else(std::sync::PoisonError::into_inner).alloc(key.guest_src)?;
+        let mut flow = IcmpFlow {
+            key,
+            host_id,
+            recent_seqs: std::collections::VecDeque::with_capacity(8),
+            last_active: now,
+        };
+        flow.record_seq(seq, now);
+        self.flows.push(flow);
+        Some(host_id)
+    }
+
+    /// Correlates an incoming packet from the shared `SOCK_DGRAM / IPPROTO_ICMP`
+    /// socket against active flows by `(host_id, dst_ip, seq)`. On an exact
+    /// match, refreshes only that flow and returns `(reply_src, guest_src, ttl,
+    /// rewritten_icmp)`. Unrelated host traffic is dropped without refreshing
+    /// any flow.
+    fn correlate_and_rewrite_reply(
+        &mut self,
+        raw: &[u8],
+        peer_ip: [u8; 4],
+        now: Instant,
+        bsd_quoted_ip_len: bool,
+    ) -> Option<([u8; 4], [u8; 4], u8, Vec<u8>)> {
+        // On Darwin/XNU, SOCK_DGRAM/IPPROTO_ICMP returns the IPv4 header +
+        // ICMP payload with ip_len converted to host byte order (payload len),
+        // never big-endian total length; use recvfrom's exact byte count.
+        let (reply_src, reply_ttl, icmp_slice) = if raw.len() >= 28 && (raw[0] >> 4) == 4 {
+            let ihl = ((raw[0] & 0x0f) as usize) * 4;
+            if ihl < 20 || raw.len() < ihl + 8 {
+                return None;
+            }
+            let src = [raw[12], raw[13], raw[14], raw[15]];
+            (if src == [0; 4] { peer_ip } else { src }, raw[8], &raw[ihl..])
+        } else {
+            (peer_ip, 64, raw)
+        };
+        if icmp_slice.len() < 8 {
+            return None;
+        }
+        let kind = icmp_slice[0];
+        let code = icmp_slice[1];
+        if kind == 0 && code == 0 {
+            let rx_id = u16::from_be_bytes([icmp_slice[4], icmp_slice[5]]);
+            let rx_seq = u16::from_be_bytes([icmp_slice[6], icmp_slice[7]]);
+            let idle = self.idle;
+            let flow = self.flows.iter_mut().find(|f| {
+                f.host_id == rx_id
+                    && f.key.dst_ip == reply_src
+                    && f.has_recent_seq(rx_seq, now, idle)
+            })?;
+            flow.last_active = now;
+            let guest_src = flow.key.guest_src;
+            let guest_id = flow.key.guest_id;
+            let mut reply = icmp_slice.to_vec();
+            reply[4..6].copy_from_slice(&guest_id.to_be_bytes());
+            reply[2] = 0;
+            reply[3] = 0;
+            let csum = icmp_checksum(&reply);
+            reply[2..4].copy_from_slice(&csum.to_be_bytes());
+            return Some((reply_src, guest_src, reply_ttl, reply));
+        }
+        if (kind == 3 || kind == 11) && icmp_slice.len() >= 36 && (icmp_slice[8] >> 4) == 4 {
+            let inner_ihl = ((icmp_slice[8] & 0x0f) as usize) * 4;
+            if inner_ihl < 20 || icmp_slice.len() < 8 + inner_ihl + 8 {
+                return None;
+            }
+            // Only forward errors quoting an ICMP Echo Request sent by one of our flows.
+            if icmp_slice[8 + 9] != libc::IPPROTO_ICMP as u8 {
+                return None;
+            }
+            let q = 8 + inner_ihl;
+            if icmp_slice[q] != 8 || icmp_slice[q + 1] != 0 {
+                return None;
+            }
+            let q_dst = [icmp_slice[8 + 16], icmp_slice[8 + 17], icmp_slice[8 + 18], icmp_slice[8 + 19]];
+            let q_id = u16::from_be_bytes([icmp_slice[q + 4], icmp_slice[q + 5]]);
+            let q_seq = u16::from_be_bytes([icmp_slice[q + 6], icmp_slice[q + 7]]);
+            let idle = self.idle;
+            let flow = self.flows.iter_mut().find(|f| {
+                f.host_id == q_id
+                    && f.key.dst_ip == q_dst
+                    && f.has_recent_seq(q_seq, now, idle)
+            })?;
+            flow.last_active = now;
+            let guest_src = flow.key.guest_src;
+            let guest_id = flow.key.guest_id;
+            let mut reply = icmp_slice.to_vec();
+            // XNU converts icp->icmp_ip.ip_len to host byte order in ip_icmp.c
+            // before raw socket delivery; restore network byte order first.
+            if bsd_quoted_ip_len {
+                let host_len = u16::from_ne_bytes([reply[8 + 2], reply[8 + 3]]);
+                reply[8 + 2..8 + 4].copy_from_slice(&host_len.to_be_bytes());
+            }
+            // Restore the guest's source IP in the quoted IPv4 header and recompute its checksum.
+            reply[8 + 12..8 + 16].copy_from_slice(&guest_src);
+            reply[8 + 10] = 0;
+            reply[8 + 11] = 0;
+            let inner_ip_csum = icmp_checksum(&reply[8..8 + inner_ihl]);
+            reply[8 + 10..8 + 12].copy_from_slice(&inner_ip_csum.to_be_bytes());
+            // Restore the guest's ICMP id in the quoted Echo Request header.
+            let old_qcsum = u16::from_be_bytes([reply[q + 2], reply[q + 3]]);
+            reply[q + 4..q + 6].copy_from_slice(&guest_id.to_be_bytes());
+            let new_qcsum = csum_replace_u16(old_qcsum, q_id, guest_id);
+            reply[q + 2..q + 4].copy_from_slice(&new_qcsum.to_be_bytes());
+            // Recompute outer ICMP checksum.
+            reply[2] = 0;
+            reply[3] = 0;
+            let csum = icmp_checksum(&reply);
+            reply[2..4].copy_from_slice(&csum.to_be_bytes());
+            return Some((reply_src, guest_src, reply_ttl, reply));
+        }
+        None
+    }
+}
+
+impl Drop for IcmpFlowTable {
+    fn drop(&mut self) {
+        let mut q = self.quota.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for f in self.flows.drain(..) {
+            q.release(f.key.guest_src, f.host_id);
+        }
+    }
+}
+
+/// Rewrites an outbound ICMP Echo Request's identifier to `host_id` and
+/// recomputes its checksum.
+fn stamp_outbound_icmp_echo(icmp: &[u8], host_id: u16) -> Option<Vec<u8>> {
+    if icmp.len() < 8 || icmp[0] != 8 || icmp[1] != 0 {
+        return None;
+    }
+    let mut out = icmp.to_vec();
+    out[4..6].copy_from_slice(&host_id.to_be_bytes());
+    out[2] = 0;
+    out[3] = 0;
+    let csum = icmp_checksum(&out);
+    out[2..4].copy_from_slice(&csum.to_be_bytes());
+    Some(out)
+}
+
+/// Parses and drains all complete ICMP relay frames from `in_buf`, invoking
+/// `on_frame` for each. Returns `false` if a frame header violates length bounds.
+fn drain_icmp_in_frames(
+    in_buf: &mut Vec<u8>,
+    mut on_frame: impl FnMut([u8; 4], [u8; 4], u8, &[u8]),
+) -> bool {
+    loop {
+        if in_buf.len() < 2 {
+            return true;
+        }
+        let frame_len = u16::from_be_bytes([in_buf[0], in_buf[1]]) as usize;
+        if !(kiri_proto::EGRESS_ICMP_MIN_FRAME..=kiri_proto::EGRESS_ICMP_MAX_FRAME).contains(&frame_len) {
+            return false;
+        }
+        if in_buf.len() < 2 + frame_len {
+            return true;
+        }
+        if let Some((ip_a, ip_b, ttl, icmp)) = decode_icmp_frame(&in_buf[2..2 + frame_len]) {
+            on_frame(ip_a, ip_b, ttl, icmp);
+        }
+        in_buf.drain(..2 + frame_len);
+    }
+}
+
+fn open_icmp_dgram_socket() -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: creating a non-blocking, close-on-exec unprivileged ICMP datagram socket.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_ICMP);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let sock = std::os::fd::OwnedFd::from_raw_fd(fd);
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+        if fd_flags < 0 || libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(sock)
+    }
+}
+
+fn set_fd_nonblock(fd: std::os::fd::RawFd) -> io::Result<()> {
+    // SAFETY: setting O_NONBLOCK on a valid descriptor we own.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn sockaddr_v4(ip: [u8; 4]) -> libc::sockaddr_in {
+    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    #[cfg(target_os = "macos")]
+    {
+        sa.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+    }
+    sa.sin_family = libc::AF_INET as libc::sa_family_t;
+    sa.sin_port = 0;
+    sa.sin_addr = libc::in_addr { s_addr: u32::from_ne_bytes(ip) };
+    sa
+}
+
+/// Persistent framed outbound ICMP echo relay (`kiri_proto::EGRESS_ICMP_PORT`,
+/// #1413): carries ICMP Echo Requests from containers when host egress is
+/// active (VPN routes, macOS network extensions, or `KIRI_SHARED_NAT=0`) using
+/// a single unprivileged macOS `SOCK_DGRAM / IPPROTO_ICMP` socket per session
+/// and globally unique Echo IDs so replies are strictly correlated back to the
+/// originating container.
+pub fn serve_egress_icmp(stream: kiri_vmm::VsockStream) {
+    let Some(guard) = IcmpSessionGuard::acquire() else {
+        shutdown_fd(stream.fd.as_raw_fd(), libc::SHUT_RDWR);
+        drop(stream);
+        return;
+    };
+    if std::thread::Builder::new()
+        .name("kiri-egress-icmp".into())
+        .spawn(move || {
+            let _guard = guard;
+            let _ = egress_icmp_loop(stream);
+        })
+        .is_err()
+    {
+        // Guard is dropped when the thread fails to spawn.
+    }
+}
+
+fn egress_icmp_loop(stream: kiri_vmm::VsockStream) -> io::Result<()> {
+    let guest_fd = stream.fd.as_raw_fd();
+    let res = (|| -> io::Result<()> {
+        set_fd_nonblock(guest_fd)?;
+        let icmp_sock = open_icmp_dgram_socket()?;
+        let mut last_ttl: u8 = 0;
+        let mut table = IcmpFlowTable::new(global_icmp_quota().clone(), ICMP_FLOW_IDLE);
+        let mut in_buf: Vec<u8> = Vec::new();
+        let mut out_buf: Vec<u8> = Vec::new();
+        let mut recv_buf = [0u8; 2048];
+        loop {
+            let now = Instant::now();
+            table.gc(now);
+            let mut guest_ev = libc::POLLIN;
+            if !out_buf.is_empty() {
+                guest_ev |= libc::POLLOUT;
+            }
+            let mut fds = [
+                libc::pollfd { fd: guest_fd, events: guest_ev, revents: 0 },
+                libc::pollfd { fd: icmp_sock.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            ];
+            let timeout = if table.flows.is_empty() { -1 } else { 1000 };
+            // SAFETY: valid 2-element pollfd array.
+            let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+            if n < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(io::Error::last_os_error());
+            }
+            let guest_rev = fds[0].revents;
+            if guest_rev & (libc::POLLERR | libc::POLLNVAL) != 0 {
+                return Ok(());
+            }
+            if guest_rev & libc::POLLOUT != 0 && !flush_icmp_vsock(guest_fd, &mut out_buf) {
+                return Ok(());
+            }
+            if guest_rev & (libc::POLLIN | libc::POLLHUP) != 0 {
+                let mut closed = false;
+                for _ in 0..MAX_ICMP_RECV_PER_TICK {
+                    // SAFETY: non-blocking read from guest vsock.
+                    let r = unsafe { libc::recv(guest_fd, recv_buf.as_mut_ptr().cast(), recv_buf.len(), 0) };
+                    if r > 0 {
+                        if in_buf.len() + (r as usize) > MAX_ICMP_IN_BUF {
+                            return Ok(());
+                        }
+                        in_buf.extend_from_slice(&recv_buf[..r as usize]);
+                        let now = Instant::now();
+                        let ok = drain_icmp_in_frames(&mut in_buf, |guest_src, dst_ip, ttl, icmp| {
+                            if icmp.len() < 8
+                                || icmp[0] != 8
+                                || icmp[1] != 0
+                                || !egress_target_allowed(std::net::Ipv4Addr::from(dst_ip), 1)
+                            {
+                                return;
+                            }
+                            let guest_id = u16::from_be_bytes([icmp[4], icmp[5]]);
+                            let seq = u16::from_be_bytes([icmp[6], icmp[7]]);
+                            let key = IcmpFlowKey { guest_src, dst_ip, guest_id };
+                            let Some(host_id) = table.prepare_outbound(key, seq, now) else { return };
+                            let Some(outbound) = stamp_outbound_icmp_echo(icmp, host_id) else { return };
+                            let desired_ttl = if ttl > 0 { ttl } else { 64 };
+                            if desired_ttl != last_ttl {
+                                let ttl_val: libc::c_int = desired_ttl as libc::c_int;
+                                // SAFETY: setting IP_TTL on our owned AF_INET socket.
+                                if unsafe {
+                                    libc::setsockopt(
+                                        icmp_sock.as_raw_fd(),
+                                        libc::IPPROTO_IP,
+                                        libc::IP_TTL,
+                                        (&ttl_val as *const libc::c_int).cast(),
+                                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                                    )
+                                } == 0
+                                {
+                                    last_ttl = desired_ttl;
+                                }
+                            }
+                            let sa = sockaddr_v4(dst_ip);
+                            // SAFETY: sending ICMP Echo Request to validated IPv4 target.
+                            let _ = unsafe {
+                                libc::sendto(
+                                    icmp_sock.as_raw_fd(),
+                                    outbound.as_ptr().cast(),
+                                    outbound.len(),
+                                    0,
+                                    (&sa as *const libc::sockaddr_in).cast(),
+                                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                                )
+                            };
+                        });
+                        if !ok {
+                            return Ok(());
+                        }
+                    } else if r == 0 {
+                        closed = true;
+                        break;
+                    } else {
+                        let e = io::Error::last_os_error();
+                        if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted {
+                            break;
+                        }
+                        return Ok(());
+                    }
+                }
+                if closed {
+                    return Ok(());
+                }
+            }
+            if fds[1].revents & libc::POLLIN != 0 {
+                let now = Instant::now();
+                for _ in 0..MAX_ICMP_RECV_PER_TICK {
+                    let mut peer: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+                    let mut peer_len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+                    // SAFETY: non-blocking recvfrom on our owned ICMP socket.
+                    let r = unsafe {
+                        libc::recvfrom(
+                            icmp_sock.as_raw_fd(),
+                            recv_buf.as_mut_ptr().cast(),
+                            recv_buf.len(),
+                            0,
+                            (&mut peer as *mut libc::sockaddr_in).cast(),
+                            &mut peer_len,
+                        )
+                    };
+                    if r <= 0 {
+                        break;
+                    }
+                    let peer_ip = peer.sin_addr.s_addr.to_ne_bytes();
+                    if let Some((reply_src, guest_src, reply_ttl, reply_icmp)) = table.correlate_and_rewrite_reply(
+                        &recv_buf[..r as usize],
+                        peer_ip,
+                        now,
+                        cfg!(target_os = "macos"),
+                    ) && let Some(frame) = encode_icmp_frame(reply_src, guest_src, reply_ttl, &reply_icmp)
+                        && out_buf.len() + frame.len() <= MAX_ICMP_OUT_BUF
+                    {
+                        out_buf.extend_from_slice(&frame);
+                    }
+                }
+            }
+            if !out_buf.is_empty() && !flush_icmp_vsock(guest_fd, &mut out_buf) {
+                return Ok(());
+            }
+        }
+    })();
+    shutdown_fd(guest_fd, libc::SHUT_RDWR);
+    drop(stream);
+    res
+}
+
+fn flush_icmp_vsock(guest_fd: std::os::fd::RawFd, out_buf: &mut Vec<u8>) -> bool {
+    while !out_buf.is_empty() {
+        // SAFETY: non-blocking send on guest vsock.
+        let n = unsafe { libc::send(guest_fd, out_buf.as_ptr().cast(), out_buf.len(), 0) };
+        if n > 0 {
+            out_buf.drain(..n as usize);
+        } else {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted {
+                return true;
+            }
+            return false;
+        }
+    }
+    true
+}
 /// Whether `name` is a tunnel interface that macOS `InternetSharing` does not
 /// NAT `bridge100` out of (`utun*`, `ipsec*`, `ppp*`, `gpd*`, `feth*`).
 pub fn is_tunnel_iface(name: &str) -> bool {
@@ -3296,7 +3949,7 @@ pub fn current_egress_routes() -> Vec<String> {
     let (has_ext, plan) = (false, MacosEgressPlan::default());
     host_egress_routes_with_bypass(
         env_mode.as_deref(),
-        shared_nat_active(),
+        vm_has_uplink(),
         has_ext,
         &plan.tunnel_routes,
         &plan.bypass_routes,
@@ -6038,6 +6691,17 @@ Wireless LAN adapter Wi-Fi:\r\n\
         assert!(!super::shared_nat_active());
         super::set_shared_nat_active(Some(true));
         assert!(super::shared_nat_active());
+
+        // Userspace NAT (#1467): the VM has eth0, so egress goes out through
+        // it, but there is no InternetSharing bridge for the Mac to dial the
+        // guest's address on, so published ports stay relayed over vsock.
+        super::set_shared_nat_active(Some(false));
+        super::set_userspace_nat_active(Some(true));
+        assert!(!super::shared_nat_active());
+        assert!(super::vm_has_uplink());
+        super::set_userspace_nat_active(Some(false));
+        assert!(!super::vm_has_uplink());
+        super::set_userspace_nat_active(None);
         super::set_shared_nat_active(None);
     }
 
@@ -7284,5 +7948,134 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         assert!(super::is_internal_ip_in([10, 240, 0, 7], &super::current_internal_subnets()));
         assert!(!super::is_internal_ip_in([10, 241, 0, 7], &super::current_internal_subnets()));
         super::set_internal_subnets(Vec::new());
+    }
+
+    #[test]
+    fn icmp_egress_rewrites_echo_and_error_replies_and_caps_flows_per_source() {
+        let t0 = Instant::now();
+        let quota = std::sync::Arc::new(std::sync::Mutex::new(super::IcmpGlobalQuota::new(4, 2)));
+        let mut s1 = super::IcmpFlowTable::new(quota.clone(), Duration::from_secs(15));
+        let mut s2 = super::IcmpFlowTable::new(quota.clone(), Duration::from_secs(15));
+
+        // 1. Two concurrent containers pinging the same destination with the SAME guest_id
+        // receive distinct host_ids, and each reply correlates only to its own container.
+        let k_a = super::IcmpFlowKey { guest_src: [172, 18, 0, 2], dst_ip: [1, 1, 1, 1], guest_id: 0x1234 };
+        let k_b = super::IcmpFlowKey { guest_src: [172, 18, 0, 3], dst_ip: [1, 1, 1, 1], guest_id: 0x1234 };
+        let id_a = s1.prepare_outbound(k_a, 7, t0).unwrap();
+        let id_b = s1.prepare_outbound(k_b, 7, t0).unwrap();
+        assert_ne!(id_a, id_b, "concurrent containers must get distinct host echo IDs");
+
+        // 2. 513-byte ICMP payload with Darwin BSD host-order ip_len (513 = 0x0201 LE -> 0x0102 = 258 BE)
+        // must NOT be truncated!
+        let payload_len = 513usize;
+        let mut raw = vec![0u8; 20 + payload_len];
+        raw[0] = 0x45;
+        raw[2..4].copy_from_slice(&(payload_len as u16).to_le_bytes()); // Darwin BSD host-order payload len
+        raw[8] = 57;
+        raw[9] = libc::IPPROTO_ICMP as u8;
+        raw[12..16].copy_from_slice(&[1, 1, 1, 1]);
+        raw[16..20].copy_from_slice(&[192, 168, 1, 10]);
+        raw[20] = 0; // Echo Reply
+        raw[21] = 0;
+        raw[24..26].copy_from_slice(&id_b.to_be_bytes());
+        raw[26..28].copy_from_slice(&7u16.to_be_bytes());
+        for b in &mut raw[28..] {
+            *b = 0x41;
+        }
+        let (src, guest_src, ttl, reply) = s1.correlate_and_rewrite_reply(&raw, [1, 1, 1, 1], t0 + Duration::from_secs(1), true).unwrap();
+        assert_eq!(src, [1, 1, 1, 1]);
+        assert_eq!(guest_src, [172, 18, 0, 3], "reply delivered strictly to container B, never A");
+        assert_eq!(ttl, 57);
+        assert_eq!(reply.len(), 513, "513-byte BSD ip_len payload must not be truncated");
+        assert_eq!(&reply[4..6], &0x1234u16.to_be_bytes(), "restores guest echo id");
+        assert_eq!(&reply[6..8], &7u16.to_be_bytes(), "preserves echo seq");
+        assert_eq!(super::icmp_checksum(&reply), 0, "recomputed ICMP checksum is valid");
+
+        // Unrelated host ping reply (unknown id) is dropped and never refreshes container A.
+        let mut unrelated = raw.clone();
+        unrelated[24..26].copy_from_slice(&0x0042u16.to_be_bytes());
+        assert!(s1.correlate_and_rewrite_reply(&unrelated, [1, 1, 1, 1], t0 + Duration::from_secs(10), true).is_none());
+        // Container A's last_active stays at t0 (not refreshed to t0+10s), so it expires at t0+16s.
+        s1.gc(t0 + Duration::from_secs(15) + Duration::from_millis(500));
+        assert_eq!(s1.flows.len(), 1, "container A expired while refreshed container B survived");
+        assert_eq!(s1.flows[0].key.guest_src, [172, 18, 0, 3]);
+
+        // 3. ICMP Type 11 (Time Exceeded) and Type 3 (Dest Unreachable) with Darwin BSD
+        // host-order quoted ip_len restore network byte order and verify quoted protocol/id/seq.
+        for err_type in [3u8, 11u8] {
+            let mut inner_echo = [8u8, 0, 0, 0, 0, 0, 0, 7];
+            inner_echo[4..6].copy_from_slice(&id_b.to_be_bytes());
+            let qcsum = super::icmp_checksum(&inner_echo);
+            inner_echo[2..4].copy_from_slice(&qcsum.to_be_bytes());
+            let mut err_pkt = vec![0u8; 20 + 8 + 20 + 8];
+            err_pkt[0] = 0x45;
+            err_pkt[2..4].copy_from_slice(&(36u16).to_le_bytes()); // outer BSD host-order payload len
+            err_pkt[8] = 63;
+            err_pkt[9] = libc::IPPROTO_ICMP as u8;
+            err_pkt[12..16].copy_from_slice(&[10, 0, 0, 1]);
+            err_pkt[20] = err_type;
+            err_pkt[21] = 1;
+            // Quoted IPv4 header with BSD host-order ip_len = 84 (0x0054 -> [0x54, 0x00] on LE)
+            err_pkt[28] = 0x45;
+            err_pkt[28 + 2..28 + 4].copy_from_slice(&(84u16).to_ne_bytes());
+            err_pkt[28 + 9] = libc::IPPROTO_ICMP as u8;
+            err_pkt[28 + 12..28 + 16].copy_from_slice(&[192, 168, 1, 10]);
+            err_pkt[28 + 16..28 + 20].copy_from_slice(&[1, 1, 1, 1]);
+            err_pkt[48..56].copy_from_slice(&inner_echo);
+
+            let (esrc, egdst, ettl, ereply) = s1
+                .correlate_and_rewrite_reply(&err_pkt, [10, 0, 0, 1], t0 + Duration::from_secs(2), true)
+                .unwrap();
+            assert_eq!(esrc, [10, 0, 0, 1]);
+            assert_eq!(egdst, [172, 18, 0, 3]);
+            assert_eq!(ettl, 63);
+            assert_eq!(&ereply[8 + 2..8 + 4], &(84u16).to_be_bytes(), "restores quoted ip_len to network byte order");
+            assert_eq!(&ereply[8 + 12..8 + 16], &[172, 18, 0, 3], "restores guest src IP");
+            assert_eq!(&ereply[28 + 4..28 + 6], &0x1234u16.to_be_bytes(), "restores guest id");
+            assert_eq!(super::icmp_checksum(&ereply), 0, "outer error checksum valid");
+            assert_eq!(super::icmp_checksum(&ereply[8..28]), 0, "inner IPv4 checksum valid");
+            assert_eq!(super::icmp_checksum(&ereply[28..36]), 0, "inner ICMP checksum valid");
+
+            // Unrelated quoted TCP error must be rejected!
+            let mut tcp_err = err_pkt.clone();
+            tcp_err[28 + 9] = libc::IPPROTO_TCP as u8;
+            assert!(s1.correlate_and_rewrite_reply(&tcp_err, [10, 0, 0, 1], t0 + Duration::from_secs(2), true).is_none());
+        }
+
+        // 4. Global flow caps are enforced across multiple concurrent sessions (s1 + s2).
+        let t1 = t0 + Duration::from_secs(2);
+        // s1 already holds 1 flow for .3; adding 1 more on s2 hits per-source cap of 2 globally.
+        let k_b2 = super::IcmpFlowKey { guest_src: [172, 18, 0, 3], dst_ip: [8, 8, 8, 8], guest_id: 2 };
+        let k_b3 = super::IcmpFlowKey { guest_src: [172, 18, 0, 3], dst_ip: [9, 9, 9, 9], guest_id: 3 };
+        assert!(s2.prepare_outbound(k_b2, 1, t1).is_some());
+        assert!(s2.prepare_outbound(k_b3, 1, t1).is_none(), "global per-source cap enforced across sessions");
+        // Fill global total cap (4) using another container across s2.
+        assert!(s2.prepare_outbound(super::IcmpFlowKey { guest_src: [172, 18, 0, 4], dst_ip: [1, 1, 1, 1], guest_id: 1 }, 1, t1).is_some());
+        assert!(s2.prepare_outbound(super::IcmpFlowKey { guest_src: [172, 18, 0, 4], dst_ip: [8, 8, 8, 8], guest_id: 2 }, 1, t1).is_some());
+        assert!(s2.prepare_outbound(super::IcmpFlowKey { guest_src: [172, 18, 0, 5], dst_ip: [1, 1, 1, 1], guest_id: 1 }, 1, t1).is_none(), "global total cap enforced across sessions");
+        // Dropping s2 releases its 3 global slots immediately.
+        drop(s2);
+        assert!(s1.prepare_outbound(k_b3, 1, t1).is_some(), "dropping session releases global quota");
+
+        // 5. Incremental frame parsing processes >64 KiB valid burst without hitting MAX_ICMP_IN_BUF.
+        let sample_icmp = [8u8; 64];
+        let one_frame = super::encode_icmp_frame([172, 18, 0, 2], [1, 1, 1, 1], 64, &sample_icmp).unwrap();
+        let mut burst = Vec::new();
+        let count = 1200; // > 88 KiB > MAX_ICMP_IN_BUF (64 KiB)
+        for _ in 0..count {
+            burst.extend_from_slice(&one_frame);
+        }
+        assert!(burst.len() > super::MAX_ICMP_IN_BUF);
+        let mut in_buf = Vec::new();
+        let mut parsed_count = 0usize;
+        for chunk in burst.chunks(2048) {
+            assert!(in_buf.len() + chunk.len() <= super::MAX_ICMP_IN_BUF);
+            in_buf.extend_from_slice(chunk);
+            assert!(super::drain_icmp_in_frames(&mut in_buf, |_, _, _, _| {
+                parsed_count += 1;
+            }));
+        }
+        assert_eq!(parsed_count, count);
+        assert!(in_buf.is_empty());
     }
 }

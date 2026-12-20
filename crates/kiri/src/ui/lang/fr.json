@@ -2159,5 +2159,6 @@
   "{dev} is available in WSL2 for containers started with {flag}.": "{dev} est disponible dans WSL2 pour les conteneurs lancés avec {flag}.",
   "{dev} is available natively on this host for containers started with {flag}.": "{dev} est disponible nativement sur cet hôte pour les conteneurs lancés avec {flag}.",
   "Enable {opt} in {file} and restart WSL to expose {dev}.": "Activez {opt} dans {file} et redémarrez WSL pour exposer {dev}.",
-  "Unavailable on this host ({dev} not found).": "Indisponible sur cet hôte ({dev} introuvable)."
+  "Unavailable on this host ({dev} not found).": "Indisponible sur cet hôte ({dev} introuvable).",
+  "Userspace NAT is enabled ({source}). Turn it off to choose macOS NAT or Host relay.": "Userspace NAT est activé ({source}). Désactivez-le pour choisir macOS NAT ou le relais hôte."
 }

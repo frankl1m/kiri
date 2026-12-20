@@ -115,13 +115,50 @@ fi
 if [ -d /run/systemd/system ] && systemctl is-active -q NetworkManager.service; then
   nmcli general reload conf >/dev/null 2>&1 || :
 fi
+# If an AppImage previously installed its unit under /etc/systemd/system/kiri.service
+# pointing at /usr/local/bin/kiri (with standard kiri group, not a custom WSL unit),
+# remove that shadow unit and the AppImage-managed /usr/local copies so the packaged
+# unit and /usr/bin/kiri take over cleanly.
+APPIMAGE_REPLACED=0
+APPIMAGE_REENABLE=0
+if [ -f /etc/systemd/system/kiri.service ] \
+   && grep -qx 'ExecStart=/usr/local/bin/kiri daemon' /etc/systemd/system/kiri.service 2>/dev/null \
+   && grep -qx 'Environment=KIRI_SOCKET_GROUP=kiri' /etc/systemd/system/kiri.service 2>/dev/null; then
+  echo "Kiri: replacing AppImage service (/etc/systemd/system/kiri.service) with packaged service."
+  if [ "$(readlink /etc/systemd/system/multi-user.target.wants/kiri.service 2>/dev/null)" = /etc/systemd/system/kiri.service ]; then
+    APPIMAGE_REENABLE=1
+  fi
+  rm -f /etc/systemd/system/kiri.service
+  rm -f /usr/local/bin/kiri /usr/local/bin/kiri-init
+  if [ "$(readlink /usr/local/bin/kiri-forge 2>/dev/null)" = kiri ] \
+     || { [ -f /usr/bin/kiri-forge ] && cmp -s /usr/local/bin/kiri-forge /usr/bin/kiri-forge 2>/dev/null; }; then
+    rm -f /usr/local/bin/kiri-forge
+    if [ "$(readlink /usr/local/bin/kfg 2>/dev/null)" = kiri-forge ]; then
+      rm -f /usr/local/bin/kfg
+    fi
+  fi
+%if 0%{?with_cli}
+  for l in /usr/local/bin/docker /usr/local/lib/docker/cli-plugins/docker-compose /usr/local/lib/docker/cli-plugins/docker-buildx; do
+    case "$(readlink "$l" 2>/dev/null)" in /usr/local/lib/kiri/cli/*) rm -f "$l" ;; esac
+  done
+  rm -rf /usr/local/lib/kiri/cli
+  rmdir /usr/local/lib/kiri 2>/dev/null || :
+%endif
+  if [ -f /usr/lib/NetworkManager/conf.d/kiri.conf ] && [ -f /etc/NetworkManager/conf.d/kiri.conf ]; then
+    rm -f /etc/NetworkManager/conf.d/kiri.conf
+  fi
+  APPIMAGE_REPLACED=1
+fi
 if [ -d /run/systemd/system ]; then
   systemctl daemon-reload >/dev/null 2>&1 || :
+  if [ "$APPIMAGE_REENABLE" = 1 ]; then
+    systemctl reenable kiri.service >/dev/null 2>&1 || :
+  fi
   # Not started or enabled: it starts when someone sets Kiri up (the window's
   # Allow access, or `kiri host-access`). In node mode, check keeper protocols
   # first: same protocol restarts daemon (pods survive); protocol bump leaves
   # the old Kiri running and prints drain steps (design.md K11 / Piece 3p).
-  if [ "$1" -ge 2 ] && systemctl is-active -q kiri.service; then
+  if { [ "$1" -ge 2 ] || [ "$APPIMAGE_REPLACED" = 1 ]; } && systemctl is-active -q kiri.service; then
     if grep -Eq '^[[:space:]]*node[[:space:]]*=[[:space:]]*true([[:space:]]|#|$)' /etc/kiri/cri.toml 2>/dev/null; then
       if /usr/bin/kiri keeper check >/dev/null 2>&1; then
         echo "Kiri is upgraded (node mode, compatible keeper protocol): restarting daemon (pods stay running)."

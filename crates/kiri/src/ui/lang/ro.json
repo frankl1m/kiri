@@ -2159,5 +2159,6 @@
   "{dev} is available in WSL2 for containers started with {flag}.": "{dev} este disponibil în WSL2 pentru containerele pornite cu {flag}.",
   "{dev} is available natively on this host for containers started with {flag}.": "{dev} este disponibil nativ pe această gazdă pentru containerele pornite cu {flag}.",
   "Enable {opt} in {file} and restart WSL to expose {dev}.": "Activați {opt} în {file} și reporniți WSL pentru a expune {dev}.",
-  "Unavailable on this host ({dev} not found).": "Indisponibil pe această gazdă ({dev} nu a fost găsit)."
+  "Unavailable on this host ({dev} not found).": "Indisponibil pe această gazdă ({dev} nu a fost găsit).",
+  "Userspace NAT is enabled ({source}). Turn it off to choose macOS NAT or Host relay.": "Userspace NAT este activat ({source}). Dezactivează-l pentru a alege macOS NAT sau releul gazdei."
 }

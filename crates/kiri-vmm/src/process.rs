@@ -35,6 +35,7 @@ pub struct Config {
     pub share: Option<crate::Share>,
     pub rosetta_tag: Option<String>,
     pub nat_mac: Option<String>,
+    pub nat_userspace: bool,
     pub nested_virtualization: bool,
 }
 
