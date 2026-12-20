@@ -3765,6 +3765,8 @@ impl Engine {
         })?);
         // host.docker.internal: the guest dials back for each connection.
         vm.listen(super::ports::HOST_BOUND_PORT, Box::new(super::ports::serve_host_bound))?;
+        // And for each client address sending UDP there.
+        vm.listen(super::ports::HOST_UDP_PORT, Box::new(super::ports::serve_host_udp))?;
         if !super::ports::host_loopback() {
             crate::diag::info!("containers don't reach this Mac's loopback through host.docker.internal (KIRI_HOST_LOOPBACK=off)");
         }

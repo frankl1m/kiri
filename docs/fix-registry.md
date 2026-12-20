@@ -13,6 +13,18 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1329 Guest: retire stalled half-closed relays before the relay worker runs out of descriptors (unreleased)
+- Fixes: no issue (the VM's relay worker retired a TCP/vsock relay only when its peer sent its own FIN, so a client that ACKed our FIN but kept its socket open left two descriptors held in FIN_WAIT2 each; with the inherited 1024 soft limit spent, accepting an egress connection and failing to dial the host closed the client and reset every outbound TCP connection in the VM. A half-closed relay idle for 60s is now retired, the worker raises its soft limit to the hard one, and a session cap keeps new clients in the backlog)
+- Caused: none known
+- Caused by: -
+- Check: `relay-worker-nofile`, `crates/kiri-init/src/linux/relay.rs::stalled_half_closed_relay_is_retired_and_frees_its_descriptors`, `crates/kiri-init/src/linux/relay.rs::bytes_moving_in_a_half_closed_relay_reset_the_idle_deadline`, `crates/kiri-init/src/linux/relay.rs::a_pile_of_stalled_half_closed_relays_gives_its_descriptors_back`, `crates/kiri-init/src/linux/relay.rs::session_cap_retires_the_stalest_half_closed_relay`
+
+### #1328 Networking: UDP to `host.docker.internal` reaches the Mac's loopback, as TCP does (unreleased)
+- Fixes: #1328 (the VM's rules and its relay took TCP only, so a container's UDP datagrams to `host.docker.internal` (`198.19.248.254`) went unanswered; a bridged container's are now taken by a `tproxy` rule and the VM's own (`--network host`) by a `redirect` in `output`, and relayed to the Mac's loopback through the same checks as a TCP connection)
+- Caused: none known
+- Caused by: -
+- Check: `host-internal-udp`, `host-internal-udp-hostnet`, `host-loopback-off-udp`, `crates/kiri-init/src/linux/relay.rs::host_udp_sessions_relay_datagrams_from_bridges_and_the_vm_itself`, `crates/kiri/src/daemon/ports.rs::host_udp_refuses_what_host_bound_refuses`
+
 ### #1499 Published ports: survive a burst of connections through the VM's relay (unreleased)
 - Fixes: no issue (with 600 requests at once on an Intel Mac whose NAT network was unreachable, about 39% failed on 0.3.3: the guest agent kept the kernel's limit of 1024 open files at two for each connection, its vsock queue held 128, and one refused dial set `NO_FRAMED_RELAY` for good. 1024 connections could also use up the 2048 threads a Mac may allow a process, leaving none for the engine's API. Also here: an image build session ends alone when out of threads, the containerd bridge listens for pipe dials before its hello, and unit tests that failed on Intel or busy Macs)
 - Caused: none known

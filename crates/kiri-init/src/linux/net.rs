@@ -792,7 +792,8 @@ fn install_nat_with_fallbacks(
 
 /// Builds Kiri's IPv4 table from `nat` and the bridges made so far, and
 /// keeps `nat` for `refresh_nat`. In the VM (`nat.redirect`), also installs
-/// the IPv6 `::1` loopback redirect and input guard on a best-effort basis.
+/// the IPv6 `::1` loopback redirect and input guard on a best-effort basis,
+/// and, once, the policy routing UDP for the host address needs.
 fn install_nat(nat: Nat) -> io::Result<()> {
     let bridges = MADE_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let egress = EGRESS_ROUTES.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -806,36 +807,49 @@ fn install_nat(nat: Nat) -> io::Result<()> {
         (internal, masq)
     };
     let allow_prerouting_dnat = nat.redirect || !firewall::forwarding_blocked();
-    let r = install_nat_with_fallbacks(
-        nat.redirect,
-        any_addr,
-        &bridge_subnets,
-        &NO_FIB4,
-        &NO_MASQ4,
-        &MODPROBED_MASQ,
-        local_addrs,
-        || in_init_netns() && firewall::try_modprobe("nft_masq"),
-        firewall::sync_nat_masquerade,
-        |local, subnets| {
-            netlink::install_nat_full(
-                nat.uplink,
-                HOST_ADDR,
-                HOST_RELAY_PORT,
-                nat.redirect,
-                &nat.dnat,
-                nat.gateway,
-                &bridges,
-                &internal,
-                local,
-                EGRESS_RELAY_PORT,
-                &egress,
-                &skip,
-                wsl_host,
-                subnets,
-                allow_prerouting_dnat,
-            )
-        },
-    );
+    let attempt = || {
+        install_nat_with_fallbacks(
+            nat.redirect,
+            any_addr,
+            &bridge_subnets,
+            &NO_FIB4,
+            &NO_MASQ4,
+            &MODPROBED_MASQ,
+            local_addrs,
+            || in_init_netns() && firewall::try_modprobe("nft_masq"),
+            firewall::sync_nat_masquerade,
+            |local, subnets| {
+                netlink::install_nat_full(
+                    nat.uplink,
+                    HOST_ADDR,
+                    HOST_RELAY_PORT,
+                    nat.redirect,
+                    &nat.dnat,
+                    nat.gateway,
+                    &bridges,
+                    &internal,
+                    local,
+                    EGRESS_RELAY_PORT,
+                    &egress,
+                    &skip,
+                    wsl_host,
+                    subnets,
+                    allow_prerouting_dnat,
+                )
+            },
+        )
+    };
+    let r = match attempt() {
+        // The kernel has no nft_tproxy, and the `tproxy` rule takes the
+        // whole table with it (ENOENT, as a missing nft_fib or nft_masq
+        // does): built again without it.
+        Err(e) if nat.redirect && netlink::host_udp_taken() && e.raw_os_error() == Some(libc::ENOENT) => {
+            eprintln!("kiri-init: no tproxy in this kernel; UDP to the host's address goes unanswered, as before");
+            netlink::disable_tproxy();
+            attempt()
+        }
+        r => r,
+    };
     if r.is_ok() {
         let redirect = nat.redirect;
         *NAT.lock().unwrap_or_else(|e| e.into_inner()) = Some(nat);
@@ -843,6 +857,7 @@ fn install_nat(nat: Nat) -> io::Result<()> {
             if let Err(e) = netlink::install_icmp_bridge_mark(has_active_egress(&egress)) {
                 eprintln!("kiri-init: bridge ICMP ingress mark unavailable: {e}");
             }
+            let _ = install_tproxy_routing();
         }
         if redirect || !internal.is_empty() {
             let nat6 = NAT6.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -850,6 +865,22 @@ fn install_nat(nat: Nat) -> io::Result<()> {
         }
     }
     r
+}
+
+/// `netlink::install_tproxy_routing` once per agent: the policy rule and the
+/// local route of the tproxy rule for UDP to the host address. They stay in
+/// place while Kiri's table is rebuilt. Without them marked datagrams are
+/// forwarded to the uplink instead of delivered to the agent.
+static TPROXY_ROUTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn install_tproxy_routing() {
+    if TPROXY_ROUTING.load(std::sync::atomic::Ordering::Relaxed) || !netlink::host_udp_taken() {
+        return;
+    }
+    match netlink::install_tproxy_routing(HOST_ADDR) {
+        Ok(()) => TPROXY_ROUTING.store(true, std::sync::atomic::Ordering::Relaxed),
+        Err(e) => eprintln!("kiri-init: no local route for the datagrams the tproxy rule marks; UDP to the host's address goes unanswered: {e}"),
+    }
 }
 
 /// Rebuilds Kiri's IPv4 table as last built, for the bridges there are now.

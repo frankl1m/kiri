@@ -951,6 +951,32 @@ fn match_daddr_prefix(rule: &mut Msg, addr: [u8; 4], prefix: u8) {
     match_ipv4_addr_prefix(rule, 16, addr, prefix);
 }
 
+/// `meta l4proto => reg 1; cmp eq <proto>`.
+fn match_protocol(rule: &mut Msg, proto: u8) {
+    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 16).end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &[proto]).end().end().end();
+}
+
+/// `iifname "kiri*"`: meta iifname => reg 1 (NFT_META_IIFNAME is 6); cmp eq on
+/// its first bytes only, a prefix match as nft compiles `iifname "kiri*"`.
+fn match_from_bridges(rule: &mut Msg) {
+    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 6).end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
+}
+
+/// `payload <base> header + <offset>, <len> bytes => reg 1; cmp <op> <data>`
+/// (`op` 0 is eq, 1 is neq).
+fn match_payload(rule: &mut Msg, base: u32, offset: u32, len: u32, op: u32, data: &[u8]) {
+    rule.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, base).attr_be32(3, offset).attr_be32(4, len).end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, op).nest(3).attr(1, data).end().end().end();
+}
+
+/// Ends the rule with `accept`.
+fn accept_verdict(rule: &mut Msg) {
+    // immediate verdict: dreg 0 (NFT_REG_VERDICT), NFTA_DATA_VERDICT { code }
+    rule.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 0).nest(2).nest(2).attr_be32(1, libc::NF_ACCEPT as u32).end().end().end().end();
+}
+
 /// `ip daddr <addr>/<prefix> tcp redirect to :<port>`: connections to
 /// `addr/prefix` (any port) go to a local listener, which can read the
 /// original destination and port back via `SO_ORIGINAL_DST`.
@@ -959,14 +985,9 @@ fn redirect_prefix_rule(chain: &str, addr: [u8; 4], prefix: u8, port: u16, from_
     rule.attr_str(1, "kiri").attr_str(2, chain);
     rule.nest(4);
     if from_bridges {
-        // meta iifname => reg 1 (NFT_META_IIFNAME is 6); cmp eq on its first
-        // bytes only, a prefix match as nft compiles `iifname "kiri*"`.
-        rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 6).end().end();
-        rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
+        match_from_bridges(&mut rule);
     }
-    // meta l4proto => reg 1; cmp eq tcp
-    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 16).end().end();
-    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &[libc::IPPROTO_TCP as u8]).end().end().end();
+    match_protocol(&mut rule, libc::IPPROTO_TCP as u8);
     match_daddr_prefix(&mut rule, addr, prefix);
     // immediate reg 1 = port; redir to it
     rule.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 1).nest(2).attr(1, &port.to_be_bytes()).end().end().end();
@@ -982,13 +1003,11 @@ fn accept_prefix_rule(chain: &str, addr: [u8; 4], prefix: u8, from_bridges: bool
     rule.attr_str(1, "kiri").attr_str(2, chain);
     rule.nest(4);
     if from_bridges {
-        rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 6).end().end();
-        rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
+        match_from_bridges(&mut rule);
     }
-    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 16).end().end();
-    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &[libc::IPPROTO_TCP as u8]).end().end().end();
+    match_protocol(&mut rule, libc::IPPROTO_TCP as u8);
     match_daddr_prefix(&mut rule, addr, prefix);
-    rule.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 0).nest(2).nest(2).attr_be32(1, libc::NF_ACCEPT as u32).end().end().end().end();
+    accept_verdict(&mut rule);
     rule.end();
     rule
 }
@@ -1082,17 +1101,81 @@ fn dns_redirect_rule(addr: [u8; 4]) -> Msg {
     let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
     rule.attr_str(1, "kiri").attr_str(2, "prerouting");
     rule.nest(4);
-    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 6).end().end();
-    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
-    // meta l4proto => reg 1; cmp eq udp
-    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 16).end().end();
-    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &[libc::IPPROTO_UDP as u8]).end().end().end();
-    rule.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 16).attr_be32(4, 4).end().end();
-    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &addr).end().end().end();
-    // payload transport header + 2 (dport), 2 bytes => reg 1; cmp eq 53
-    rule.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, 2).attr_be32(3, 2).attr_be32(4, 2).end().end();
-    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &53u16.to_be_bytes()).end().end().end();
+    match_from_bridges(&mut rule);
+    match_protocol(&mut rule, libc::IPPROTO_UDP as u8);
+    match_payload(&mut rule, 1, 16, 4, 0, &addr);
+    // transport header + 2 (dport), 2 bytes; cmp eq 53
+    match_payload(&mut rule, 2, 2, 2, 0, &53u16.to_be_bytes());
     rule.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 1).nest(2).attr(1, &53u16.to_be_bytes()).end().end().end();
+    rule.nest(1).attr_str(1, "redir").nest(2).attr_be32(1, 1).end().end();
+    rule.end();
+    rule
+}
+
+/// The chain UDP for the host address is taken in: a filter chain on
+/// prerouting at mangle priority, which runs before nat's prerouting (-100),
+/// so a datagram the agent takes is neither rewritten by the embedded DNS's
+/// redirect nor by a published port's DNAT.
+const HOST_UDP_CHAIN: &str = "host_udp";
+const MANGLE_PRIORITY: i32 = -150;
+
+/// `udp ip daddr <addr> udp dport != 53`: a datagram for the host's address
+/// but the embedded DNS's. Mangle runs before nat: without the `dport` guard
+/// this would take the DNS queries `dns_redirect_rule` sends to the embedded
+/// DNS.
+fn match_host_udp(rule: &mut Msg, addr: [u8; 4]) {
+    match_protocol(rule, libc::IPPROTO_UDP as u8);
+    match_daddr_prefix(rule, addr, 32);
+    match_payload(rule, 2, 2, 2, 1, &53u16.to_be_bytes());
+}
+
+// uapi/linux/netfilter/nf_tables.h: `meta`'s attributes, and its key.
+const NFTA_META_KEY: u16 = 2;
+const NFTA_META_SREG: u16 = 3;
+/// `nft_meta_keys`: the packet mark.
+const NFT_META_MARK: u32 = 3;
+
+/// `iifname "kiri*" ip daddr <addr> udp dport != 53 tproxy to :<port> meta mark set
+/// <TPROXY_MARK> accept`, in `chain host_udp`: UDP a container sends to the
+/// host address is handed to the agent's transparent listener on `port`
+/// (`relay::listen_host_udp`) with its destination unchanged, and the agent
+/// answers from the host address itself, as the host would. The mark sends
+/// the datagram to `TPROXY_TABLE`'s local route (`install_tproxy_routing`):
+/// a tproxy'd packet still goes through the routing decision, and the host
+/// address is otherwise routed to the uplink.
+fn udp_tproxy_rule(addr: [u8; 4], port: u16) -> Msg {
+    let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
+    rule.attr_str(1, "kiri").attr_str(2, HOST_UDP_CHAIN);
+    rule.nest(4);
+    match_from_bridges(&mut rule);
+    match_host_udp(&mut rule, addr);
+    // The mark first, as `nft` lays the same rule out. immediate reg 1 = mark
+    // (a register's own value, host byte order); meta mark set from reg 1:
+    // NFTA_META_SREG (3) is a write. NFTA_META_DREG would only read the mark
+    // into a register, and the datagram would go unmarked; an attribute other
+    // than these three makes the kernel refuse the expression (EINVAL).
+    rule.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 1).nest(2).attr(1, &TPROXY_MARK.to_ne_bytes()).end().end().end();
+    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(NFTA_META_KEY, NFT_META_MARK).attr_be32(NFTA_META_SREG, 1).end().end();
+    // immediate reg 1 = port (2 bytes, network order); tproxy with that register
+    // as its port and no address register (NFTA_TPROXY_FAMILY, _REG_PORT).
+    rule.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 1).nest(2).attr(1, &port.to_be_bytes()).end().end().end();
+    rule.nest(1).attr_str(1, "tproxy").nest(2).attr_be32(1, libc::NFPROTO_IPV4 as u32).attr_be32(3, 1).end().end();
+    accept_verdict(&mut rule);
+    rule.end();
+    rule
+}
+
+/// `ip daddr <addr> udp dport != 53 redirect to :<port>`, in `chain output`:
+/// the VM's own datagrams (a `--network host` container's) for the host
+/// address go to the same listener; tproxy is not supported in the output
+/// chain, and conntrack keeps the port each was sent to, which the agent
+/// reads back (`redirected_port`).
+fn udp_redirect_rule(chain: &str, addr: [u8; 4], port: u16) -> Msg {
+    let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
+    rule.attr_str(1, "kiri").attr_str(2, chain);
+    rule.nest(4);
+    match_host_udp(&mut rule, addr);
+    rule.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 1).nest(2).attr(1, &port.to_be_bytes()).end().end().end();
     rule.nest(1).attr_str(1, "redir").nest(2).attr_be32(1, 1).end().end();
     rule.end();
     rule
@@ -1511,13 +1594,19 @@ fn localnet_guard_rule(addr: [u8; 4], prefix: u8) -> Msg {
 /// `CAP_NET_ADMIN` adding its own default route) can never hit a prerouting
 /// redirect into `chain input` and bypass `chain forward`.
 fn prerouting_internal_accept(bridge: &str) -> Msg {
-    let full = ifname_full(bridge);
+    internal_accept("prerouting", bridge)
+}
+
+/// `iifname <bridge> accept` at the top of `chain`: a rule of a given chain
+/// does not apply to a container on that `--internal` bridge.
+fn internal_accept(chain: &str, bridge: &str) -> Msg {
     let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
-    rule.attr_str(1, "kiri").attr_str(2, "prerouting");
+    rule.attr_str(1, "kiri").attr_str(2, chain);
     rule.nest(4);
+    // The whole interface name, NUL-padded, not the "kiri" prefix.
     rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 6).end().end();
-    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &full).end().end().end();
-    rule.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 0).nest(2).nest(2).attr_be32(1, libc::NF_ACCEPT as u32).end().end().end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &ifname_full(bridge)).end().end().end();
+    accept_verdict(&mut rule);
     rule.end();
     rule
 }
@@ -2285,6 +2374,171 @@ pub fn remove_nat() -> io::Result<()> {
     nl.request(&mut [begin, add, delete, end])
 }
 
+/// The mark `udp_tproxy_rule` puts on a datagram for the host address, and
+/// the routing table the policy rule for that mark points at: a local `/32`
+/// route for the host address, so the kernel delivers the datagram to the
+/// agent's transparent listener where the routing decision would forward it to
+/// the uplink. Bit 31 is set (`0x8000_4b49`) so it can never collide with a
+/// positive Linux interface index stamped by `table bridge kiri` (`#1413`);
+/// the table id is one no `ip route` has a name for.
+pub const TPROXY_MARK: u32 = 0x8000_4b49;
+pub const TPROXY_TABLE: u32 = 1049;
+const TPROXY_RULE_PREF: u32 = 100;
+
+/// The kernel has no `nft_tproxy`: `tproxy to :port` is refused, and with
+/// it the whole table. Kiri's table is then built without UDP for the host
+/// address (which goes unanswered, as before) while everything else in it
+/// is installed.
+static NO_TPROXY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Notes that the kernel refused `tproxy`, so the table is built without it.
+pub fn disable_tproxy() {
+    NO_TPROXY.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the table takes UDP for the host address: this kernel has tproxy.
+pub fn host_udp_taken() -> bool {
+    !NO_TPROXY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+// uapi/linux/fib_rules.h. libc's FRA_* values are not the kernel's.
+const FRA_PRIORITY: u16 = 6;
+const FRA_FWMARK: u16 = 10;
+const FRA_TABLE: u16 = 15;
+const FRA_FWMASK: u16 = 16;
+const FRA_IP_PROTO: u16 = 22;
+const RTA_TABLE: u16 = 15;
+/// fib_rule_hdr.action: look the destination up in the rule's table.
+const FR_ACT_TO_TBL: u8 = 1;
+
+/// `ip rule add pref 100 ipproto udp fwmark <TPROXY_MARK>/0xffffffff lookup <TPROXY_TABLE>`
+/// and `ip route add local <host_addr>/32 dev lo table <TPROXY_TABLE>`: what
+/// `udp_tproxy_rule` needs next to it, as any tproxy setup does. A datagram
+/// the rule marks still goes through the routing decision, and the host
+/// address is routed to the uplink. Both stay as they are once made (the
+/// rule, there already, answers EEXIST; the route is replaced), so Kiri's
+/// table can be rebuilt freely next to them.
+pub fn install_tproxy_routing(host_addr: [u8; 4]) -> io::Result<()> {
+    let mut nl = Netlink::open(libc::NETLINK_ROUTE)?;
+    match nl.request(&mut [tproxy_rule_msg()]) {
+        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
+        r => r?,
+    }
+    nl.request(&mut [tproxy_route_msg(index_of("lo")?, host_addr)])
+}
+
+/// RT_TABLE_COMPAT (252): the real table ID (> 255) comes in `FRA_TABLE`.
+const RT_TABLE_COMPAT: u8 = 252;
+
+/// `struct fib_rule_hdr` as the VM's kernel reads it: family, dst_len,
+/// src_len, tos, table, res1, res2, action, then 4 bytes of flags.
+fn fib_rule_hdr() -> [u8; 12] {
+    let mut b = [0u8; 12];
+    b[0] = libc::AF_INET as u8;
+    b[4] = RT_TABLE_COMPAT;
+    b[7] = FR_ACT_TO_TBL;
+    b
+}
+
+/// The rule matches UDP datagrams by their whole mark, and sends them to
+/// `TPROXY_TABLE`. `EXCL`: a rule is never replaced here (that makes a second
+/// one), so the caller can tell that it is there.
+fn tproxy_rule_msg() -> Msg {
+    let mut m = Msg::new(libc::RTM_NEWRULE, NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL);
+    m.raw(&fib_rule_hdr());
+    m.attr_u32(FRA_FWMASK, u32::MAX)
+        .attr_u32(FRA_PRIORITY, TPROXY_RULE_PREF)
+        .attr_u32(FRA_FWMARK, TPROXY_MARK)
+        .attr_u32(FRA_TABLE, TPROXY_TABLE)
+        .attr(FRA_IP_PROTO, &[libc::IPPROTO_UDP as u8]);
+    m
+}
+
+/// `local <host_addr>/32 dev lo table <TPROXY_TABLE>`: only marked UDP
+/// datagrams to `host_addr` are routed locally to `HostUdp`'s transparent
+/// socket, never unrelated destinations.
+fn tproxy_route_msg(lo: i32, host_addr: [u8; 4]) -> Msg {
+    let mut m = Msg::new(RTM_NEWROUTE, NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE);
+    let mut rt = [0u8; 12];
+    rt[0] = libc::AF_INET as u8;
+    rt[1] = 32;
+    rt[5] = libc::RTPROT_BOOT;
+    rt[6] = libc::RT_SCOPE_HOST;
+    rt[7] = libc::RTN_LOCAL;
+    m.raw(&rt).attr(RTA_DST, &host_addr).attr_u32(RTA_TABLE, TPROXY_TABLE).attr_u32(RTA_OIF, lo as u32);
+    m
+}
+
+/// Where a datagram was sent before the output chain's `redir` rewrote it:
+/// the original destination of the conntrack entry whose reply tuple is
+/// `rewritten -> client`, what `SO_ORIGINAL_DST` reads a connection back
+/// with. `None` when there is no such entry: a datagram sent straight to
+/// the listener's own port, not through the redirect.
+pub fn redirected_dst(rewritten: ([u8; 4], u16), client: ([u8; 4], u16)) -> io::Result<Option<([u8; 4], u16)>> {
+    let mut nl = Netlink::open(libc::NETLINK_NETFILTER)?;
+    let mut req = redirect_request(rewritten, client);
+    let mut found = None;
+    // The entry, then the acknowledgement that ends `dump`; no such entry is
+    // ENOENT: a datagram sent straight to the listener, not redirected.
+    match nl.dump(&mut req, |entry| found = ct_orig_dst(entry)) {
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(None),
+        r => r.map(|()| found),
+    }
+}
+
+// uapi/linux/netfilter/nfnetlink_conntrack.h: ctnetlink's message types and
+// the attributes of a conntrack entry's tuples. None of it is in libc.
+const IPCTNL_MSG_CT_GET: u16 = 1; // 0 is CT_NEW, which makes an entry
+const CTA_TUPLE_ORIG: u16 = 1;
+const CTA_TUPLE_REPLY: u16 = 2;
+const CTA_TUPLE_IP: u16 = 1;
+const CTA_TUPLE_PROTO: u16 = 2;
+const CTA_IP_V4_SRC: u16 = 1;
+const CTA_IP_V4_DST: u16 = 2;
+const CTA_PROTO_NUM: u16 = 1;
+const CTA_PROTO_SRC_PORT: u16 = 2;
+const CTA_PROTO_DST_PORT: u16 = 3;
+
+/// The conntrack entry whose reply tuple is `rewritten -> client`: asked
+/// for by that tuple, with its acknowledgement (`NLM_F_ACK`, not a dump: a
+/// dump's tuple filter is not one this kernel honours, and answers with every
+/// entry). `IPCTNL_MSG_CT_GET` is 1; 0 would create an entry.
+fn redirect_request(rewritten: ([u8; 4], u16), client: ([u8; 4], u16)) -> Msg {
+    let mut req = Msg::new((libc::NFNL_SUBSYS_CTNETLINK as u16) << 8 | IPCTNL_MSG_CT_GET, NLM_F_ACK);
+    req.raw(&nfgen(libc::NFPROTO_IPV4 as u8, 0));
+    req.nest(CTA_TUPLE_REPLY);
+    req.nest(CTA_TUPLE_IP).attr(CTA_IP_V4_SRC, &rewritten.0).attr(CTA_IP_V4_DST, &client.0).end();
+    req.nest(CTA_TUPLE_PROTO)
+        .attr(CTA_PROTO_NUM, &[libc::IPPROTO_UDP as u8])
+        .attr(CTA_PROTO_SRC_PORT, &rewritten.1.to_be_bytes())
+        .attr(CTA_PROTO_DST_PORT, &client.1.to_be_bytes())
+        .end();
+    req.end();
+    req
+}
+
+/// The value of attribute `ty` among `data`'s, if it is there.
+fn attribute(data: &[u8], ty: u16) -> Option<&[u8]> {
+    attrs(data).find(|(t, _)| *t == ty).map(|(_, d)| d)
+}
+
+/// The original tuple's destination in one entry of `redirected_dst`'s dump
+/// (nfgenmsg, then the entry's attributes).
+fn ct_orig_dst(entry: &[u8]) -> Option<([u8; 4], u16)> {
+    for (ty, tuple) in attrs(&entry[4..]) {
+        if ty != CTA_TUPLE_ORIG {
+            continue;
+        }
+        let ip = attribute(tuple, CTA_TUPLE_IP).and_then(|d| attribute(d, CTA_IP_V4_DST)).and_then(|d| <[u8; 4]>::try_from(d).ok());
+        let port = attribute(tuple, CTA_TUPLE_PROTO).and_then(|d| attribute(d, CTA_PROTO_DST_PORT)).and_then(|d| <[u8; 2]>::try_from(d).ok());
+        return match (ip, port) {
+            (Some(ip), Some(port)) => Some((ip, u16::from_be_bytes(port))),
+            _ => None,
+        };
+    }
+    None
+}
+
 /// Kiri's NAT table:
 ///
 /// ```text
@@ -2292,14 +2546,15 @@ pub fn remove_nat() -> io::Result<()> {
 ///   chain postrouting { type nat hook postrouting priority 100; oif <uplink> masquerade }
 ///   chain prerouting  { type nat hook prerouting priority -100; ip daddr <host> tcp redirect to :<port> }
 ///   chain output      { type nat hook output priority -100;     ip daddr <host> tcp redirect to :<port> }
+///   chain host_udp    { type filter hook prerouting priority -150; … udp dport != 53 tproxy to :<port> }   (in the VM)
 ///   chain forward     { … }   (see `forward_filter`)
 ///   chain input       { … }   (see `localnet_guard`)
 /// }
 /// ```
 ///
 /// Everything leaving through the uplink is source-NATed to the VM's
-/// address; connections to the reserved host address go to the agent, which
-/// relays them to the Mac.
+/// address; connections, and in the VM datagrams too, to the reserved host
+/// address go to the agent, which relays them to the Mac.
 ///
 /// Built by `net::install_nat`. In the VM (`redirect`), `dnat` are published ports the
 /// Mac reaches over the NAT network, so they match only connections from
@@ -2432,6 +2687,8 @@ pub fn install_nat_full(
     nl.request(&mut msgs)
 }
 
+/// The table as this kernel makes it: with UDP for the host address when
+/// the kernel has `tproxy` (`NO_TPROXY`).
 #[allow(clippy::too_many_arguments)]
 fn build_nat_batch(
     uplink_index: i32,
@@ -2449,6 +2706,48 @@ fn build_nat_batch(
     wsl_host: Option<[u8; 4]>,
     bridge_subnets: &[([u8; 4], u8)],
     allow_prerouting_dnat: bool,
+) -> Vec<Msg> {
+    let host_udp = host_udp_taken();
+    build_nat_batch_with(
+        uplink_index,
+        host_addr,
+        host_port,
+        redirect,
+        dnat,
+        gateway,
+        bridges,
+        internal,
+        local,
+        egress_port,
+        egress_routes,
+        egress_skip,
+        wsl_host,
+        bridge_subnets,
+        allow_prerouting_dnat,
+        host_udp,
+    )
+}
+
+/// `build_nat_batch`, with `host_udp` saying whether UDP for the host address
+/// is taken at all.
+#[allow(clippy::too_many_arguments)]
+fn build_nat_batch_with(
+    uplink_index: i32,
+    host_addr: [u8; 4],
+    host_port: u16,
+    redirect: bool,
+    dnat: &[Dnat],
+    gateway: [u8; 4],
+    bridges: &[String],
+    internal: &[InternalBridge],
+    local: Option<&[[u8; 4]]>,
+    egress_port: u16,
+    egress_routes: &[EgressRule],
+    egress_skip: &[([u8; 4], u8)],
+    wsl_host: Option<[u8; 4]>,
+    bridge_subnets: &[([u8; 4], u8)],
+    allow_prerouting_dnat: bool,
+    host_udp: bool,
 ) -> Vec<Msg> {
     // The table is replaced, not appended to (on a Linux host it outlives
     // the agent and changes with every published port), in one batch:
@@ -2547,6 +2846,17 @@ fn build_nat_batch(
     let pre = nat_chain("prerouting", 0, -100); // NF_INET_PRE_ROUTING
     let out = nat_chain("output", 3, -100); // NF_INET_LOCAL_OUT
     msgs.extend([pre, out]);
+    if host_udp {
+        // UDP for the host address, as the TCP redirect next to it: taken
+        // from the bridges in mangle prerouting, and from the VM itself by
+        // the output chain, then answered from the host address itself.
+        msgs.push(filter_chain(HOST_UDP_CHAIN, libc::NF_INET_PRE_ROUTING as u32, MANGLE_PRIORITY));
+        for ib in internal {
+            msgs.push(internal_accept(HOST_UDP_CHAIN, &ib.name));
+        }
+        msgs.push(udp_tproxy_rule(host_addr, host_port));
+        msgs.push(udp_redirect_rule("output", host_addr, host_port));
+    }
     for ib in internal {
         msgs.push(prerouting_internal_accept(&ib.name));
     }
@@ -2692,6 +3002,7 @@ fn loopback_published_rule_in(family: u8, daddr_offset: u32, loopback: &[u8], po
     rule
 }
 
+/// What the kernel answers to conntrack requests in this namespace.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2791,6 +3102,9 @@ mod tests {
             assert_eq!(bridge_mac(b)[0] & 0x03, 0x02);
         }
     }
+
+    /// `meta`'s load register: a read, which the mark of `udp_tproxy_rule` must not use.
+    const NFTA_META_DREG: u16 = 1;
 
     /// A rule's expressions: (name, its NFTA_EXPR_DATA attributes).
     fn exprs(m: &Msg) -> Vec<(String, Vec<(u16, &[u8])>)> {
@@ -3005,6 +3319,150 @@ mod tests {
             assert_eq!(be32(get(&e[6].1, 2)), 0, "== 0");
             assert_eq!(verdict(&r), libc::NF_DROP as u32);
         }
+    }
+
+    /// UDP for the host address: a tproxy rule in its own chain on prerouting
+    /// at mangle priority (before nat's) takes datagrams from Kiri's bridges
+    /// to the host address on any port but DNS's, marks them for the local
+    /// route, and accepts; the output redirect takes the VM's own, as the
+    /// TCP redirect does.
+    #[test]
+    fn udp_rules_take_the_host_address_but_dns() {
+        let host = [198, 19, 248, 254];
+        let r = udp_tproxy_rule(host, 1026);
+        assert_eq!(r.buf[16], libc::NFPROTO_IPV4 as u8);
+        let top = attrs(&r.buf[20..]);
+        assert_eq!(get(&top, 1), b"kiri\0");
+        assert_eq!(get(&top, 2), b"host_udp\0");
+        assert_eq!(names(&r), ["meta", "cmp", "meta", "cmp", "payload", "cmp", "payload", "cmp", "immediate", "meta", "immediate", "tproxy", "immediate"]);
+        let e = exprs(&r);
+        // iifname "kiri*", udp, the host address, dport != 53
+        assert_eq!(be32(get(&e[0].1, 2)), 6, "meta iifname");
+        assert_eq!(get(&attrs(get(&e[1].1, 3)), 1), BRIDGE_PREFIX);
+        assert_eq!(get(&attrs(get(&e[3].1, 3)), 1), &[libc::IPPROTO_UDP as u8]);
+        assert_eq!(get(&attrs(get(&e[5].1, 3)), 1), &host);
+        assert_eq!(be32(get(&e[7].1, 2)), 1, "cmp neq");
+        assert_eq!(get(&attrs(get(&e[7].1, 3)), 1), &53u16.to_be_bytes());
+        // the mark for the local route: `meta mark set reg 1`, a store into the mark, no load register
+        assert_eq!(get(&attrs(get(&e[8].1, 2)), 1), &TPROXY_MARK.to_ne_bytes());
+        assert_eq!(be32(get(&e[9].1, NFTA_META_KEY)), NFT_META_MARK);
+        assert_eq!(be32(get(&e[9].1, NFTA_META_SREG)), 1, "the register written to the mark");
+        assert!(e[9].1.iter().all(|(t, _)| *t != NFTA_META_DREG), "a read of the mark would leave the datagram unmarked");
+        // tproxy with the listener's port
+        assert_eq!(get(&attrs(get(&e[10].1, 2)), 1), &1026u16.to_be_bytes());
+        assert_eq!(be32(get(&e[11].1, 1)), libc::NFPROTO_IPV4 as u32);
+        assert_eq!(be32(get(&e[11].1, 3)), 1, "the port register, no address register");
+        assert_eq!(verdict(&r), libc::NF_ACCEPT as u32);
+
+        let o = udp_redirect_rule("output", host, 1026);
+        assert_eq!(get(&attrs(&o.buf[20..]), 2), b"output\0");
+        assert_eq!(names(&o), ["meta", "cmp", "payload", "cmp", "payload", "cmp", "immediate", "redir"]);
+        let e = exprs(&o);
+        assert_eq!(get(&attrs(get(&e[1].1, 3)), 1), &[libc::IPPROTO_UDP as u8]);
+        assert_eq!(get(&attrs(get(&e[5].1, 3)), 1), &53u16.to_be_bytes());
+        assert_eq!(be32(get(&e[5].1, 2)), 1, "cmp neq");
+        assert_eq!(get(&attrs(get(&e[6].1, 2)), 1), &1026u16.to_be_bytes());
+    }
+
+    /// In the VM's table, the chain of the tproxy rule comes before nat's
+    /// chains, with an `--internal` bridge exempted at its head as in
+    /// `prerouting`; without `tproxy` in the kernel, or on a Linux host,
+    /// nothing of UDP for the host address is in the table.
+    #[test]
+    fn the_vm_table_takes_udp_for_the_host_address_ahead_of_nat() {
+        let internal = [InternalBridge { name: "kiri1".into(), gw4: None, gw6: None }];
+        for (redirect, host_udp) in [(true, true), (true, false), (false, true)] {
+            let batch = build_nat_batch_with(0, [198, 19, 248, 254], 1026, redirect, &[], [0; 4], &["kiri0".to_owned()], &internal, None, 0, &[], &[], None, &[], true, host_udp);
+            let msg_ty = |m: &Msg| u16::from_ne_bytes([m.buf[4], m.buf[5]]);
+            // A chain names itself, a rule names its chain.
+            let chain_of = |m: &Msg| attrs(&m.buf[20..]).into_iter().find(|(t, _)| *t == 2 || *t == 3).map(|(_, d)| nl_str(d));
+            let newchain = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWCHAIN;
+            let newrule = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWRULE;
+            let chain = batch.iter().find(|m| msg_ty(m) == newchain && chain_of(m).as_deref() == Some("host_udp"));
+            let rules: Vec<&Msg> = batch.iter().filter(|m| msg_ty(m) == newrule && chain_of(m).as_deref() == Some("host_udp")).collect();
+            let tproxied = batch.iter().any(|m| msg_ty(m) == newrule && names(m).contains(&"tproxy".to_owned()));
+            assert_eq!(redirect && host_udp, chain.is_some(), "redirect={redirect} host_udp={host_udp}");
+            assert_eq!(chain.is_some(), tproxied);
+            if let Some(chain) = chain {
+                let hook = attrs(get(&attrs(&chain.buf[20..]), 4));
+                assert_eq!(be32(get(&hook, 1)), libc::NF_INET_PRE_ROUTING as u32);
+                assert_eq!(be32(get(&hook, 2)) as i32, MANGLE_PRIORITY, "before nat's prerouting at -100");
+                assert_eq!(get(&attrs(&chain.buf[20..]), 7), b"filter\0");
+                assert_eq!(names(rules[0]), ["meta", "cmp", "immediate"], "the internal bridge is exempted first");
+                assert_eq!(get(&attrs(get(&exprs(rules[0])[1].1, 3)), 1), &ifname_full("kiri1"));
+                assert_eq!(names(rules[1]), ["meta", "cmp", "meta", "cmp", "payload", "cmp", "payload", "cmp", "immediate", "meta", "immediate", "tproxy", "immediate"]);
+                assert!(batch.iter().any(|m| msg_ty(m) == newrule && chain_of(m).as_deref() == Some("output") && names(m) == ["meta", "cmp", "payload", "cmp", "payload", "cmp", "immediate", "redir"]));
+            }
+        }
+    }
+
+    /// The policy rule matches UDP datagrams by their whole mark and sends
+    /// them to `TPROXY_TABLE`; the route of that table is `local <host>/32` on
+    /// `lo`, so unrelated destinations and non-UDP traffic are never steered.
+    #[test]
+    fn tproxy_routing_is_a_mark_rule_and_a_local_route() {
+        assert_ne!(TPROXY_MARK & 0x8000_0000, 0, "high bit avoids colliding with positive Linux ifindex marks");
+        let r = tproxy_rule_msg();
+        assert_eq!(u16::from_ne_bytes([r.buf[4], r.buf[5]]), libc::RTM_NEWRULE);
+        assert_eq!(u16::from_ne_bytes([r.buf[6], r.buf[7]]) & (NLM_F_CREATE | NLM_F_EXCL), NLM_F_CREATE | NLM_F_EXCL, "EXCL: EEXIST tells that the rule is there; a replaced rule becomes a second one");
+        let hdr = &r.buf[16..28];
+        assert_eq!(hdr[0], libc::AF_INET as u8);
+        assert_eq!(hdr[4], RT_TABLE_COMPAT);
+        assert_eq!(hdr[7], FR_ACT_TO_TBL);
+        let a = attrs(&r.buf[28..]);
+        assert_eq!(get(&a, FRA_PRIORITY), &TPROXY_RULE_PREF.to_ne_bytes());
+        assert_eq!(get(&a, FRA_FWMARK), &TPROXY_MARK.to_ne_bytes());
+        assert_eq!(get(&a, FRA_TABLE), &TPROXY_TABLE.to_ne_bytes());
+        assert_eq!(get(&a, FRA_FWMASK), &u32::MAX.to_ne_bytes());
+        assert_eq!(FRA_FWMASK, 16, "uapi FRA_FWMASK is 16 (14 is FRA_SUPPRESS_PREFIXLEN)");
+        assert_eq!(FRA_IP_PROTO, 22, "uapi FRA_IP_PROTO is 22 (23 is FRA_SPORT_RANGE)");
+        assert_eq!(get(&a, FRA_IP_PROTO), &[libc::IPPROTO_UDP as u8]);
+
+        let host = [198, 19, 248, 254];
+        let m = tproxy_route_msg(7, host);
+        assert_eq!(u16::from_ne_bytes([m.buf[4], m.buf[5]]), RTM_NEWROUTE);
+        // family, /32 host route, host scope, local
+        assert_eq!((m.buf[16], m.buf[17], m.buf[22], m.buf[23]), (libc::AF_INET as u8, 32, libc::RT_SCOPE_HOST, libc::RTN_LOCAL));
+        let a = attrs(&m.buf[28..]);
+        assert_eq!(get(&a, RTA_DST), &host);
+        assert_eq!(get(&a, RTA_TABLE), &TPROXY_TABLE.to_ne_bytes());
+        assert_eq!(get(&a, RTA_OIF), &7u32.to_ne_bytes());
+    }
+
+    /// One conntrack entry is asked for by its reply tuple, and its
+    /// original destination is read from the kernel's answer.
+    #[test]
+    fn a_redirected_datagram_is_looked_up_by_its_reply_tuple() {
+        let rewritten = ([127, 0, 0, 1], 1026);
+        let client = ([172, 18, 0, 2], 40000);
+        let req = redirect_request(rewritten, client);
+        assert_eq!(u16::from_ne_bytes([req.buf[4], req.buf[5]]), (libc::NFNL_SUBSYS_CTNETLINK as u16) << 8 | IPCTNL_MSG_CT_GET);
+        // Msg::new adds NLM_F_REQUEST to any flag set.
+        // An exact lookup with its acknowledgement: a dump's tuple filter is not honoured, so a dump answers with every entry.
+        assert_eq!((req.buf[16], u16::from_ne_bytes([req.buf[6], req.buf[7]])), (libc::NFPROTO_IPV4 as u8, NLM_F_ACK | NLM_F_REQUEST));
+        assert_eq!(u16::from_ne_bytes([req.buf[6], req.buf[7]]) & NLM_F_DUMP, 0);
+        let list = |d: &[u8]| attrs(d).into_iter().map(|(t, v)| (t, v.to_vec())).collect::<Vec<_>>();
+        let tuple = get(&attrs(&req.buf[20..]), CTA_TUPLE_REPLY);
+        assert_eq!(list(attribute(&tuple, CTA_TUPLE_IP).unwrap()), vec![(CTA_IP_V4_SRC, rewritten.0.to_vec()), (CTA_IP_V4_DST, client.0.to_vec())]);
+        assert_eq!(list(attribute(&tuple, CTA_TUPLE_PROTO).unwrap()), vec![(CTA_PROTO_NUM, vec![libc::IPPROTO_UDP as u8]), (CTA_PROTO_SRC_PORT, 1026u16.to_be_bytes().to_vec()), (CTA_PROTO_DST_PORT, 40000u16.to_be_bytes().to_vec())]);
+
+        let entry = |orig: Option<([u8; 4], u16)>| {
+            let mut m = Msg::new(0, 0);
+            m.raw(&nfgen(libc::NFPROTO_IPV4 as u8, 0));
+            if let Some((ip, port)) = orig {
+                m.nest(CTA_TUPLE_ORIG);
+                m.nest(CTA_TUPLE_IP).attr(CTA_IP_V4_DST, &ip).end();
+                m.nest(CTA_TUPLE_PROTO).attr(CTA_PROTO_DST_PORT, &port.to_be_bytes()).end();
+                m.end();
+            }
+            // an entry carries more than its tuples (its status among them)
+            m.attr_u32(3, 0);
+            // As `Netlink::dump` hands it over: after the netlink header.
+            m.buf[16..].to_vec()
+        };
+        assert_eq!(ct_orig_dst(&entry(Some(([198, 19, 248, 254], 2521)))), Some(([198, 19, 248, 254], 2521)));
+        assert_eq!(ct_orig_dst(&entry(Some(([127, 0, 0, 1], 53)))), Some(([127, 0, 0, 1], 53)));
+        assert_eq!(ct_orig_dst(&entry(None)), None, "no original tuple: not a redirected datagram");
     }
 
     #[test]
@@ -3749,7 +4207,11 @@ mod tests {
         // Both wildcard and loopback-only get IPv4 and IPv6 output loopback redirects.
         let out_ports: Vec<u16> = rules
             .iter()
-            .filter(|r| chain_of(r) == "output" && names(r) == ["meta", "cmp", "payload", "cmp", "payload", "cmp", "immediate", "redir"])
+            .filter(|r| {
+                chain_of(r) == "output"
+                    && names(r) == ["meta", "cmp", "payload", "cmp", "payload", "cmp", "immediate", "redir"]
+                    && get(&attrs(get(&exprs(r)[3].1, 3)), 1) == [127, 0, 0, 1]
+            })
             .map(|r| u16::from_be_bytes(get(&attrs(get(&exprs(r)[5].1, 3)), 1).try_into().unwrap()))
             .collect();
         assert_eq!(out_ports, vec![18080, 18081]);
@@ -3792,7 +4254,12 @@ mod tests {
         assert_eq!(col_pre.len(), 2, "ports 1026 and 1038 both get prerouting bridge DNAT");
         let col_out: Vec<u16> = bcol
             .iter()
-            .filter(|m| msg_ty(m) == newrule && chain_of(m) == "output" && names(m) == ["meta", "cmp", "payload", "cmp", "payload", "cmp", "immediate", "redir"])
+            .filter(|m| {
+                msg_ty(m) == newrule
+                    && chain_of(m) == "output"
+                    && names(m) == ["meta", "cmp", "payload", "cmp", "payload", "cmp", "immediate", "redir"]
+                    && get(&attrs(get(&exprs(m)[3].1, 3)), 1) == [127, 0, 0, 1]
+            })
             .map(|r| u16::from_be_bytes(get(&attrs(get(&exprs(r)[5].1, 3)), 1).try_into().unwrap()))
             .collect();
         assert_eq!(col_out, vec![1038], "output loopback skips host_port 1026 but keeps 1038");

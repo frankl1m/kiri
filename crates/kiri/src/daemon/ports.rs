@@ -2307,6 +2307,17 @@ fn host_bound_fd(
 ) -> io::Result<()> {
     let mut header = [0u8; 6];
     read_exact_timeout(guest_fd, &mut header, EGRESS_CONNECT)?;
+    let port = host_bound_port(header, router, loopback_on, kiris_own)?;
+    // Refused or unreachable: dropping closes the container's connection,
+    // which is what it would see from a real host too.
+    let target = dial_loopback(port)?;
+    relayed_tcp(&target)?;
+    relay_guest_target(guest_fd, target.as_raw_fd())
+}
+
+/// The port of the Mac's loopback that a host-bound session (TCP or UDP)
+/// asks for with its `ip[4] port[2]` header, if it is relayed at all.
+fn host_bound_port(header: [u8; 6], router: impl Fn(u16) -> bool, loopback_on: bool, kiris_own: impl Fn(u16) -> bool) -> io::Result<u16> {
     let ip = std::net::Ipv4Addr::new(header[0], header[1], header[2], header[3]);
     let port = u16::from_be_bytes([header[4], header[5]]);
     if !host_bound_allowed(ip, port, router) {
@@ -2320,11 +2331,253 @@ fn host_bound_fd(
         }
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "host loopback is off"));
     }
-    // Refused or unreachable: dropping closes the container's connection,
-    // which is what it would see from a real host too.
-    let target = dial_loopback(port)?;
-    relayed_tcp(&target)?;
-    relay_guest_target(guest_fd, target.as_raw_fd())
+    Ok(port)
+}
+
+/// vsock port the guest dials for each host-bound UDP session, one per
+/// client address (see [`serve_host_udp`]).
+pub const HOST_UDP_PORT: u32 = kiri_proto::HOST_UDP_PORT;
+/// The largest datagram an IPv4 socket takes.
+const MAX_HOST_DATAGRAM: usize = 65_507;
+/// Framed replies waiting for the guest, or datagrams waiting for the
+/// service, past which the relay stops reading that side.
+const HOST_UDP_BACKLOG: usize = 256 * 1024;
+
+/// One host-bound UDP session from a container: the guest sends the same
+/// `ip[4] port[2]` header as for a connection, then datagrams framed
+/// `u16 len | bytes` both ways, one stream per client address. Replies go
+/// back on that stream, so the client hears from the address it dialled.
+/// A session quiet for as long as one on a published port ends here: the
+/// stream's end closes the guest's side.
+pub fn serve_host_udp(stream: kiri_vmm::VsockStream) {
+    let Some(permit) = tcp_permit(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)) else {
+        shutdown_fd(stream.fd.as_raw_fd(), libc::SHUT_RDWR);
+        drop(stream);
+        return;
+    };
+    spawn_relay("kiri-host-udp", move || {
+        let _permit = permit;
+        let _ = host_udp(stream);
+    });
+}
+
+fn host_udp(stream: kiri_vmm::VsockStream) -> io::Result<()> {
+    // The build mirror is TCP-only; UDP never bypasses KIRI_HOST_LOOPBACK=off.
+    let res = host_udp_fd(stream.fd.as_raw_fd(), super::domains::routes, host_loopback(), |_| false, loopback_udp);
+    shutdown_fd(stream.fd.as_raw_fd(), libc::SHUT_RDWR);
+    drop(stream);
+    res
+}
+
+fn host_udp_fd(
+    guest_fd: std::os::fd::RawFd,
+    router: impl Fn(u16) -> bool,
+    loopback_on: bool,
+    kiris_own: impl Fn(u16) -> bool,
+    mut dial: impl FnMut(u16, bool) -> io::Result<std::net::UdpSocket>,
+) -> io::Result<()> {
+    let mut header = [0u8; 6];
+    read_exact_timeout(guest_fd, &mut header, EGRESS_CONNECT)?;
+    let port = host_bound_port(header, router, loopback_on, kiris_own)?;
+    if port == HOST_BOUND_PORT as u16 || port == HOST_UDP_PORT as u16 {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "reserved relay port"));
+    }
+    let mut udp = dial(port, false)?;
+    udp.set_nonblocking(true)?;
+    relay_host_udp(guest_fd, &mut udp, port, udp_idle_timeout(port, port), &mut dial)
+}
+
+/// A socket to talk to the Mac's loopback at `port`: IPv4, or `::1` for a
+/// server on IPv6 only (#258).
+fn loopback_udp(port: u16, v6: bool) -> io::Result<std::net::UdpSocket> {
+    let (local, service) = if v6 {
+        (std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)), std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)))
+    } else {
+        (std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)), std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)))
+    };
+    connected_udp(local, service)
+}
+
+/// A UDP socket bound to `local` and connected to `service`: it sends there
+/// and takes replies from there only.
+fn connected_udp(local: std::net::SocketAddr, service: std::net::SocketAddr) -> io::Result<std::net::UdpSocket> {
+    let s = std::net::UdpSocket::bind(local)?;
+    s.connect(service)?;
+    Ok(s)
+}
+
+/// Nothing listens at the address of a connected UDP socket: a later ICMP
+/// port unreachable, read back as an error of the socket.
+fn port_unreachable(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::ConnectionRefused
+}
+
+/// The socket's buffers are full; the datagram goes out when it is writable.
+fn send_later(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(libc::ENOBUFS)
+}
+
+/// Moves a session that was refused on 127.0.0.1 to `::1` (a server on IPv6
+/// only, #258), once. UDP has no connect to fail, so this is learned from
+/// the datagram before the switch: that one is lost.
+fn to_ipv6(
+    udp: &mut std::net::UdpSocket,
+    v6: &mut bool,
+    port: u16,
+    dial: &mut impl FnMut(u16, bool) -> io::Result<std::net::UdpSocket>,
+) -> io::Result<bool> {
+    if *v6 {
+        return Ok(false);
+    }
+    let next = dial(port, true)?;
+    next.set_nonblocking(true)?;
+    *udp = next;
+    *v6 = true;
+    Ok(true)
+}
+
+/// The session: datagrams from the guest stream to the loopback service,
+/// replies back, until the guest ends the stream or nothing has moved for
+/// `idle`, as long as a published port's session waits.
+fn relay_host_udp(
+    guest_fd: std::os::fd::RawFd,
+    udp: &mut std::net::UdpSocket,
+    port: u16,
+    idle: Duration,
+    dial: &mut impl FnMut(u16, bool) -> io::Result<std::net::UdpSocket>,
+) -> io::Result<()> {
+    set_nonblocking_cloexec(guest_fd)?;
+    let poll_ms = (idle.as_millis() / 2).clamp(100, 5_000) as libc::c_int;
+    let mut last = Instant::now();
+    let mut from_guest: Vec<u8> = Vec::with_capacity(2 + MAX_HOST_DATAGRAM);
+    let mut waiting: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
+    let mut waiting_bytes: usize = 0;
+    let mut to_guest: Vec<u8> = Vec::new();
+    let mut buf = vec![0u8; MAX_HOST_DATAGRAM];
+    let mut v6 = false;
+    loop {
+        let can_queue_more = waiting.len() < 64 && waiting_bytes < HOST_UDP_BACKLOG;
+        let can_queue_buffered = can_queue_more
+            && from_guest.len() >= 2
+            && {
+                let len = u16::from_be_bytes([from_guest[0], from_guest[1]]) as usize;
+                len > MAX_HOST_DATAGRAM
+                    || (from_guest.len() >= 2 + len && (waiting.is_empty() || waiting_bytes + len <= HOST_UDP_BACKLOG))
+            };
+        let can_read_guest = can_queue_more && from_guest.len() < HOST_UDP_BACKLOG;
+        let can_read_udp = to_guest.len() + 2 + MAX_HOST_DATAGRAM <= HOST_UDP_BACKLOG;
+        let mut fds = [
+            libc::pollfd {
+                fd: guest_fd,
+                events: (if can_read_guest { libc::POLLIN } else { 0 }) | if to_guest.is_empty() { 0 } else { libc::POLLOUT },
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: udp.as_raw_fd(),
+                events: (if can_read_udp { libc::POLLIN } else { 0 }) | if waiting.is_empty() { 0 } else { libc::POLLOUT },
+                revents: 0,
+            },
+        ];
+        let timeout = if can_queue_buffered { 0 } else { poll_ms };
+        // SAFETY: polling two descriptors we own; waking now and then to reap.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) } < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+            continue;
+        }
+        if last.elapsed() >= idle {
+            return Ok(()); // the client went away: closing the stream ends its guest session
+        }
+        let mut moved = false;
+        if !v6 && udp.take_error()?.is_some_and(|e| port_unreachable(&e)) {
+            to_ipv6(udp, &mut v6, port, dial)?;
+            fds[1].revents = 0;
+        }
+        // The service's replies, framed for the guest (strictly bounded by HOST_UDP_BACKLOG).
+        while to_guest.len() + 2 + MAX_HOST_DATAGRAM <= HOST_UDP_BACKLOG && fds[1].revents & libc::POLLIN != 0 {
+            match udp.recv(&mut buf) {
+                Ok(n) => {
+                    to_guest.extend_from_slice(&(n as u16).to_be_bytes());
+                    to_guest.extend_from_slice(&buf[..n]);
+                    moved = true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if port_unreachable(&e) => {
+                    let _ = to_ipv6(udp, &mut v6, port, dial)?;
+                    break;
+                }
+                // An ICMP the socket reports as another error: nothing to pass on.
+                Err(_) => break,
+            }
+        }
+        if !to_guest.is_empty() && fds[0].revents & libc::POLLOUT != 0 {
+            // SAFETY: writing from a buffer we own to a descriptor we own.
+            match unsafe { libc::write(guest_fd, to_guest.as_ptr().cast(), to_guest.len()) } {
+                n if n > 0 => {
+                    to_guest.drain(..n as usize);
+                }
+                -1 if send_later(&io::Error::last_os_error()) || io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
+                _ => return Err(io::Error::last_os_error()),
+            }
+        }
+        // The client's datagrams: each frame is one, bounded in both count and bytes.
+        if fds[0].revents & libc::POLLIN != 0 && can_read_guest {
+            // SAFETY: reading into a buffer we own.
+            let n = unsafe { libc::read(guest_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            match n {
+                0 => return Ok(()), // the guest ended the session
+                -1 => {
+                    let e = io::Error::last_os_error();
+                    if e.kind() != io::ErrorKind::WouldBlock && e.kind() != io::ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                }
+                n => from_guest.extend_from_slice(&buf[..n as usize]),
+            }
+        }
+        while waiting.len() < 64 && waiting_bytes < HOST_UDP_BACKLOG && from_guest.len() >= 2 {
+            let len = u16::from_be_bytes([from_guest[0], from_guest[1]]) as usize;
+            if len > MAX_HOST_DATAGRAM {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "datagram frame exceeds IPv4 UDP limit"));
+            }
+            if waiting_bytes + len > HOST_UDP_BACKLOG && !waiting.is_empty() {
+                break;
+            }
+            if from_guest.len() < 2 + len {
+                break;
+            }
+            waiting_bytes += len;
+            waiting.push_back(from_guest[2..2 + len].to_vec());
+            from_guest.drain(..2 + len);
+        }
+        while let Some(d) = waiting.front() {
+            match udp.send(d) {
+                Ok(_) => {
+                    waiting_bytes -= d.len();
+                    waiting.pop_front();
+                    moved = true;
+                }
+                Err(e) if send_later(&e) => break,
+                Err(e) if port_unreachable(&e) => {
+                    if !to_ipv6(udp, &mut v6, port, dial)? {
+                        // Already on IPv6 and still refused: drop this datagram as UDP may.
+                        waiting_bytes -= d.len();
+                        waiting.pop_front();
+                    }
+                }
+                // Too long for the socket, or a socket error past saving: dropped, as UDP may.
+                Err(_) => {
+                    waiting_bytes -= d.len();
+                    waiting.pop_front();
+                }
+            }
+        }
+        if moved {
+            last = Instant::now();
+        }
+    }
 }
 
 /// The Mac's loopback at `port`: IPv4, then IPv6 for a server on `::1` only (#258).
@@ -2367,11 +2620,12 @@ fn loopback_relayed(on: bool, port: u16, kiris_own: impl Fn(u16) -> bool) -> boo
     on || kiris_own(port)
 }
 
-/// The guest's relay only ever asks for the Mac's loopback; anything else is
-/// a guest process speaking the protocol itself. A router's port is refused
-/// too: it serves this Mac, and would take a container to any container.
+/// The guest's relay only ever asks for the Mac's loopback on a non-zero port;
+/// anything else is a guest process speaking the protocol itself. A router's
+/// port is refused too: it serves this Mac, and would take a container to any
+/// container.
 fn host_bound_allowed(ip: std::net::Ipv4Addr, port: u16, router: impl Fn(u16) -> bool) -> bool {
-    ip == std::net::Ipv4Addr::LOCALHOST && !router(port)
+    ip == std::net::Ipv4Addr::LOCALHOST && port != 0 && !router(port)
 }
 
 /// How long an outbound host-dialed TCP connection waits to connect.
@@ -5145,9 +5399,10 @@ pub fn listening<S: AsRef<str>>(lines: &[S], host_network: bool) -> (Vec<u16>, V
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_PEER_SESSIONS, MAX_REMOTE_SESSIONS, MAX_TCP_SESSIONS, NAT_PORTS, REMOTE_SESSIONS, TCP_SESSIONS, Throttled, WARN_EVERY, dial_loopback, expected_relay_error, host_bound_allowed, host_loopback_from, kernel_forwards, kernel_host_ip, listening, loopback_relayed, nat_port, relays_too, tcp_permit, vm_relay_refused};
+    use super::{MAX_PEER_SESSIONS, MAX_REMOTE_SESSIONS, MAX_TCP_SESSIONS, NAT_PORTS, REMOTE_SESSIONS, TCP_SESSIONS, Throttled, WARN_EVERY, connected_udp, dial_loopback, expected_relay_error, host_bound_allowed, host_loopback_from, kernel_forwards, kernel_host_ip, listening, loopback_relayed, nat_port, relays_too, tcp_permit, vm_relay_refused};
     use std::io;
     use std::net::IpAddr;
+    use std::os::fd::AsRawFd;
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -5200,6 +5455,176 @@ mod tests {
         assert!(!loopback_relayed(false, 5432, mirror), "off: a Mac service is refused");
         assert!(loopback_relayed(false, 5050, mirror), "off: Kiri's own mirror still answers builds");
         assert!(!loopback_relayed(false, 5050, |_| false), "off, with no mirror: nothing");
+    }
+
+    /// A pair standing in for the guest's stream: the relay's side and the test's.
+    fn host_udp_guest() -> (std::os::fd::OwnedFd, std::os::unix::net::UnixStream) {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) }, 0);
+        // SAFETY: socketpair succeeded, so both descriptors are fresh and ours.
+        unsafe { (std::os::fd::OwnedFd::from_raw_fd(fds[0]), std::os::unix::net::UnixStream::from_raw_fd(fds[1])) }
+    }
+
+    fn frame(d: &[u8]) -> Vec<u8> {
+        let mut f = (d.len() as u16).to_be_bytes().to_vec();
+        f.extend_from_slice(d);
+        f
+    }
+
+    /// A UDP service on `bind`, echoing what it gets (at most `count`
+    /// datagrams, for up to 5 s each).
+    fn udp_echo(bind: &str, count: usize) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        let s = std::net::UdpSocket::bind(bind).unwrap();
+        let addr = s.local_addr().unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let t = std::thread::spawn(move || {
+            let mut b = [0u8; 1000];
+            for _ in 0..count {
+                let (n, from) = s.recv_from(&mut b).unwrap();
+                s.send_to(&b[..n], from).unwrap();
+            }
+        });
+        (addr, t)
+    }
+
+    /// A host-bound UDP session is the TCP header and its checks, then
+    /// datagrams framed both ways, until the guest ends the stream.
+    #[test]
+    fn host_udp_relays_framed_datagrams_to_the_loopback() {
+        use std::io::{Read, Write};
+        let (service, server) = udp_echo("127.0.0.1:0", 2);
+        let port = service.port();
+        let (guest, mut peer) = host_udp_guest();
+        let relay = std::thread::spawn(move || {
+            super::host_udp_fd(guest.as_raw_fd(), |_| false, true, |_| false, |p, v6| {
+                assert_eq!(p, port);
+                assert!(!v6, "a server on 127.0.0.1 needs no ::1");
+                connected_udp("127.0.0.1:0".parse().unwrap(), service)
+            })
+        });
+        let mut hello = vec![127, 0, 0, 1, 0, 0];
+        hello[4..].copy_from_slice(&port.to_be_bytes());
+        hello.extend(frame(b"ping-1"));
+        hello.extend(frame(b"ping-22"));
+        peer.write_all(&hello).unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let mut echoed = vec![0u8; frame(b"ping-1").len() + frame(b"ping-22").len()];
+        peer.read_exact(&mut echoed).unwrap();
+        assert_eq!(&echoed[..frame(b"ping-1").len()], &frame(b"ping-1"), "each datagram is its own frame");
+        assert_eq!(&echoed[frame(b"ping-1").len()..], &frame(b"ping-22"));
+        drop(peer); // the guest ended the session
+        relay.join().unwrap().unwrap();
+        server.join().unwrap();
+    }
+
+    /// Nothing listens on 127.0.0.1 and something does on ::1 (#258): the
+    /// refusal moves the session to IPv6. The datagram before it is lost.
+    #[test]
+    fn host_udp_falls_back_to_a_server_on_ipv6_only() {
+        use std::io::{Read, Write};
+        let (service, server) = udp_echo("[::1]:0", 1);
+        // A port that was bound a moment ago and is closed now.
+        let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let (guest, mut peer) = host_udp_guest();
+        let relay = std::thread::spawn(move || {
+            super::host_udp_fd(guest.as_raw_fd(), |_| false, true, |_| false, |_, v6| {
+                let local = if v6 { "[::1]:0" } else { "127.0.0.1:0" };
+                connected_udp(local.parse().unwrap(), if v6 { service } else { closed })
+            })
+        });
+        let mut hello = vec![127, 0, 0, 1];
+        hello.extend_from_slice(&service.port().to_be_bytes());
+        peer.write_all(&hello).unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_millis(500))).unwrap();
+        let mut reached = false;
+        for i in 0..20 {
+            let ping = format!("ping-{i}").into_bytes();
+            peer.write_all(&frame(&ping)).unwrap();
+            let mut echoed = vec![0u8; ping.len() + 2];
+            if peer.read_exact(&mut echoed).is_ok() {
+                assert_eq!(echoed, frame(&ping), "the reply is the datagram's own");
+                reached = true;
+                break;
+            }
+        }
+        drop(peer);
+        relay.join().unwrap().unwrap();
+        server.join().unwrap();
+        assert!(reached, "datagrams reach a server on ::1 once 127.0.0.1 refused");
+    }
+
+    /// A session nothing moves on ends by itself (the guest closes its side
+    /// once the stream does); the guest's end ends it first.
+    #[test]
+    fn host_udp_closes_a_quiet_session() {
+        let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let mut dial = |_, _| -> std::io::Result<std::net::UdpSocket> { panic!("a quiet session has nothing to fall back to") };
+        let idle = std::time::Duration::from_millis(300);
+
+        let (guest, _peer) = host_udp_guest();
+        let mut udp = connected_udp("127.0.0.1:0".parse().unwrap(), closed).unwrap();
+        let started = std::time::Instant::now();
+        super::relay_host_udp(guest.as_raw_fd(), &mut udp, 9, idle, &mut dial).unwrap();
+        assert!(started.elapsed() >= idle && started.elapsed() < std::time::Duration::from_secs(2), "ends once nothing moved for the idle time");
+
+        let (guest, peer) = host_udp_guest();
+        let mut udp = connected_udp("127.0.0.1:0".parse().unwrap(), closed).unwrap();
+        let (done_w, done) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let r = super::relay_host_udp(guest.as_raw_fd(), &mut udp, 9, std::time::Duration::from_secs(30), &mut dial);
+            let _ = done_w.send(());
+            r
+        });
+        drop(peer); // the guest ended the session
+        done.recv_timeout(std::time::Duration::from_secs(2)).expect("the guest's end ends the session long before the idle time");
+        t.join().unwrap().unwrap();
+    }
+
+    /// A UDP session is refused what a host-bound connection is: another
+    /// address than the loopback, port 0, reserved relay ports, a domain
+    /// router's port, and any port (even on a non-router port) with
+    /// `KIRI_HOST_LOOPBACK=off`. Nothing is dialled then.
+    #[test]
+    fn host_udp_refuses_what_host_bound_refuses() {
+        use std::io::Write;
+        let router = |p: u16| p == 443;
+        for (ip, port, on) in [
+            ([10, 0, 0, 1], 18994u16, true),
+            ([198, 19, 248, 254], 18994, true),
+            ([127, 0, 0, 1], 443, true),
+            ([127, 0, 0, 1], 0, true),
+            ([127, 0, 0, 1], super::HOST_BOUND_PORT as u16, true),
+            ([127, 0, 0, 1], super::HOST_UDP_PORT as u16, true),
+            ([127, 0, 0, 1], 18994, false),
+        ] {
+            let (guest, mut peer) = host_udp_guest();
+            let mut hello = ip.to_vec();
+            hello.extend_from_slice(&port.to_be_bytes());
+            peer.write_all(&hello).unwrap();
+            let e = super::host_udp_fd(guest.as_raw_fd(), router, on, |_| false, |_, _| panic!("nothing is dialled for {ip:?}:{port}")).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{ip:?}:{port} on={on}");
+        }
+    }
+
+    #[test]
+    fn host_udp_rejects_oversized_frames() {
+        use std::io::Write;
+        let (guest, mut peer) = host_udp_guest();
+        let mut hello = [127, 0, 0, 1, 0, 0];
+        hello[4..].copy_from_slice(&18994u16.to_be_bytes());
+        peer.write_all(&hello).unwrap();
+        // Send a frame length past MAX_HOST_DATAGRAM (65_507).
+        peer.write_all(&65_530u16.to_be_bytes()).unwrap();
+        let e = super::host_udp_fd(
+            guest.as_raw_fd(),
+            |_| false,
+            true,
+            |_| false,
+            |_, _| std::net::UdpSocket::bind("127.0.0.1:0"),
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
     }
 
     /// A published port's socket and wake pipe are close-on-exec, so a child

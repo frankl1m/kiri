@@ -795,6 +795,12 @@ pub const USB_PORT: u32 = 1040;
 /// `<step token, 32 hex digits>\n`, then the agent protocol both ways.
 pub const BUILD_SSH_PORT: u32 = 1041;
 
+/// vsock port of the host's relay for UDP sent to `host.docker.internal`.
+/// The agent opens one connection per client address, sends `ip[4] port[2]`
+/// (127.0.0.1 and a port of the Mac's loopback), then datagrams both ways
+/// framed `u16 len | bytes`, as for a published UDP port's sessions.
+pub const HOST_UDP_PORT: u32 = 1042;
+
 pub mod crilog;
 pub mod layertar;
 

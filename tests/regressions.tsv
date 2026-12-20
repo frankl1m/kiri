@@ -931,3 +931,9 @@ crates/kiri-win/src/k8s.rs::leaving_a_pod_log_while_it_opens_ends_its_kubectl	#1
 crates/kiri/src/ui/podlog.rs::a_log_that_was_left_has_its_process_killed_once	#1508	a pod log that was left could keep its kubectl running in the node, or have it killed twice
 crates/kiri-vmm/src/pipe.rs::both_ends_close_on_exec_and_only_a_wake_pipe_never_blocks	#1508	kiri-vmm's wake pipes were inherited by every program the app started
 crates/kiri-init/src/linux/looptest.rs::a_child_that_holds_a_file_for_a_moment_does_not_fail_the_unmount	#1508	a loop mount test failed with EBUSY when another test started a child at the same moment
+host-internal-udp	#1328	A container's UDP datagram to host.docker.internal was dropped: only TCP was relayed to the Mac's loopback
+host-internal-udp-hostnet	#1328	A --network host container's UDP datagram to host.docker.internal was dropped: the output chain took TCP only
+host-loopback-off-udp	#1328	A UDP session to the host skipped the checks a TCP one goes through: with KIRI_HOST_LOOPBACK=off the loopback would still be reached
+crates/kiri-init/src/linux/relay.rs::host_udp_sessions_relay_datagrams_from_bridges_and_the_vm_itself	#1328	The guest's UDP relay: a bridged datagram lost its tproxy socket on the way through the bridge hooks, and a redirected one read another client's port from conntrack
+crates/kiri/src/daemon/ports.rs::host_udp_refuses_what_host_bound_refuses	#1328	The host's UDP relay dialed the loopback for what the TCP one refuses
+crates/kiri-init/src/linux/relay.rs::stalled_half_closed_relay_is_retired_and_frees_its_descriptors	#1329	The guest relay worker retired a half-closed session only when its peer sent FIN, so a FIN_WAIT2 peer held two descriptors forever until RLIMIT_NOFILE was spent and every outbound TCP connection in the VM was reset
