@@ -12,6 +12,7 @@ use tonic::Status;
 use super::store::{self, PodRec};
 use super::NS;
 use crate::daemon::containerd::Ctx;
+use crate::daemon::containerd::tasks::engine_status;
 use crate::daemon::engine::{self, Owner, Spec};
 
 fn invalid(m: impl Into<String>) -> Status {
@@ -25,16 +26,6 @@ fn key(id: &str) -> String {
 /// Whether a pod's holder runs.
 pub fn holder_running(ctx: &Ctx, id: &str) -> bool {
     ctx.engine.with(&key(id), |c| c.status == engine::Status::Running).unwrap_or(false)
-}
-
-fn engine_err(e: engine::Error) -> Status {
-    match e {
-        engine::Error::NotFound(m) => Status::not_found(m),
-        engine::Error::Conflict(m) => Status::failed_precondition(m),
-        engine::Error::BadRequest(m) => Status::invalid_argument(m),
-        engine::Error::Unauthorized(m) | engine::Error::Forbidden(m) => Status::permission_denied(m),
-        engine::Error::Io(e) => Status::internal(e.to_string()),
-    }
 }
 
 /// The holder's engine spec for a pod config.
@@ -551,7 +542,7 @@ pub fn run(
         rollback_after_cni();
         return Err(match e {
             engine::Error::Io(e) => Status::failed_precondition(format!("pod sandbox: {e}")),
-            e => engine_err(e),
+            e => engine_status(e),
         });
     }
     if is_cancelled(cancel) {
@@ -608,7 +599,7 @@ pub fn stop(ctx: &Ctx, id: &str) -> Result<(), Status> {
         super::containers::stop(ctx, &c, 0)?;
     }
     if holder_running(ctx, &pod.id) {
-        ctx.engine.stop(&key(&pod.id), Duration::from_secs(2)).map_err(engine_err)?;
+        ctx.engine.stop(&key(&pod.id), Duration::from_secs(2)).map_err(engine_status)?;
     }
     #[cfg(target_os = "linux")]
     if crate::node::node_mode() {
@@ -682,7 +673,7 @@ pub fn remove(ctx: &Ctx, id: &str) -> Result<(), Status> {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    ctx.engine.forget_owned(&pod.id).map_err(engine_err)?;
+    ctx.engine.forget_owned(&pod.id).map_err(engine_status)?;
     #[cfg(target_os = "linux")]
     if crate::node::node_mode() {
         // Piece 3o-3: pod roots live under /var/lib/kiri/pods/<pod-id>/; never
