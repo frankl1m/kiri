@@ -495,7 +495,8 @@ fn wait_for_ready(initial_restarts: Option<u64>) -> io::Result<()> {
 fn start(use_context: bool) -> io::Result<()> {
     ensure_daemon()?;
     let t0 = Instant::now();
-    let cfg = config();
+    // Not the defaults when it can't be read: the node would be made again with them.
+    let cfg = load_config_for_edit(&config_path()?)?;
     let zfs = daemon_storage_zfs();
     let want = cfg.api_port();
     // A stopped node keeps its port unless something else has taken it since;
@@ -902,6 +903,49 @@ fn delete() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// In a process of its own, for its home and its engine: one with a node.
+    #[test]
+    fn a_start_with_settings_that_cannot_be_read_leaves_the_node() {
+        use std::io::{Read, Write};
+        if std::env::var_os("KIRI_TEST_START").is_none() {
+            let dir = std::env::temp_dir().join(format!("kiri-k8s-start-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture", "k8s::tests::a_start_with_settings_that_cannot_be_read_leaves_the_node"])
+                .env("KIRI_TEST_START", "1")
+                .env("HOME", &dir)
+                .env("KIRI_SOCKET", dir.join("s"))
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let path = super::config_path().unwrap();
+        assert!(path.starts_with(std::env::var_os("HOME").unwrap()), "{}", path.display());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, br#"{"lan":true,"port":6445,"tls_san":["#).unwrap();
+        let engine = std::os::unix::net::UnixListener::bind(std::env::var_os("KIRI_SOCKET").unwrap()).unwrap();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        std::thread::spawn(move || {
+            for c in engine.incoming() {
+                let mut c = c.unwrap();
+                let mut b = [0u8; 4096];
+                let n = c.read(&mut b).unwrap_or(0);
+                let req = String::from_utf8_lossy(&b[..n]).lines().next().unwrap_or_default().to_owned();
+                let status = if req.starts_with("GET") { "200 OK" } else { "500 no" };
+                seen.lock().unwrap().push(req);
+                let _ = write!(c, "HTTP/1.1 {status}\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{{\"Image\":\"made\"}}");
+            }
+        });
+        let e = super::start(false).unwrap_err().to_string();
+        let asked = asked.lock().unwrap();
+        assert!(asked.iter().all(|r| r.starts_with("GET")), "the node is not made again: {asked:?}");
+        assert!(e.contains(&path.display().to_string()), "{e}");
+    }
+
     #[test]
     fn editing_rejects_malformed_settings() {
         let dir = std::env::temp_dir().join(format!("kiri-k8s-edit-test-{}", std::process::id()));

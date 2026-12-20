@@ -242,7 +242,8 @@ fn kubectl(args: &[&str]) -> io::Result<(i64, String)> {
 /// waited for; then the kubeconfig.
 fn start(say: &dyn Fn(&str)) -> io::Result<()> {
     let t0 = Instant::now();
-    let cfg = config();
+    // Not the defaults when it can't be read: the node would be made again with them.
+    let cfg = load_config_for_edit(&config_path()?)?;
     let want = cfg.api_port();
     // A stopped node keeps its port unless something else has taken it since;
     // then it is made again (its state is in the volume) on a free one.
@@ -725,6 +726,43 @@ mod tests {
         set(true).unwrap();
         assert!(super::config().lan);
         std::fs::write(&path, bad).unwrap();
+    }
+
+    /// Runs `test` again in a process of its own, with a pipe no engine has and
+    /// `dir` for its settings; true in that process.
+    fn alone(test: &str, dir: &std::path::Path) -> bool {
+        if std::env::var_os("KIRI_TEST_ALONE").is_some() {
+            return true;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", &format!("k8s::tests::{test}")])
+            .env("KIRI_TEST_ALONE", "1")
+            .env("LOCALAPPDATA", dir)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+        false
+    }
+
+    #[test]
+    fn a_start_with_settings_that_cannot_be_read_leaves_the_node() {
+        let dir = std::env::temp_dir().join(format!("kiri-k8s-start-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Kiri")).unwrap();
+        std::fs::write(dir.join("Kiri").join("k8s.json"), br#"{"lan":true,"port":6445,"tls_san":["#).unwrap();
+        if !alone("a_start_with_settings_that_cannot_be_read_leaves_the_node", &dir) {
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::client::set_pipe(r"\\.\pipe\kiri-test-no-engine");
+        let node = b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n{\"Image\":\"made\"}";
+        crate::client::mock_reply(node);
+        crate::client::mock_reply(node);
+        let delete = crate::client::mock_reply(b"HTTP/1.1 500 no\r\nContent-Length: 2\r\n\r\n{}");
+        let e = super::start(&|_| {}).unwrap_err().to_string();
+        assert_eq!(String::from_utf8_lossy(&delete.lock().unwrap()), "", "the node is not made again");
+        assert!(e.contains(&super::config_path().unwrap().display().to_string()), "{e}");
     }
 
     #[test]
