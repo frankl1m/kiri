@@ -104,7 +104,7 @@ fn leave(procs: &mut HashMap<libc::pid_t, Proc>, host_process: bool) {
 }
 
 fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::DaemonExe>, procs: &mut HashMap<libc::pid_t, Proc>) -> io::Result<()> {
-    let sigfd = child_signals()?;
+    let sigfd = sys::signal_fd(&[libc::SIGCHLD])?;
     // In the VM a DHCP lease gives the uplink and DNS; on a Linux host the
     // host has them already.
     let host_process = super::transport::is_host_process();
@@ -1446,19 +1446,6 @@ fn owner(procs: &HashMap<libc::pid_t, Proc>, fd: RawFd) -> Option<(libc::pid_t, 
             None
         }
     })
-}
-
-/// Blocks SIGCHLD and returns a signalfd that becomes readable when a child exits.
-fn child_signals() -> io::Result<OwnedFd> {
-    // SAFETY: sigset manipulation on a local set, then plain syscalls.
-    unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut set);
-        libc::sigaddset(&mut set, libc::SIGCHLD);
-        sys::check(libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) as _, "sigprocmask")?;
-        let fd = sys::check(libc::signalfd(-1, &set, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK) as _, "signalfd")?;
-        Ok(OwnedFd::from_raw_fd(fd as RawFd))
-    }
 }
 
 /// Linux host: every process still running is killed and reaped (a few
