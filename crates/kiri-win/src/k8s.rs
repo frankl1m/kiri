@@ -33,30 +33,11 @@ use items::{summarize, valid};
 // kubectl's own file, as the Mac's `kiri k8s` writes it.
 #[path = "../../kiri/src/kubeconfig.rs"]
 mod kubeconfig;
-
-const IMAGE: (&str, &str) = ("rancher/k3s", "v1.37.1-k3s1");
-const DEFAULT_IMAGE: &str = "rancher/k3s:v1.37.1-k3s1";
-const PINNED_IMAGE: &str = "rancher/k3s@sha256:ca7f37d993d82ef0dcdcfecb2e0e2618ea541dbaffc620c8cedebe01a82acd0d";
-const PINNED_CONFIGS: [&str; 2] = [
-    "sha256:3a6621a59ca96f00a38c2455cd3f2635585e06c2891b4800b4b38fcfd657e5a0",
-    "sha256:9ef91591ba2b1a07146f334abcfbb1fd6f77bb75bdfc375561e158cdf2ab97aa",
-];
-/// The node container; the window reads the cluster through it.
-pub(crate) const NAME: &str = "kiri-k8s";
-const VOLUME: &str = "kiri-k8s";
-/// Removes `kiri-k8s` along with the three anonymous volumes `rancher/k3s`
-/// declares (`/var/lib/cni`, `/var/lib/kubelet`, `/var/log`), while leaving the
-/// named `kiri-k8s` state volume intact (#1103).
-const DELETE_NODE_PATH: &str = "/containers/kiri-k8s?force=1&v=1";
-const DELETE_VOLUME_PATH: &str = "/volumes/kiri-k8s?force=1";
-/// The API server's port in the node, and the port it is published on by default.
-const API_PORT: u16 = 6443;
-/// How many ports after the asked-for one a start tries before giving up.
-const PORT_TRIES: u16 = 20;
-/// The label that keeps the port a node was made with, for while it's stopped.
-const PORT_LABEL: &str = "dev.kiri.k8s.port";
-/// The label that keeps the settings a node was made with.
-const CONFIG_LABEL: &str = "dev.kiri.k8s.config";
+// The node's settings, ports, image and removal, as `kiri k8s` has them.
+#[path = "../../kiri/src/k8s/node.rs"]
+mod node;
+use node::*;
+pub(crate) use node::NAME;
 
 /// A list is being read: the page asks every few seconds, and a slow
 /// answer must not pile up more.
@@ -141,82 +122,6 @@ fn copy(text: &str) {
 
 // --- the cluster's settings ---------------------------------------------------------
 
-/// The cluster's settings, in %LOCALAPPDATA%\Kiri\k8s.json: whether its API
-/// server (and, through the engine, its LoadBalancer services) answers on
-/// every interface rather than 127.0.0.1, extra names for its certificate,
-/// and the port asked for. They are applied when the node container is
-/// created, so a change recreates it; the cluster's state is in the volume
-/// and stays.
-#[derive(Clone, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-struct Config {
-    #[serde(default)]
-    lan: bool,
-    #[serde(default)]
-    tls_san: Vec<String>,
-    /// The port asked for the API server (6443 when unset). When it is taken
-    /// the node takes the next free one; `port` in its container says which.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    port: Option<u16>,
-    /// Custom k3s image tag (`rancher/k3s:<version>`), or `None` for `IMAGE.1`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    version: Option<String>,
-    /// Extra arguments appended to `k3s server`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    k3s_args: Vec<String>,
-}
-
-/// Maximum byte length of a single custom `--k3s-arg` value.
-const MAX_K3S_ARG_LEN: usize = 512;
-
-impl Config {
-    fn api_port(&self) -> u16 {
-        self.port.unwrap_or(API_PORT)
-    }
-
-    fn version_tag(&self) -> &str {
-        self.version.as_deref().filter(|v| valid_version(v)).unwrap_or(IMAGE.1)
-    }
-}
-
-fn valid_version(tag: &str) -> bool {
-    !tag.is_empty()
-        && tag.len() <= 128
-        && !tag.eq_ignore_ascii_case("default")
-        && !tag.contains("..")
-        && tag.as_bytes()[0].is_ascii_alphanumeric()
-        && tag.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-fn valid_k3s_arg(arg: &str) -> bool {
-    !arg.trim().is_empty()
-        && arg.len() <= MAX_K3S_ARG_LEN
-        && !arg.bytes().any(|b| b < 0x20 || b == 0x7f)
-        && !arg.chars().any(char::is_control)
-}
-
-fn server_cmd(cfg: &Config) -> Vec<String> {
-    let mut cmd: Vec<String> = [
-        "server",
-        "--disable",
-        "traefik",
-        "--tls-san",
-        "127.0.0.1",
-        "--tls-san",
-        "localhost",
-        "--write-kubeconfig-mode",
-        "644",
-    ]
-    .map(String::from)
-    .to_vec();
-    for name in cfg.tls_san.iter().filter(|n| valid_san(n)) {
-        cmd.extend(["--tls-san".to_owned(), name.clone()]);
-    }
-    for arg in cfg.k3s_args.iter().filter(|a| valid_k3s_arg(a)) {
-        cmd.push(arg.clone());
-    }
-    cmd
-}
-
 /// %LOCALAPPDATA%\Kiri, where the window keeps its settings.
 fn state_dir() -> io::Result<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Kiri")).ok_or_else(|| io::Error::other("LOCALAPPDATA is not set"))
@@ -231,7 +136,7 @@ fn manifests_dir() -> io::Result<PathBuf> {
 }
 
 fn config() -> Config {
-    config_path().ok().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    config_path().map(|p| load_config_from(&p)).unwrap_or_default()
 }
 
 /// What of the settings a node is made with, as its label keeps them. The
@@ -277,43 +182,13 @@ fn binds() -> Vec<String> {
     std::iter::once(format!("{VOLUME}:/var/lib/rancher/k3s")).chain(drives().map(|d| format!("{d}:{d}"))).collect()
 }
 
-/// The port a node container publishes its API server on: its live binding
-/// while it runs, else the one it was made with.
-fn bound_port(info: &Value) -> Option<u16> {
-    let live = &info["NetworkSettings"]["Ports"][format!("{API_PORT}/tcp")][0]["HostPort"];
-    let made = &info["Config"]["Labels"][PORT_LABEL];
-    live.as_str().or(made.as_str()).and_then(|p| p.parse().ok())
-}
-
-/// A port no program on this PC holds (another Kiri's cluster, Docker
-/// Desktop's, a tunnel): nothing answers on it and it can be bound. WSL
-/// relays the engine's published ports to Windows' localhost, so a port
-/// held in WSL answers here too.
-fn port_free(port: u16, lan: bool) -> bool {
-    let local = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    if std::net::TcpStream::connect_timeout(&local, Duration::from_millis(300)).is_ok() {
-        return false;
-    }
-    let ip = if lan { [0, 0, 0, 0] } else { [127, 0, 0, 1] };
-    std::net::TcpListener::bind(std::net::SocketAddr::from((ip, port))).is_ok()
-}
-
-/// The asked-for port, or the first free one of the next few.
+/// `node::pick_port`, with what to do when every port is taken.
 fn pick_port(want: u16, lan: bool) -> io::Result<u16> {
-    let last = want.saturating_add(PORT_TRIES);
-    (want..=last).find(|&p| port_free(p, lan)).ok_or_else(|| {
+    node::pick_port(want, lan).map_err(|last| {
         io::Error::other(format!(
             "ports {want}–{last} are all in use on this PC, so the cluster's API server has none to take. Choose another in Settings → Kubernetes, or stop what holds them, such as another Kubernetes"
         ))
     })
-}
-
-/// An extra certificate name: an IP address or a DNS name (`*.` allowed).
-fn valid_san(name: &str) -> bool {
-    name.parse::<std::net::IpAddr>().is_ok()
-        || (!name.is_empty()
-            && name.len() <= 253
-            && name.trim_start_matches("*.").split('.').all(|l| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')))
 }
 
 // --- the engine, as the window's background requests ---------------------------------
@@ -325,12 +200,6 @@ fn request(method: &str, path: &str, body: Option<&Value>) -> io::Result<(u16, V
     Ok((r.status, r.json()))
 }
 
-/// A request of the cluster's own (start, stop): checked.
-fn ok(r: io::Result<client::Response>) -> io::Result<client::Response> {
-    let r = r?;
-    if r.ok() { Ok(r) } else { Err(io::Error::other(r.error())) }
-}
-
 /// The node's state ("running", "exited", …, or "absent"), and the port its
 /// API server is published on.
 fn node_state() -> io::Result<(String, Option<u16>)> {
@@ -339,10 +208,6 @@ fn node_state() -> io::Result<(String, Option<u16>)> {
         return Ok(("absent".into(), None));
     }
     Ok((info["State"]["Status"].as_str().unwrap_or("unknown").to_owned(), bound_port(&info)))
-}
-
-fn exists() -> io::Result<bool> {
-    Ok(client::request("GET", &format!("/containers/{NAME}/json"), None)?.ok())
 }
 
 /// `kubectl …` in the node: its exit code and output. A starved API server
@@ -402,7 +267,7 @@ fn read_lists() -> Value {
     v["op"] = json!(current_op());
     v["context"] = json!(context());
     v["config"] = json!(config());
-    v["default_version"] = json!(IMAGE.1);
+    v["default_version"] = json!(DEFAULT_VERSION);
     if let Ok(dir) = manifests_dir() {
         v["manifests_dir"] = json!(dir);
     }
@@ -519,7 +384,7 @@ fn start(say: &dyn Fn(&str)) -> io::Result<()> {
     let mut moved_to = None;
     if exists()? {
         let info = client::get(&format!("/containers/{NAME}/json"))?;
-        let image = format!("{}:{}", IMAGE.0, cfg.version_tag());
+        let image = cfg.image();
         if image == DEFAULT_IMAGE && !is_pinned_config(info["Image"].as_str()) {
             say(&format!("recreating the node from the verified {DEFAULT_IMAGE} image…"));
             ok(client::request("DELETE", DELETE_NODE_PATH, None))?;
@@ -548,36 +413,9 @@ fn start(say: &dyn Fn(&str)) -> io::Result<()> {
         if port != want {
             say(&format!("port {want} is in use; the API server takes {port}"));
         }
-        let repo = IMAGE.0;
-        let tag = cfg.version_tag();
-        let image = format!("{repo}:{tag}");
-        ensure_k3s_image(repo, tag, &image, say)?;
-        let cmd = server_cmd(&cfg);
-        let body = json!({
-            "Image": image,
-            "Cmd": cmd,
-            "Hostname": "kiri",
-            "Labels": {"dev.kiri.k8s": "1", PORT_LABEL: port.to_string(), CONFIG_LABEL: made_with(&cfg)},
-            "ExposedPorts": {"6443/tcp": {}},
-            "HostConfig": {
-                "Privileged": true,
-                "Tmpfs": {"/run": "", "/var/run": ""},
-                "Binds": binds(),
-                "PortBindings": {"6443/tcp": [{"HostIp": if cfg.lan { "0.0.0.0" } else { "127.0.0.1" }, "HostPort": port.to_string()}]},
-                "RestartPolicy": {"Name": "unless-stopped"},
-            },
-        });
-        ok(client::request("POST", &format!("/containers/create?name={NAME}"), Some(&body)))?;
-        if image == DEFAULT_IMAGE {
-            let created = client::get(&format!("/containers/{NAME}/json"))?;
-            if !is_pinned_config(created["Image"].as_str()) {
-                let _ = client::request("DELETE", DELETE_NODE_PATH, None);
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("refusing to start privileged {NAME}: container image digest {:?} does not match pinned {DEFAULT_IMAGE}", created["Image"].as_str()),
-                ));
-            }
-        }
+        ensure_k3s_image(&cfg.image(), say, &pull)?;
+        let cmd = server_cmd_for(&cfg, false);
+        create_node(&cfg, port, &cmd, &binds(), &made_with(&cfg))?;
     }
     let started = client::request("POST", &format!("/containers/{NAME}/start"), None)?;
     if !started.ok() && started.status != 304 {
@@ -603,47 +441,8 @@ fn start(say: &dyn Fn(&str)) -> io::Result<()> {
     Ok(())
 }
 
-fn is_pinned_config(id: Option<&str>) -> bool {
-    id.is_some_and(|d| PINNED_CONFIGS.contains(&d))
-}
-
-fn local_default_k3s_verified() -> io::Result<bool> {
-    let r = client::request("GET", &format!("/images/{DEFAULT_IMAGE}/json"), None)?;
-    if r.status == 404 {
-        return Ok(false);
-    }
-    if !r.ok() {
-        return Err(io::Error::other(r.error()));
-    }
-    Ok(is_pinned_config(r.json()["Id"].as_str()))
-}
-
-fn ensure_k3s_image(repo: &str, tag: &str, image: &str, say: &dyn Fn(&str)) -> io::Result<()> {
-    if image == DEFAULT_IMAGE {
-        if local_default_k3s_verified()? {
-            return Ok(());
-        }
-        say(&format!("pulling {DEFAULT_IMAGE} (pinned digest)…"));
-        pull_path(&format!("/images/create?fromImage={}", crate::engine::path_escape(PINNED_IMAGE)))?;
-        ok(client::request("POST", &format!("/images/{PINNED_IMAGE}/tag?repo={}&tag={}", crate::engine::path_escape(repo), crate::engine::path_escape(tag)), None))?;
-        if !local_default_k3s_verified()? {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("pulled {DEFAULT_IMAGE} does not match pinned config digest"),
-            ));
-        }
-        return Ok(());
-    }
-    say(&format!("pulling {repo}:{tag}…"));
-    pull(repo, tag)
-}
-
 /// Pulls the node's image through the engine, waiting for the whole of it.
-fn pull(repo: &str, tag: &str) -> io::Result<()> {
-    pull_path(&format!("/images/create?fromImage={}&tag={}", crate::engine::path_escape(repo), crate::engine::path_escape(tag)))
-}
-
-fn pull_path(path: &str) -> io::Result<()> {
+fn pull(path: &str) -> io::Result<()> {
     let mut error = None;
     let status = client::post_lines(path, |v| {
         if let Some(e) = v["error"].as_str().or(v["message"].as_str()) {
@@ -665,20 +464,6 @@ fn stop(say: &dyn Fn(&str)) -> io::Result<()> {
         return Err(io::Error::other(stopped.error()));
     }
     say("Kubernetes stopped (its state is kept; Start resumes it)");
-    Ok(())
-}
-
-fn delete_engine_state_with(
-    mut request: impl FnMut(&str, &str) -> io::Result<client::Response>,
-) -> io::Result<()> {
-    let _ = request("DELETE", DELETE_NODE_PATH)?;
-    // An explicit delete: forced, so a damaged container list (which makes
-    // the engine refuse removals it can't vouch for) doesn't keep it; any
-    // other refusal is said, not reported as deleted.
-    let r = request("DELETE", DELETE_VOLUME_PATH)?;
-    if !r.ok() && r.status != 404 {
-        return Err(io::Error::other(format!("Kubernetes' state (volume {VOLUME}) was not deleted: {}", r.error())));
-    }
     Ok(())
 }
 
@@ -725,8 +510,8 @@ fn set(
         }
     }
     if let Some(args) = k3s_args {
-        if args.len() > 64 {
-            return Err(io::Error::other("too many --k3s-arg values (at most 64)"));
+        if args.len() > MAX_K3S_ARGS {
+            return Err(io::Error::other(format!("too many --k3s-arg values (at most {MAX_K3S_ARGS})")));
         }
         if let Some(bad) = args.iter().find(|a| !valid_k3s_arg(a)) {
             return Err(io::Error::other(format!("invalid --k3s-arg `{bad}`")));
@@ -740,8 +525,7 @@ fn set(
         return Err(io::Error::other(format!("port {port} is in use on this PC; choose another")));
     }
     let path = config_path()?;
-    std::fs::create_dir_all(path.parent().expect("has a parent"))?;
-    std::fs::write(&path, serde_json::to_vec(&cfg).map_err(io::Error::other)?)?;
+    save_config_to(&path, &cfg)?;
     say(&format!(
         "API server on {}:{port}; extra certificate names: {}",
         if cfg.lan { "every interface" } else { "127.0.0.1" },
@@ -997,34 +781,6 @@ mod tests {
     }
 
     #[test]
-    fn the_port_comes_from_the_binding_then_the_label() {
-        let running = serde_json::json!({"NetworkSettings": {"Ports": {"6443/tcp": [{"HostIp": "127.0.0.1", "HostPort": "6444"}]}}, "Config": {"Labels": {"dev.kiri.k8s.port": "6450"}}});
-        assert_eq!(super::bound_port(&running), Some(6444));
-        let stopped = serde_json::json!({"NetworkSettings": {"Ports": {}}, "Config": {"Labels": {"dev.kiri.k8s.port": "6450"}}});
-        assert_eq!(super::bound_port(&stopped), Some(6450));
-        assert_eq!(super::bound_port(&serde_json::json!({})), None);
-    }
-
-    #[test]
-    fn a_busy_port_moves_the_api_to_the_next_free_one() {
-        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = held.local_addr().unwrap().port();
-        assert!(!super::port_free(port, false));
-        let got = super::pick_port(port, false).unwrap();
-        assert!(got > port && got <= port + super::PORT_TRIES, "{got}");
-    }
-
-    #[test]
-    fn certificate_names_are_addresses_or_domains() {
-        for ok in ["192.168.1.20", "::1", "my-pc.local", "*.example.com", "k8s"] {
-            assert!(super::valid_san(ok), "{ok}");
-        }
-        for bad in ["", "a b", "-x.com", "a..b", "x/y", "--flag"] {
-            assert!(!super::valid_san(bad), "{bad}");
-        }
-    }
-
-    #[test]
     fn custom_k3s_version_and_args_are_validated_and_applied() {
         assert!(super::valid_version("v1.31.4-k3s1"));
         assert!(!super::valid_version("default"));
@@ -1042,7 +798,7 @@ mod tests {
         };
         assert_eq!(cfg.version_tag(), "v1.31.4-k3s1");
         assert_eq!(
-            super::server_cmd(&cfg),
+            super::server_cmd_for(&cfg, false),
             vec![
                 "server",
                 "--disable",
@@ -1064,26 +820,6 @@ mod tests {
             assert!(super::is_pinned_config(Some(d)), "{d}");
         }
         assert!(!super::is_pinned_config(Some("sha256:bad")));
-    }
-
-    #[test]
-    fn delete_cluster_removes_node_with_anonymous_volumes_then_named_volume() {
-        assert_eq!(super::DELETE_NODE_PATH, format!("/containers/{}?force=1&v=1", super::NAME));
-        assert_eq!(super::DELETE_VOLUME_PATH, format!("/volumes/{}?force=1", super::VOLUME));
-
-        let mut calls = Vec::new();
-        super::delete_engine_state_with(|method, path| {
-            calls.push((method.to_owned(), path.to_owned()));
-            Ok(crate::client::Response { status: 204, body: Vec::new() })
-        })
-        .unwrap();
-        assert_eq!(
-            calls,
-            vec![
-                ("DELETE".into(), "/containers/kiri-k8s?force=1&v=1".into()),
-                ("DELETE".into(), "/volumes/kiri-k8s?force=1".into()),
-            ]
-        );
     }
 
     #[test]
