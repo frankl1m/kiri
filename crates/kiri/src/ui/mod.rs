@@ -58,6 +58,7 @@ mod containerfiles;
 mod hub;
 mod k8s;
 mod lastlogs;
+mod live;
 mod storage_prune;
 mod logins;
 mod weblogin;

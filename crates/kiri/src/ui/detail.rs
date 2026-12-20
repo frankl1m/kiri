@@ -5,13 +5,12 @@
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::UNIX_EPOCH;
 
 use serde_json::{Value, json};
 
+use super::live::Live;
 use super::{emit, lastlogs, notice};
 use crate::client;
 
@@ -20,14 +19,13 @@ mod shared;
 use shared::sample;
 pub use shared::{exec, inspect, last_logs};
 
-/// The one log stream the page shows, so opening another ends it. Each
-/// stream has a generation: one that has been replaced sends nothing more,
-/// even what it had already read.
-static LOGS: Mutex<Option<UnixStream>> = Mutex::new(None);
-static LOGS_GEN: AtomicU64 = AtomicU64::new(0);
-/// The same for the live stats on the Overview tab.
-static STATS: Mutex<Option<UnixStream>> = Mutex::new(None);
-static STATS_GEN: AtomicU64 = AtomicU64::new(0);
+/// The log stream and the live stats on the Overview tab.
+static LOGS: Live<UnixStream> = Live::new(close);
+static STATS: Live<UnixStream> = Live::new(close);
+
+fn close(s: UnixStream) {
+    let _ = s.shutdown(std::net::Shutdown::Both);
+}
 
 /// A file preview's limit; larger files open in Finder (on Linux, Save to
 /// Downloads) instead.
@@ -40,30 +38,29 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
 /// Streams the container's output, the past first, then as it happens.
 /// Batches of a few milliseconds keep a chatty container from flooding the page.
 pub fn logs(id: String) {
-    stop_logs();
-    let generation = LOGS_GEN.load(Ordering::SeqCst);
+    let generation = LOGS.stop();
     spawn("kiri-logs", move || {
         let tty = client::get(&format!("/containers/{id}/json")).is_ok_and(|v| v["Config"]["Tty"] == true);
         let mut stream = match client::Stream::open(&format!("/containers/{id}/logs?follow=1&stdout=1&stderr=1&tail={}", lastlogs::LIVE_TAIL)) {
             Ok(s) => s,
             Err(e) => return emit(notice("error", &super::trf("Logs: {error}", &[("error", &e)]))),
         };
-        if let Ok(closer) = stream.closer() {
-            *LOGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(closer);
+        if stream.closer().is_ok_and(|c| !LOGS.keep(generation, c)) {
+            return;
         }
         let (tx, rx) = mpsc::sync_channel::<(bool, Vec<u8>)>(lastlogs::LIVE_CHAN_CAP);
         let flush_id = id.clone();
         spawn("kiri-logs-emit", move || {
             lastlogs::run_paced_loop(
                 rx,
-                || LOGS_GEN.load(Ordering::SeqCst) == generation,
+                || LOGS.is(generation),
                 |parts| emit(json!({"type": "logs", "id": flush_id, "parts": parts}).to_string()),
                 || emit(json!({"type": "logs-end", "id": flush_id}).to_string()),
             );
         });
         let mut pending = Vec::new();
         while let Some(c) = stream.next() {
-            if LOGS_GEN.load(Ordering::SeqCst) != generation {
+            if !LOGS.is(generation) {
                 break;
             }
             if tty {
@@ -84,7 +81,7 @@ pub fn logs(id: String) {
                 let err = pending[off] == 2;
                 let data = pending[off + 8..off + 8 + len].to_vec();
                 off += 8 + len;
-                if LOGS_GEN.load(Ordering::SeqCst) != generation || tx.send((err, data)).is_err() {
+                if !LOGS.is(generation) || tx.send((err, data)).is_err() {
                     disconnected = true;
                     break;
                 }
@@ -100,26 +97,22 @@ pub fn logs(id: String) {
 }
 
 pub fn stop_logs() {
-    LOGS_GEN.fetch_add(1, Ordering::SeqCst);
-    if let Some(s) = LOGS.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        let _ = s.shutdown(std::net::Shutdown::Both);
-    }
+    LOGS.stop();
 }
 
 /// Live figures for the Overview tab, once a second, as Docker's stats
 /// stream gives them: CPU % across the VM's CPUs, memory (page cache left
 /// out, as `docker stats` does), network and disk totals, processes.
 pub fn stats(id: String) {
-    stop_stats();
-    let generation = STATS_GEN.load(Ordering::SeqCst);
+    let generation = STATS.stop();
     spawn("kiri-stats", move || {
         let Ok(mut stream) = client::Stream::open(&format!("/containers/{id}/stats?stream=1")) else { return };
-        if let Ok(closer) = stream.closer() {
-            *STATS.lock().unwrap_or_else(|e| e.into_inner()) = Some(closer);
+        if stream.closer().is_ok_and(|c| !STATS.keep(generation, c)) {
+            return;
         }
         let mut pending = Vec::new();
         while let Some(c) = stream.next() {
-            if STATS_GEN.load(Ordering::SeqCst) != generation {
+            if !STATS.is(generation) {
                 return;
             }
             pending.extend_from_slice(&c);
@@ -130,17 +123,14 @@ pub fn stats(id: String) {
                 }
             }
         }
-        if STATS_GEN.load(Ordering::SeqCst) == generation {
+        if STATS.is(generation) {
             emit(json!({"type": "stats-end", "id": id}).to_string());
         }
     });
 }
 
 pub fn stop_stats() {
-    STATS_GEN.fetch_add(1, Ordering::SeqCst);
-    if let Some(s) = STATS.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        let _ = s.shutdown(std::net::Shutdown::Both);
-    }
+    STATS.stop();
 }
 
 /// A full interactive shell in a terminal window (Terminal.app on the Mac), through the docker CLI.
@@ -412,6 +402,61 @@ mod tests {
         let e = super::list("lf-stopped", "/").unwrap_err().to_string();
         assert!(e.contains("while it runs"), "{e}");
         eprintln!("linux files tab: {} entries in /data, downloads {} and {}", data.len(), first.display(), second.display());
+    }
+
+    /// Switching from one container to another while the first one's stream
+    /// is still opening: the first is closed, and leaving the page closes the
+    /// second. In a process of its own, for its engine's socket.
+    #[test]
+    fn switching_fast_leaves_no_stream_open() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::time::Duration;
+        if std::env::var_os("KIRI_TEST_SWITCH").is_none() {
+            let sock = std::env::temp_dir().join(format!("kiri-switch-{}.sock", std::process::id()));
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture", concat!(module_path!(), "::switching_fast_leaves_no_stream_open")].map(|a| a.strip_prefix("kiri::").unwrap_or(a)))
+                .env("KIRI_TEST_SWITCH", "1")
+                .env("KIRI_SOCKET", &sock)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&sock);
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let engine = UnixListener::bind(std::env::var_os("KIRI_SOCKET").unwrap()).unwrap();
+        // The next request for `what`; a container's details are answered on the way.
+        let next = |what: &str| -> UnixStream {
+            loop {
+                let (mut c, _) = engine.accept().unwrap();
+                c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut req = Vec::new();
+                let mut b = [0u8; 1];
+                while !req.ends_with(b"\r\n\r\n") {
+                    c.read_exact(&mut b).unwrap();
+                    req.push(b[0]);
+                }
+                if String::from_utf8_lossy(&req).starts_with(&format!("GET /containers/{what}")) {
+                    return c;
+                }
+                c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+            }
+        };
+        let open = |c: &mut UnixStream| c.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        let closed = |c: &mut UnixStream| matches!(c.read(&mut [0u8; 1]), Ok(0));
+        for (what, start, stop) in [("logs", super::logs as fn(String), super::stop_logs as fn()), ("stats", super::stats, super::stop_stats)] {
+            start("a".into());
+            let mut a = next(&format!("a/{what}"));
+            start("b".into());
+            let mut b = next(&format!("b/{what}"));
+            open(&mut b);
+            std::thread::sleep(Duration::from_millis(200));
+            open(&mut a);
+            assert!(closed(&mut a), "the {what} of the container that was left are closed");
+            stop();
+            assert!(closed(&mut b), "the {what} on the page are closed with it");
+        }
     }
 
     #[test]

@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use super::live::Live;
 use super::{brand, brands, emit, notice};
 use crate::client;
 use crate::k8s::NAME;
@@ -37,8 +38,9 @@ static QUIET_UNTIL: AtomicU64 = AtomicU64::new(0);
 /// "deletecluster"), one at a time.
 static OP: Mutex<Option<&'static str>> = Mutex::new(None);
 /// The one pod log stream the page shows, as detail.rs keeps the container's.
-static LOGS: Mutex<Option<UnixStream>> = Mutex::new(None);
-static LOGS_GEN: AtomicU64 = AtomicU64::new(0);
+static LOGS: Live<UnixStream> = Live::new(|s| {
+    let _ = s.shutdown(std::net::Shutdown::Both);
+});
 /// The node's process for the stream: closing the connection doesn't end an
 /// exec, so a stop kills it.
 static LOGS_PID: Mutex<Option<u32>> = Mutex::new(None);
@@ -87,7 +89,9 @@ pub fn handle(action: &str, value: &Value) {
         }
         "delete" => delete(arg("ns"), arg("pod")),
         "logs" => logs(arg("ns"), arg("pod"), arg("container"), value["previous"] == true),
-        "logsstop" => stop_logs(),
+        "logsstop" => {
+            stop_logs();
+        }
         "copy" => copy(value["text"].as_str().unwrap_or("")),
         _ => {}
     }
@@ -347,11 +351,10 @@ fn op(name: &'static str, args: Vec<String>) {
 /// batches of a few milliseconds as the container page's logs. `previous`
 /// shows the run before the last restart instead (a crash loop's reason).
 fn logs(ns: String, pod: String, container: String, previous: bool) {
-    stop_logs();
+    let generation = stop_logs();
     if !valid(&ns) || !valid(&pod) || !valid(&container) {
         return;
     }
-    let generation = LOGS_GEN.load(Ordering::SeqCst);
     let key = format!("{ns}/{pod}/{container}{}", if previous { "/previous" } else { "" });
     spawn("kiri-k8s-logs", move || {
         let which = if previous { "--previous" } else { "-f" };
@@ -363,13 +366,16 @@ fn logs(ns: String, pod: String, container: String, previous: bool) {
         let mut first = String::new();
         let _ = r.read_line(&mut first);
         if let Ok(pid) = first.trim().parse::<u32>() {
-            if LOGS_GEN.load(Ordering::SeqCst) != generation {
+            let mut slot = LOGS_PID.lock().unwrap_or_else(|e| e.into_inner());
+            if !LOGS.is(generation) {
+                drop(slot);
                 return kill(pid);
             }
-            *LOGS_PID.lock().unwrap_or_else(|e| e.into_inner()) = Some(pid);
+            *slot = Some(pid);
         }
-        if let Ok(closer) = r.get_ref().try_clone() {
-            *LOGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(closer);
+        // Left meanwhile: stop_logs has the pid, and ends the process.
+        if r.get_ref().try_clone().is_ok_and(|c| !LOGS.keep(generation, c)) {
+            return;
         }
         // No read timeout: a quiet pod can say nothing for minutes.
         let _ = r.get_ref().set_read_timeout(None);
@@ -378,7 +384,7 @@ fn logs(ns: String, pod: String, container: String, previous: bool) {
         spawn("kiri-k8s-logs-emit", move || {
             super::lastlogs::run_paced_loop(
                 rx,
-                || LOGS_GEN.load(Ordering::SeqCst) == generation,
+                || LOGS.is(generation),
                 |parts| emit(json!({"type": "k8slogs", "key": flush_key, "parts": parts}).to_string()),
                 || emit(json!({"type": "k8slogs-end", "key": flush_key}).to_string()),
             );
@@ -388,15 +394,16 @@ fn logs(ns: String, pod: String, container: String, previous: bool) {
             match r.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if LOGS_GEN.load(Ordering::SeqCst) != generation || tx.send((false, buf[..n].to_vec())).is_err() {
+                    if !LOGS.is(generation) || tx.send((false, buf[..n].to_vec())).is_err() {
                         break;
                     }
                 }
             }
         }
         // Ended by itself: its pid may be another process's soon.
-        if LOGS_GEN.load(Ordering::SeqCst) == generation {
-            LOGS_PID.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let mut slot = LOGS_PID.lock().unwrap_or_else(|e| e.into_inner());
+        if LOGS.is(generation) {
+            slot.take();
         }
     });
 }
@@ -409,14 +416,13 @@ fn kill(pid: u32) {
     });
 }
 
-pub(super) fn stop_logs() {
-    LOGS_GEN.fetch_add(1, Ordering::SeqCst);
+/// Ends the pod log on the page; the generation of the next.
+pub(super) fn stop_logs() -> u64 {
+    let next = LOGS.stop();
     if let Some(pid) = LOGS_PID.lock().unwrap_or_else(|e| e.into_inner()).take() {
         kill(pid);
     }
-    if let Some(s) = LOGS.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        let _ = s.shutdown(std::net::Shutdown::Both);
-    }
+    next
 }
 
 #[cfg(test)]
