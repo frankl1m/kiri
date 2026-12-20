@@ -6,7 +6,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 pub use kiri_common::netlink::Msg;
-use kiri_common::netlink::nfgen;
+use kiri_common::{held, netlink::nfgen};
 
 use super::sys;
 
@@ -2321,6 +2321,20 @@ pub fn disable_tproxy() {
     NO_TPROXY.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The kernel has no `nft_queue` or `nft_reject`: connections to the host
+/// address are then taken before the Mac's answer, so every port looks open.
+static NO_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Notes that the kernel refused the rules that hold, so the table is built without them.
+pub fn disable_hold() {
+    NO_HOLD.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether connections to the host address wait for the Mac's answer.
+pub fn host_held() -> bool {
+    !NO_HOLD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether the table takes UDP for the host address: this kernel has tproxy.
 pub fn host_udp_taken() -> bool {
     !NO_TPROXY.load(std::sync::atomic::Ordering::Relaxed)
@@ -2471,6 +2485,7 @@ fn ct_orig_dst(entry: &[u8]) -> Option<([u8; 4], u16)> {
 ///   chain postrouting { type nat hook postrouting priority 100; oif <uplink> masquerade }
 ///   chain prerouting  { type nat hook prerouting priority -100; ip daddr <host> tcp redirect to :<port> }
 ///   chain output      { type nat hook output priority -100;     ip daddr <host> tcp redirect to :<port> }
+///   chain held_*      { … }   (in the VM; see `kiri_common::held`)
 ///   chain host_udp    { type filter hook prerouting priority -150; … udp dport != 53 tproxy to :<port> }   (in the VM)
 ///   chain forward     { … }   (see `forward_filter`)
 ///   chain input       { … }   (see `localnet_guard`)
@@ -2771,6 +2786,18 @@ fn build_nat_batch_with(
     let pre = nat_chain("prerouting", 0, -100); // NF_INET_PRE_ROUTING
     let out = nat_chain("output", 3, -100); // NF_INET_LOCAL_OUT
     msgs.extend([pre, out]);
+    if host_held() {
+        for (chain, hook, priority) in [
+            ("held_in", libc::NF_INET_LOCAL_IN, held::HOLD_PRIORITY),
+            ("held_refuse", libc::NF_INET_LOCAL_IN, held::REFUSE_PRIORITY),
+        ] {
+            msgs.push(filter_chain(chain, hook as u32, priority));
+        }
+        msgs.extend([
+            held::hold_rule("kiri", "held_in", host_addr, host_port, held::QUEUES.start),
+            held::refuse_rule("kiri", "held_refuse"),
+        ]);
+    }
     if host_udp {
         // UDP for the host address, as the TCP redirect next to it: taken
         // from the bridges in mangle prerouting, and from the VM itself by

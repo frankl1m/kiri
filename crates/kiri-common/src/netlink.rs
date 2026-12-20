@@ -69,6 +69,28 @@ impl Msg {
         self
     }
 
+    /// nft: loads `meta key` into register 1.
+    pub fn nft_meta(&mut self, key: u32) -> &mut Self {
+        self.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, key).end().end()
+    }
+
+    /// nft: loads `len` bytes at `offset` of header `base` (1 network, 2
+    /// transport) into register 1.
+    pub fn nft_payload(&mut self, base: u32, offset: u32, len: u32) -> &mut Self {
+        self.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, base).attr_be32(3, offset).attr_be32(4, len).end().end()
+    }
+
+    /// nft: goes on if register 1 is `data` (`op` 0), or isn't (1).
+    pub fn nft_cmp(&mut self, op: u32, data: &[u8]) -> &mut Self {
+        self.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, op).nest(3).attr(1, data).end().end().end()
+    }
+
+    /// nft: register 1 = (register 1 & mask) ^ xor.
+    pub fn nft_bitwise(&mut self, mask: &[u8], xor: &[u8]) -> &mut Self {
+        self.nest(1).attr_str(1, "bitwise").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, mask.len() as u32);
+        self.nest(4).attr(1, mask).end().nest(5).attr(1, xor).end().end().end()
+    }
+
     pub fn finish(&mut self, seq: u32) -> &[u8] {
         let len = self.buf.len() as u32;
         self.buf[0..4].copy_from_slice(&len.to_ne_bytes());

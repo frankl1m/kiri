@@ -8,6 +8,11 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use kiri_common::{
+    held::{self, Holds, Key},
+    netlink::Queue,
+};
+
 use super::sys;
 
 /// vsock port the agent accepts forwarded connections on.
@@ -712,7 +717,8 @@ pub fn accept_egress_with(
 }
 
 /// Accepts one redirected connection, finds the port the container meant,
-/// dials the Mac and returns a relay between the two. Only connections that
+/// dials the Mac, unless `claim` has the connection already made for the
+/// client, and returns a relay between the two. Only connections that
 /// were redirected from `host_addr`, or from 127.0.0.1 / ::1 on another port
 /// (a port published on the Mac's loopback, which only the VM's own output
 /// chain redirects), are relayed: one made to the listener directly (from
@@ -722,39 +728,39 @@ pub fn accept_host_bound_with(
     listener: &OwnedFd,
     host_addr: [u8; 4],
     relay_port: u16,
+    claim: impl FnOnce(Key) -> Option<OwnedFd>,
     dial: impl FnOnce() -> io::Result<OwnedFd>,
 ) -> Option<Relay> {
-    // SAFETY: accept4 on a listening socket we own; the fd is owned immediately.
-    let fd = unsafe { libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) };
-    if fd < 0 {
-        let e = io::Error::last_os_error();
-        if !would_block(&e) {
-            note_fd_error("accept host-bound client", &e);
+    // std's accept, on a listener that isn't its own to close: it gives the
+    // client's address, which one that was reset already can't.
+    // SAFETY: an open listening socket, not closed here.
+    let l = std::mem::ManuallyDrop::new(unsafe { std::net::TcpListener::from_raw_fd(listener.as_raw_fd()) });
+    let (client, peer) = match l.accept().and_then(|(c, peer)| c.set_nonblocking(true).map(|()| (OwnedFd::from(c), peer))) {
+        Ok(c) => c,
+        Err(e) => {
+            if !would_block(&e) {
+                note_fd_error("accept host-bound client", &e);
+            }
+            return None;
         }
-        return None;
-    }
-    // SAFETY: `fd` is a fresh descriptor that nothing else owns.
-    let client = unsafe { OwnedFd::from_raw_fd(fd) };
+    };
     let Some(port) = original_dst_port(client.as_raw_fd(), host_addr, relay_port) else {
         return Some(Relay::dead_one(client));
     };
-    let host = match dial() {
+    let host = match match peer.ip().to_canonical() {
+        std::net::IpAddr::V4(ip) => claim(Key { client: (ip.octets(), peer.port()), port }),
+        std::net::IpAddr::V6(_) => None,
+    } {
+        Some(host) => Ok(host),
+        None => ask_host(port, dial),
+    };
+    let host = match host {
         Ok(host) => host,
         Err(e) => {
             note_fd_error("host-bound dial", &e);
             return Some(Relay::dead_one(client));
         }
     };
-    // The Mac connects to its own loopback: services bound to 127.0.0.1 work.
-    let mut header = [127, 0, 0, 1, 0, 0];
-    header[4..].copy_from_slice(&port.to_be_bytes());
-    // SAFETY: a 6-byte write to a just-connected stream; the socket buffer is empty.
-    if unsafe { libc::write(host.as_raw_fd(), header.as_ptr().cast(), 6) } != 6 {
-        return Some(Relay::dead_one(client));
-    }
-    if sys::set_nonblocking(host.as_raw_fd()).is_err() {
-        return Some(Relay::dead_one(client));
-    }
     Some(Relay {
         host,
         target: Some(client),
@@ -767,6 +773,54 @@ pub fn accept_host_bound_with(
         framed: false,
         udp_peer: None,
     })
+}
+
+/// Asks the Mac, on the connection `dial` makes, for port `port` of its own
+/// loopback: services bound to 127.0.0.1 work.
+fn ask_host(port: u16, dial: impl FnOnce() -> io::Result<OwnedFd>) -> io::Result<OwnedFd> {
+    let host = dial()?;
+    let mut header = [127, 0, 0, 1, 0, 0];
+    header[4..].copy_from_slice(&port.to_be_bytes());
+    // SAFETY: a 6-byte write to a just-connected stream; the socket buffer is empty.
+    if unsafe { libc::write(host.as_raw_fd(), header.as_ptr().cast(), 6) } != 6 {
+        return Err(io::Error::last_os_error());
+    }
+    sys::set_nonblocking(host.as_raw_fd())?;
+    Ok(host)
+}
+
+/// Connections to the host address that wait for the Mac's answer, so a port
+/// closed there is refused (see `kiri_common::held`).
+struct HostHeld {
+    queue: Queue,
+    holds: Holds<OwnedFd>,
+}
+
+impl HostHeld {
+    /// Connects to the Mac for the first packets queued.
+    fn take(&mut self, dial: &mut impl FnMut() -> io::Result<OwnedFd>) {
+        // As for ICMP: a burst must not starve the relays.
+        for _ in 0..32 {
+            let Ok(packets) = self.queue.packets() else { return };
+            for p in packets {
+                // Not there: taken at once, and the Mac asked after that.
+                held::take(&mut self.holds, &self.queue, &p, Instant::now(), |key| ask_host(key.port, &mut *dial).ok());
+            }
+        }
+    }
+
+    /// The Mac's side of a waiting connection has something: its answer.
+    fn answered(&mut self, fd: RawFd) {
+        let Some(key) = self.holds.waiting().find(|(_, c)| c.as_raw_fd() == fd).map(|(k, _)| k) else { return };
+        let mut b = [0u8; 1];
+        // SAFETY: reading one byte into a local buffer.
+        let n = unsafe { libc::read(fd, b.as_mut_ptr().cast(), 1) };
+        if n < 0 && would_block(&io::Error::last_os_error()) {
+            return;
+        }
+        let open = n == 1 && b[0] == 1;
+        held::release(&self.queue, key, &self.holds.answer(key, open, Instant::now()), open);
+    }
 }
 
 /// Pre-redirect destination port of an accepted `host_bound` connection, if
@@ -1230,6 +1284,7 @@ pub fn start_vm_relays(host_addr: [u8; 4], host_port: u16, egress_port: u16) -> 
         host_port,
         true,
         || dial_host(HOST_VSOCK_PORT),
+        || dial_host(kiri_proto::HOST_HELD_PORT),
         || dial_host(EGRESS_VSOCK_PORT),
         || super::transport::dial_nonblock(super::icmp_relay::EGRESS_ICMP_PORT),
         || super::transport::dial_nonblock(HOST_UDP_VSOCK_PORT),
@@ -1246,6 +1301,7 @@ pub fn start_vm_relays_with(
     host_addr: [u8; 4],
     host_port: u16,
     dial_host_bound: impl FnMut() -> io::Result<OwnedFd>,
+    dial_host_held: impl FnMut() -> io::Result<OwnedFd>,
     dial_egress: impl FnMut() -> io::Result<OwnedFd>,
     dial_host_udp: impl FnMut() -> io::Result<(OwnedFd, bool)>,
 ) -> io::Result<VmRelays> {
@@ -1257,6 +1313,7 @@ pub fn start_vm_relays_with(
         host_port,
         false,
         dial_host_bound,
+        dial_host_held,
         dial_egress,
         || Err(io::Error::new(io::ErrorKind::Unsupported, "icmp relay disabled in test")),
         dial_host_udp,
@@ -1272,6 +1329,7 @@ fn start_vm_relays_inner(
     host_port: u16,
     enable_icmp: bool,
     mut dial_host_bound: impl FnMut() -> io::Result<OwnedFd>,
+    mut dial_host_held: impl FnMut() -> io::Result<OwnedFd>,
     mut dial_egress: impl FnMut() -> io::Result<OwnedFd>,
     mut dial_icmp: impl FnMut() -> io::Result<(OwnedFd, bool)>,
     mut dial_host_udp: impl FnMut() -> io::Result<(OwnedFd, bool)>,
@@ -1315,6 +1373,11 @@ fn start_vm_relays_inner(
             } else {
                 None
             };
+            // Without it packets aren't held: the rule lets them by.
+            let mut held = super::icmp_relay::open_nfqueue(held::QUEUES.start, held::COPY_RANGE)
+                .inspect_err(|e| eprintln!("kiri-relay: every port of the host's address looks open: {e}"))
+                .ok()
+                .map(|queue| HostHeld { queue, holds: Holds::default() });
             vm_relays_loop(
                 &host_listener,
                 &egress_listener,
@@ -1323,7 +1386,9 @@ fn start_vm_relays_inner(
                 host_addr,
                 host_port,
                 &mut icmp,
+                &mut held,
                 &mut dial_host_bound,
+                &mut dial_host_held,
                 &mut dial_egress,
                 &mut dial_icmp,
                 &mut dial_host_udp,
@@ -1441,7 +1506,9 @@ fn vm_relays_loop(
     host_addr: [u8; 4],
     host_port: u16,
     icmp: &mut Option<super::icmp_relay::IcmpRelay>,
+    held: &mut Option<HostHeld>,
     dial_host_bound: &mut impl FnMut() -> io::Result<OwnedFd>,
+    dial_host_held: &mut impl FnMut() -> io::Result<OwnedFd>,
     dial_egress: &mut impl FnMut() -> io::Result<OwnedFd>,
     dial_icmp: &mut impl FnMut() -> io::Result<(OwnedFd, bool)>,
     dial_host_udp: &mut impl FnMut() -> io::Result<(OwnedFd, bool)>,
@@ -1463,11 +1530,22 @@ fn vm_relays_loop(
         if let Some(ir) = icmp.as_ref() {
             ir.interest(&mut fds);
         }
+        let held_start = fds.len();
+        if let Some(h) = held.as_ref() {
+            fds.push(libc::pollfd { fd: h.queue.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            fds.extend(h.holds.waiting().map(|(_, c)| libc::pollfd { fd: c.as_raw_fd(), events: libc::POLLIN, revents: 0 }));
+        }
         let relays_start = fds.len();
         for r in &relays {
             r.interest(&mut fds);
         }
-        let timeout = if relays.iter().any(Relay::is_half_closed) { HALF_CLOSED_POLL_MS } else { -1 };
+        let timeout = if relays.iter().any(Relay::is_half_closed) {
+            HALF_CLOSED_POLL_MS
+        } else if held.as_ref().is_some_and(|h| !h.holds.is_empty()) {
+            1000
+        } else {
+            -1
+        };
         // SAFETY: `fds` is a valid pollfd slice.
         let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if n < 0 {
@@ -1482,7 +1560,13 @@ fn vm_relays_loop(
         if fds[1].revents != 0 {
             let mut pending = true;
             while pending && ensure_relay_slot(&mut relays, "relay session cap reached") {
-                let Some(r) = accept_host_bound_with(host_listener, host_addr, host_port, &mut *dial_host_bound) else { break };
+                let Some(r) = accept_host_bound_with(
+                    host_listener,
+                    host_addr,
+                    host_port,
+                    |key| held.as_mut()?.holds.claim(key),
+                    &mut *dial_host_bound,
+                ) else { break };
                 if !r.dead {
                     relays.push(r);
                 }
@@ -1503,10 +1587,24 @@ fn vm_relays_loop(
             udp.take(&mut relays, &mut *dial_host_udp);
         }
         if let Some(ir) = icmp.as_mut() {
-            for pfd in &fds[icmp_start..relays_start] {
+            for pfd in &fds[icmp_start..held_start] {
                 if pfd.revents != 0 {
                     ir.step(pfd.fd, pfd.revents, &mut *dial_icmp);
                 }
+            }
+        }
+        if let Some(h) = held.as_mut() {
+            for pfd in &fds[held_start + 1..relays_start] {
+                if pfd.revents != 0 {
+                    h.answered(pfd.fd);
+                }
+            }
+            if fds[held_start].revents != 0 {
+                h.take(&mut *dial_host_held);
+            }
+            let (late, _) = h.holds.expire(Instant::now());
+            for (key, packets) in late {
+                held::release(&h.queue, key, &packets, false);
             }
         }
         for pfd in &fds[relays_start..] {
@@ -1972,6 +2070,7 @@ mod tests {
                 net::HOST_ADDR,
                 net::HOST_RELAY_PORT,
                 move || UnixStream::connect(&host_path).map(OwnedFd::from),
+                || Err::<OwnedFd, _>(std::io::Error::other("no held TCP in this test")),
                 move || UnixStream::connect(&egress_path).map(OwnedFd::from),
                 || Err(std::io::Error::other("no UDP listener was passed")),
             )
@@ -2497,6 +2596,145 @@ mod tests {
         Ok(out.try_into().unwrap())
     }
 
+    /// The Mac's relay on 1043 for a test's child: only port 2521 is open
+    /// there, and what it gets goes back. It ends with the test.
+    fn held_relay_process(sock: &std::path::Path) -> i32 {
+        use std::io::{Read, Write};
+        let Ok(mac) = std::os::unix::net::UnixListener::bind(sock) else { return 1 };
+        for s in mac.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut s = s;
+                let mut header = [0u8; 6];
+                s.read_exact(&mut header).ok()?;
+                if header != [127, 0, 0, 1, 0x09, 0xd9] {
+                    return None;
+                }
+                // With the service's first words right behind the answer.
+                s.write_all(b"\x01hi ").ok()?;
+                let mut got = Vec::new();
+                s.read_to_end(&mut got).ok()?;
+                s.write_all(&got).ok()
+            });
+        }
+        0
+    }
+
+    /// #1357: a connection to the host address waits for the Mac's answer,
+    /// from a bridge and from the VM itself: refused where nobody listens,
+    /// else joined to the connection already made. With no one on 1043 to
+    /// ask, the client is let in, as before.
+    #[test]
+    fn a_port_closed_on_the_mac_is_refused_to_bridges_and_the_vm_itself() {
+        use super::super::{net, netlink, sys};
+        use std::io::{ErrorKind, Read, Write};
+        use std::net::{Shutdown, SocketAddr, TcpStream};
+
+        // Requires root (CAP_NET_ADMIN / CLONE_NEWNET) on Linux.
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kiri-host-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("h1043.sock");
+
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            std::panic::set_hook(Box::new(|info| {
+                eprintln!("child {info}");
+                // SAFETY: exiting this fork at once, without unwinding.
+                unsafe { libc::_exit(101) };
+            }));
+            sys::close_now(&sys::close_ranges(&[]));
+            unsafe {
+                if libc::unshare(libc::CLONE_NEWNET) != 0 {
+                    libc::_exit(2);
+                }
+            }
+            let mut nl = netlink::Netlink::open(libc::NETLINK_ROUTE).unwrap();
+            netlink::set_up(&mut nl, 1).unwrap();
+            netlink::create_bridge(&mut nl, "eth0").unwrap();
+            let eth0 = netlink::index_of("eth0").unwrap();
+            netlink::add_address(&mut nl, eth0, [192, 168, 64, 2], 24).unwrap();
+            netlink::set_up(&mut nl, eth0).unwrap();
+            netlink::add_default_route(&mut nl, eth0, [192, 168, 64, 1]).unwrap();
+            sys::write_file("/proc/sys/net/ipv4/ip_forward", "1").unwrap();
+            let (c1_pid, c1_ns) = spawn_netns_holder();
+            let (c2_pid, c2_ns) = spawn_netns_holder();
+            let mut bridges = net::Bridges::default();
+            net::attach_container(&mut bridges, "kiri0", "kv_hh1", c1_pid, None, [172, 18, 0, 2], 16, [172, 18, 0, 1], None, None, net::Plug::default()).unwrap();
+            net::attach_container(&mut bridges, "kiri1", "kv_hh2", c2_pid, None, [172, 19, 0, 2], 16, [172, 19, 0, 1], None, None, net::Plug::default()).unwrap();
+            sys::write_file("/proc/sys/net/bridge/bridge-nf-call-iptables", "0").unwrap();
+            netlink::install_nat_with_egress(eth0, net::HOST_ADDR, net::HOST_RELAY_PORT, true, &[], [192, 168, 64, 1], &["kiri0".to_owned(), "kiri1".to_owned()], None, net::EGRESS_RELAY_PORT, &[], &[]).unwrap();
+
+            // The Mac: a process of its own, as the fork below needs a single-threaded one.
+            let mac = unsafe { libc::fork() };
+            assert!(mac >= 0);
+            if mac == 0 {
+                // SAFETY: exiting the stand-in without running destructors.
+                unsafe { libc::_exit(held_relay_process(&sock)) };
+            }
+            let held_path = sock.clone();
+            let worker = super::start_vm_relays_with(
+                super::listen_host_bound(net::HOST_RELAY_PORT).unwrap(),
+                super::listen_host_bound(net::EGRESS_RELAY_PORT).unwrap(),
+                None,
+                net::HOST_ADDR,
+                net::HOST_RELAY_PORT,
+                || Err::<OwnedFd, _>(std::io::Error::other("only held connections in this test")),
+                move || UnixStream::connect(&held_path).map(OwnedFd::from),
+                || Err::<OwnedFd, _>(std::io::Error::other("no egress TCP in this test")),
+                || Err(std::io::Error::other("no UDP listener was passed")),
+            )
+            .unwrap();
+            let worker_pid = worker.pid();
+            let until = Instant::now() + Duration::from_secs(5);
+            while !sock.exists() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            let connect = |port: u16| TcpStream::connect_timeout(&SocketAddr::from((net::HOST_ADDR, port)), Duration::from_secs(5));
+            let check = |who: &str| {
+                for i in 0..20 {
+                    let e = connect(2522).expect_err("a closed port looked open");
+                    assert_eq!(e.kind(), ErrorKind::ConnectionRefused, "{who}: {e}");
+                    let mut s = connect(2521).unwrap_or_else(|e| panic!("{who}: {e}"));
+                    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    s.write_all(format!("{who} {i}").as_bytes()).unwrap();
+                    s.shutdown(Shutdown::Write).unwrap();
+                    let mut got = String::new();
+                    s.read_to_string(&mut got).unwrap();
+                    assert_eq!(got, format!("hi {who} {i}"));
+                }
+                Ok::<(), std::io::Error>(())
+            };
+            netlink::in_netns(&c1_ns, || check("bridge")).unwrap();
+            netlink::in_netns(&c2_ns, || check("second bridge")).unwrap();
+            check("vm").unwrap();
+
+            // SAFETY: ending our own child.
+            unsafe { libc::kill(mac, libc::SIGKILL) };
+            unsafe { libc::waitpid(mac, std::ptr::null_mut(), 0) };
+            connect(2522).expect("nobody to ask: let in, as before");
+
+            drop(worker);
+            // SAFETY: reaping our own children: the worker and the namespace holders.
+            unsafe {
+                libc::waitpid(worker_pid, std::ptr::null_mut(), 0);
+                for pid in [c1_pid, c2_pid] {
+                    libc::kill(pid, libc::SIGKILL);
+                    libc::waitpid(pid, std::ptr::null_mut(), 0);
+                }
+                libc::_exit(0);
+            }
+        }
+        let mut status: libc::c_int = 0;
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "child failed with status {status}");
+    }
+
     /// The Mac's relay on 1042 for a test's child: two sessions, each the
     /// `ip[4] port[2]` header then two datagrams answered as `pong <text>`;
     /// then for a while any further connection counts against the test.
@@ -2632,6 +2870,7 @@ mod tests {
                 net::HOST_ADDR,
                 net::HOST_RELAY_PORT,
                 || Err::<OwnedFd, _>(std::io::Error::other("no host-bound TCP in this test")),
+                || Err::<OwnedFd, _>(std::io::Error::other("no held TCP in this test")),
                 || Err::<OwnedFd, _>(std::io::Error::other("no egress TCP in this test")),
                 move || UnixStream::connect(&udp_path).map(|s| (OwnedFd::from(s), false)),
             )

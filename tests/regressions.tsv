@@ -915,7 +915,7 @@ sysctl-netns-rmem-effective	#1288	Raised per-netns net.core.rmem_max must take e
 sysctl-netns-rmem-host-refused	#1288	--sysctl net.core.rmem_max with --network host must remain refused
 crates/kiri/src/daemon/ports.rs::icmp_egress_rewrites_echo_and_error_replies_and_caps_flows_per_source	#1413	macOS host-egress ICMP relay must rewrite Echo Reply and ICMP Error identifiers and cap flows per container
 crates/kiri-init/src/linux/icmp_relay.rs::parses_ipv4_icmp_echo_and_rejects_non_echo_or_fragments	#1413	Guest ICMP egress parser must accept only non-fragmented IPv4 Echo Requests
-crates/kiri-common/src/netlink.rs::a_queued_packet_is_read_and_answered	#1413	Guest ICMP egress NFQUEUE packet/verdict encoding and vsock framing round-trip
+crates/kiri-common/src/netlink.rs::a_queued_packet_is_read_and_answered	#1413	The ICMP relay could misread a queued packet, or answer another one
 crates/kiri-init/src/linux/icmp_relay.rs::icmp_egress_dst_policy_blocks_local_and_host_addr	#1413	Guest ICMP egress must refuse loopback, link-local, multicast, unspecified, and host.docker.internal targets
 crates/kiri-init/src/linux/icmp_relay.rs::bridge_source_validation_rejects_spoofed_ips_and_mismatched_macs	#1413	Guest ICMP egress must validate container source IP against ingress bridge subnet and ARP MAC before relaying
 crates/kiri/src/ui/detail_shared.rs::cpu_is_a_share_of_every_cpu	#1508	the Windows app showed a container's CPU per core although the page says it is of all the CPUs, so it could read 400%
@@ -939,3 +939,8 @@ crates/kiri/src/daemon/ports.rs::host_udp_refuses_what_host_bound_refuses	#1328	
 crates/kiri-init/src/linux/relay.rs::stalled_half_closed_relay_is_retired_and_frees_its_descriptors	#1329	The guest relay worker retired a half-closed session only when its peer sent FIN, so a FIN_WAIT2 peer held two descriptors forever until RLIMIT_NOFILE was spent and every outbound TCP connection in the VM was reset
 crates/kiri/src/daemon/api.rs::an_image_pulled_by_digest_is_listed_by_it	#1507	docker images hid an image pulled by digest, and the window offered it for removal as untagged
 crates/kiri/src/hostrelay.rs::a_port_closed_on_windows_is_refused_through_the_gateway	#1357	In WSL every port of host.docker.internal accepted the connection, so a closed one looked open
+crates/kiri-init/src/linux/relay.rs::a_port_closed_on_the_mac_is_refused_to_bridges_and_the_vm_itself	#1357	On the Mac every port of host.docker.internal accepted the connection, so a closed one looked open
+crates/kiri/src/daemon/ports.rs::a_held_connection_is_answered_once_the_port_took_it	#1357	The guest had no way to know whether the Mac's port had taken the connection
+crates/kiri/src/hostrelay.rs::each_gateway_client_makes_one_connection	#1357	A client the relay didn't recognise made a second connection to the Windows service
+crates/kiri/src/hostrelay.rs::a_closed_port_is_refused_to_a_bridged_container	#1357	With br_netfilter the reset came from the relay's port, so a closed port hung instead of being refused
+crates/kiri/src/hostrelay.rs::neither_loopback_waits_for_the_other	#1357	Windows takes 2 s to refuse, so an IPv6-only service took that long to answer and a closed port 4 s

@@ -309,7 +309,7 @@ impl IcmpRelay {
     /// Opens the NFQUEUE socket (bound to [`ICMP_NFQUEUE_NUM`]) and the marked
     /// `IP_HDRINCL` raw injection socket.
     pub fn open(host_addr: [u8; 4]) -> io::Result<Self> {
-        let nfq = open_nfqueue(ICMP_NFQUEUE_NUM)?;
+        let nfq = open_nfqueue(ICMP_NFQUEUE_NUM, COPY_RANGE)?;
         let raw = open_raw_injector(ICMP_REPLY_MARK)?;
         Ok(Self {
             nfq,
@@ -533,7 +533,8 @@ impl IcmpRelay {
     }
 }
 
-fn open_nfqueue(queue_num: u16) -> io::Result<Queue> {
+/// A non-blocking queue, `copy_range` bytes of each packet.
+pub fn open_nfqueue(queue_num: u16, copy_range: u32) -> io::Result<Queue> {
     // SAFETY: creating and configuring an owned AF_NETLINK NFQUEUE socket.
     unsafe {
         let fd = sys::check(
@@ -549,7 +550,7 @@ fn open_nfqueue(queue_num: u16) -> io::Result<Queue> {
             libc::bind(sock.as_raw_fd(), (&sa as *const libc::sockaddr_nl).cast(), std::mem::size_of::<libc::sockaddr_nl>() as u32) as _,
             "nfqueue bind",
         )?;
-        let queue = Queue::bind(sock, queue_num, COPY_RANGE)?;
+        let queue = Queue::bind(sock, queue_num, copy_range)?;
         queue.set_nonblocking(true)?;
         Ok(queue)
     }

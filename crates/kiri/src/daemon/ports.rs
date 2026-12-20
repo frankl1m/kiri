@@ -2281,6 +2281,16 @@ pub const HOST_BOUND_PORT: u32 = 1026;
 /// `ip[4] port[2]` (always 127.0.0.1 today), and we connect to the Mac's
 /// loopback at that port.
 pub fn serve_host_bound(stream: kiri_vmm::VsockStream) {
+    serve_host_bound_with(stream, false);
+}
+
+/// The same, telling the guest when the connection is made
+/// (`kiri_proto::HOST_HELD_PORT`).
+pub fn serve_host_held(stream: kiri_vmm::VsockStream) {
+    serve_host_bound_with(stream, true);
+}
+
+fn serve_host_bound_with(stream: kiri_vmm::VsockStream, answer: bool) {
     let Some(permit) = tcp_permit(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)) else {
         shutdown_fd(stream.fd.as_raw_fd(), libc::SHUT_RDWR);
         drop(stream);
@@ -2288,12 +2298,12 @@ pub fn serve_host_bound(stream: kiri_vmm::VsockStream) {
     };
     spawn_relay("kiri-host-bound", move || {
         let _permit = permit;
-        let _ = host_bound(stream);
+        let _ = host_bound(stream, answer);
     });
 }
 
-fn host_bound(stream: kiri_vmm::VsockStream) -> io::Result<()> {
-    let res = host_bound_fd(stream.fd.as_raw_fd(), super::domains::routes, host_loopback(), |p| super::mirror::port() == Some(p));
+fn host_bound(stream: kiri_vmm::VsockStream, answer: bool) -> io::Result<()> {
+    let res = host_bound_fd(stream.fd.as_raw_fd(), answer, super::domains::routes, host_loopback(), |p| super::mirror::port() == Some(p));
     shutdown_fd(stream.fd.as_raw_fd(), libc::SHUT_RDWR);
     drop(stream);
     res
@@ -2301,6 +2311,7 @@ fn host_bound(stream: kiri_vmm::VsockStream) -> io::Result<()> {
 
 fn host_bound_fd(
     guest_fd: std::os::fd::RawFd,
+    answer: bool,
     router: impl Fn(u16) -> bool,
     loopback_on: bool,
     kiris_own: impl Fn(u16) -> bool,
@@ -2312,6 +2323,12 @@ fn host_bound_fd(
     // which is what it would see from a real host too.
     let target = dial_loopback(port)?;
     relayed_tcp(&target)?;
+    if answer {
+        // SAFETY: one byte from a constant; nothing was written to the stream before.
+        if unsafe { libc::write(guest_fd, [1u8].as_ptr().cast(), 1) } != 1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
     relay_guest_target(guest_fd, target.as_raw_fd())
 }
 
@@ -5490,6 +5507,37 @@ mod tests {
 
     /// A host-bound UDP session is the TCP header and its checks, then
     /// datagrams framed both ways, until the guest ends the stream.
+    /// #1357: the guest lets the client in on this answer, and only then.
+    #[test]
+    fn a_held_connection_is_answered_once_the_port_took_it() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = server.local_addr().unwrap().port();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let ask = |port: u16| {
+            let (guest, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            peer.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+            let relay = std::thread::spawn(move || super::host_bound_fd(guest.as_raw_fd(), true, |_| false, true, |_| false));
+            peer.write_all(&[127, 0, 0, 1]).unwrap();
+            peer.write_all(&port.to_be_bytes()).unwrap();
+            (peer, relay)
+        };
+        let (mut peer, relay) = ask(open);
+        let mut b = [0u8; 3];
+        peer.read_exact(&mut b[..1]).unwrap();
+        assert_eq!(b[0], 1);
+        let (mut service, _) = server.accept().unwrap();
+        service.write_all(b"hi").unwrap();
+        peer.read_exact(&mut b[1..]).unwrap();
+        assert_eq!(&b[1..], b"hi", "then the service's bytes");
+        drop((service, peer));
+        let _ = relay.join().unwrap();
+
+        let (mut peer, relay) = ask(closed);
+        relay.join().unwrap().unwrap_err();
+        assert_eq!(peer.read(&mut b).unwrap(), 0, "closed, with no answer");
+    }
+
     #[test]
     fn host_udp_relays_framed_datagrams_to_the_loopback() {
         use std::io::{Read, Write};
@@ -7553,7 +7601,7 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
 
             let t0 = Instant::now();
             let relay_t = std::thread::spawn(move || {
-                super::host_bound_fd(guest_server.as_raw_fd(), |_| false, true, |_| false).unwrap();
+                super::host_bound_fd(guest_server.as_raw_fd(), false, |_| false, true, |_| false).unwrap();
                 super::shutdown_fd(guest_server.as_raw_fd(), libc::SHUT_RDWR);
                 drop(guest_server);
             });
@@ -7586,7 +7634,7 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
 
             let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
             let relay_t = std::thread::spawn(move || {
-                super::host_bound_fd(guest_server.as_raw_fd(), |_| false, true, |_| false).unwrap();
+                super::host_bound_fd(guest_server.as_raw_fd(), false, |_| false, true, |_| false).unwrap();
                 super::shutdown_fd(guest_server.as_raw_fd(), libc::SHUT_RDWR);
                 drop(guest_server);
             });
@@ -7623,7 +7671,7 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
 
             let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
             let relay_t = std::thread::spawn(move || {
-                super::host_bound_fd(guest_server.as_raw_fd(), |_| false, true, |_| false).unwrap();
+                super::host_bound_fd(guest_server.as_raw_fd(), false, |_| false, true, |_| false).unwrap();
                 super::shutdown_fd(guest_server.as_raw_fd(), libc::SHUT_RDWR);
                 drop(guest_server);
             });
@@ -7670,7 +7718,7 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
 
             let (guest_client, guest_server) = UnixStream::pair().unwrap();
             let relay_t = std::thread::spawn(move || {
-                super::host_bound_fd(guest_server.as_raw_fd(), |_| false, true, |_| false).unwrap();
+                super::host_bound_fd(guest_server.as_raw_fd(), false, |_| false, true, |_| false).unwrap();
                 super::shutdown_fd(guest_server.as_raw_fd(), libc::SHUT_RDWR);
                 drop(guest_server);
             });
@@ -7716,7 +7764,7 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
                     handles.push(std::thread::spawn(move || {
                         let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
                         let relay = std::thread::spawn(move || {
-                            super::host_bound_fd(guest_server.as_raw_fd(), |_| false, true, |_| false).unwrap();
+                            super::host_bound_fd(guest_server.as_raw_fd(), false, |_| false, true, |_| false).unwrap();
                             super::shutdown_fd(guest_server.as_raw_fd(), libc::SHUT_RDWR);
                             drop(guest_server);
                         });

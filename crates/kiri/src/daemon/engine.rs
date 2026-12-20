@@ -3765,6 +3765,7 @@ impl Engine {
         })?);
         // host.docker.internal: the guest dials back for each connection.
         vm.listen(super::ports::HOST_BOUND_PORT, Box::new(super::ports::serve_host_bound))?;
+        vm.listen(kiri_proto::HOST_HELD_PORT, Box::new(super::ports::serve_host_held))?;
         // And for each client address sending UDP there.
         vm.listen(super::ports::HOST_UDP_PORT, Box::new(super::ports::serve_host_udp))?;
         if !super::ports::host_loopback() {

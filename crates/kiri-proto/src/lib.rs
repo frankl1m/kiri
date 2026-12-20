@@ -801,6 +801,11 @@ pub const BUILD_SSH_PORT: u32 = 1041;
 /// framed `u16 len | bytes`, as for a published UDP port's sessions.
 pub const HOST_UDP_PORT: u32 = 1042;
 
+/// vsock port of the host's relay for connections to `host.docker.internal`
+/// that wait for its answer (#1357): the agent sends `ip[4] port[2]`, the
+/// host sends 1 once it is connected to that port, or closes; then bytes.
+pub const HOST_HELD_PORT: u32 = 1043;
+
 pub mod crilog;
 pub mod layertar;
 

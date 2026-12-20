@@ -8,16 +8,18 @@
 //! port.
 //!
 //! ```text
-//! prerouting, output: ip daddr <host> tcp dport != 53  mark = the port asked for
-//! (nat sends it to the relay; input's filters drop what may not reach it)
-//! input: tcp dport <relay>, SYN, with that mark        queue
-//! input, next: mark == REFUSED                         reject with tcp reset
+//! input: tcp dport <relay>, SYN, ct original ip daddr <host>
+//!                           mark = the port asked for, queue
+//! input, next: mark = refused, and that port
+//!                           tcp dport set <port> reject with tcp reset
 //! ```
 //!
-//! It is held after input's filters, not before: the relay must not connect
-//! to the host for a container those filters keep away from it.
+//! It is held last in input, after the filters: the relay must not connect
+//! to the host for a container those keep away from it. The refusal puts back
+//! the port nat changed: with br_netfilter a reset to a bridge leaves past
+//! nat, and from another port the client would ignore it.
 
-use crate::netlink::{Msg, QueuedPacket, nfgen};
+use crate::netlink::{Msg, NF_ACCEPT, Queue, QueuedPacket, nfgen};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -26,24 +28,24 @@ use std::time::{Duration, Instant};
 pub const QUEUES: std::ops::Range<u16> = 13570..13574;
 /// What the relay needs of a packet: the IP header and the TCP one.
 pub const COPY_RANGE: u32 = 120;
-/// The mark of a held packet: this, and the port asked for in its low half.
+/// The marks of a packet held and of one refused: these, and the port asked
+/// for in the low half, as on the wire.
 const HELD: u32 = 0x4b49_0000;
-/// The mark of one whose connection the host refused. Above any `HELD` one.
-pub const REFUSED: u32 = 0x4b4a_0000;
-const _: () = assert!(REFUSED > HELD | 0xffff);
+const REFUSED: u32 = 0x4b4a_0000;
 
-/// Priorities in the hooks: marked before nat (-100) changes the port, held
-/// after the filters (0) and refused after that.
-pub const MARK_PRIORITY: i32 = -150;
-pub const HOLD_PRIORITY: i32 = 10;
-pub const REFUSE_PRIORITY: i32 = 11;
+/// Priorities in input: after the filters (0; firewalld's 10) and after nat
+/// (100) may have given the client another port, which is the relay's view.
+pub const HOLD_PRIORITY: i32 = 120;
+pub const REFUSE_PRIORITY: i32 = 121;
 
 /// At most this many at once; more are taken as if nothing held them.
 const MAX: usize = 256;
+/// And this many of one client, so that it can't use up the others'.
+const MAX_EACH: usize = 64;
 /// The host's own limit for a connection is 10 s, for each of IPv4 and IPv6.
 const ANSWER_WAIT: Duration = Duration::from_secs(21);
-/// From the packet going on to its connection being accepted.
-const CLAIM_WAIT: Duration = Duration::from_secs(10);
+/// From the packet going on to its connection being accepted: all in here.
+const CLAIM_WAIT: Duration = Duration::from_secs(2);
 
 const NLM_F_ACK: u16 = 0x4;
 const NLM_F_CREATE: u16 = 0x400;
@@ -51,11 +53,9 @@ const NLM_F_APPEND: u16 = 0x800;
 const NEWRULE: u16 = (10 << 8) | 6; // NFNL_SUBSYS_NFTABLES, NFT_MSG_NEWRULE
 const NFPROTO_IPV4: u8 = 2;
 const META_MARK: u32 = 3;
-const META_IIFNAME: u32 = 6;
 const META_L4PROTO: u32 = 16;
 const TCP: u8 = 6;
 const EQ: u32 = 0;
-const NEQ: u32 = 1;
 
 fn rule(table: &str, chain: &str) -> Msg {
     let mut m = Msg::new(NEWRULE, NLM_F_ACK | NLM_F_CREATE | NLM_F_APPEND);
@@ -63,72 +63,41 @@ fn rule(table: &str, chain: &str) -> Msg {
     m
 }
 
-/// Loads `meta key` into register 1.
-fn meta(m: &mut Msg, key: u32) {
-    m.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, key).end().end();
+/// Loads the connection's `key` as the client sent it, before nat.
+fn ct_original(m: &mut Msg, key: u32) {
+    m.nest(1).attr_str(1, "ct").nest(2).attr_be32(1, 1).attr_be32(2, key).attr(3, &[0]).end().end();
 }
 
-/// Loads `len` bytes at `offset` of header `base` (1 network, 2 transport).
-fn payload(m: &mut Msg, base: u32, offset: u32, len: u32) {
-    m.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, base).attr_be32(3, offset).attr_be32(4, len).end().end();
-}
-
-fn cmp(m: &mut Msg, op: u32, data: &[u8]) {
-    m.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, op).nest(3).attr(1, data).end().end().end();
-}
-
-/// Register 1 = (register 1 & mask) ^ xor.
-fn bitwise(m: &mut Msg, mask: &[u8], xor: &[u8]) {
-    m.nest(1).attr_str(1, "bitwise").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, mask.len() as u32);
-    m.nest(4).attr(1, mask).end().nest(5).attr(1, xor).end().end().end();
-}
-
-/// `[iifname "kiri*"] ip daddr <host> tcp dport != 53 meta mark set <HELD, dport>`.
-pub fn mark_rule(table: &str, chain: &str, host: [u8; 4], from_bridges: bool) -> Msg {
+/// `tcp dport <relay> tcp flags & (syn|ack) == syn ct original ip daddr <host>
+/// meta mark set <HELD, ct original proto-dst> queue num <queue> bypass`:
+/// with nobody on the queue, packets pass.
+pub fn hold_rule(table: &str, chain: &str, host: [u8; 4], relay: u16, queue: u16) -> Msg {
+    const CT_DST: u32 = 9;
+    const CT_PROTO_DST: u32 = 12;
     let mut m = rule(table, chain);
-    if from_bridges {
-        meta(&mut m, META_IIFNAME);
-        cmp(&mut m, EQ, b"kiri");
-    }
-    payload(&mut m, 1, 16, 4);
-    cmp(&mut m, EQ, &host);
-    meta(&mut m, META_L4PROTO);
-    cmp(&mut m, EQ, &[TCP]);
-    payload(&mut m, 2, 2, 2);
-    cmp(&mut m, NEQ, &53u16.to_be_bytes());
+    m.nft_meta(META_L4PROTO).nft_cmp(EQ, &[TCP]);
+    m.nft_payload(2, 2, 2).nft_cmp(EQ, &relay.to_be_bytes());
+    m.nft_payload(2, 13, 1).nft_bitwise(&[0x12], &[0]).nft_cmp(EQ, &[0x02]);
+    ct_original(&mut m, CT_DST);
+    m.nft_cmp(EQ, &host);
+    ct_original(&mut m, CT_PROTO_DST);
     // The port is the register's first two bytes, as on the wire.
-    bitwise(&mut m, &[0xff, 0xff, 0, 0], &HELD.to_le_bytes());
+    m.nft_bitwise(&[0xff, 0xff, 0, 0], &HELD.to_le_bytes());
     m.nest(1).attr_str(1, "meta").nest(2).attr_be32(2, META_MARK).attr_be32(3, 1).end().end();
-    m.end();
-    m
-}
-
-/// `tcp dport <relay> tcp flags & (syn|ack) == syn meta mark & 0xffff0000 == HELD
-/// queue num <queue> bypass`: with nobody on the queue, packets pass.
-pub fn hold_rule(table: &str, chain: &str, relay: u16, queue: u16) -> Msg {
-    let mut m = rule(table, chain);
-    meta(&mut m, META_L4PROTO);
-    cmp(&mut m, EQ, &[TCP]);
-    payload(&mut m, 2, 2, 2);
-    cmp(&mut m, EQ, &relay.to_be_bytes());
-    payload(&mut m, 2, 13, 1);
-    bitwise(&mut m, &[0x12], &[0]);
-    cmp(&mut m, EQ, &[0x02]);
-    meta(&mut m, META_MARK);
-    bitwise(&mut m, &[0, 0, 0xff, 0xff], &[0; 4]);
-    cmp(&mut m, EQ, &HELD.to_le_bytes());
     m.nest(1).attr_str(1, "queue").nest(2).attr(1, &queue.to_be_bytes()).attr(2, &1u16.to_be_bytes()).attr(3, &1u16.to_be_bytes()).end().end();
     m.end();
     m
 }
 
-/// `meta mark REFUSED meta l4proto tcp reject with tcp reset`.
+/// `meta l4proto tcp meta mark & 0xffff0000 == REFUSED tcp dport set <the
+/// mark's port> reject with tcp reset`.
 pub fn refuse_rule(table: &str, chain: &str) -> Msg {
     let mut m = rule(table, chain);
-    meta(&mut m, META_MARK);
-    cmp(&mut m, EQ, &REFUSED.to_le_bytes());
-    meta(&mut m, META_L4PROTO);
-    cmp(&mut m, EQ, &[TCP]);
+    m.nft_meta(META_L4PROTO).nft_cmp(EQ, &[TCP]);
+    m.nft_meta(META_MARK).nft_bitwise(&[0, 0, 0xff, 0xff], &[0; 4]).nft_cmp(EQ, &REFUSED.to_le_bytes());
+    m.nft_meta(META_MARK);
+    // Register 1's first two bytes to the transport header's 2, with its checksum at 16.
+    m.nest(1).attr_str(1, "payload").nest(2).attr_be32(2, 2).attr_be32(3, 2).attr_be32(4, 2).attr_be32(5, 1).attr_be32(6, 1).attr_be32(7, 16).end().end();
     m.nest(1).attr_str(1, "reject").nest(2).attr_be32(1, 1).attr(2, &[0]).end().end();
     m.end();
     m
@@ -155,7 +124,7 @@ pub fn key(p: &QueuedPacket) -> Option<Key> {
 
 #[derive(Debug)]
 struct Held<C> {
-    /// The queued packets: the first, and the client's retries.
+    /// The queued packets' ids: the first, and the client's retries.
     packets: Vec<u32>,
     conn: C,
     since: Instant,
@@ -186,7 +155,10 @@ impl<C> Holds<C> {
                 h.packets.push(id);
                 Some(false)
             }
-            None => (self.0.len() >= MAX).then_some(true),
+            None => {
+                let its = self.0.keys().filter(|k| k.client.0 == key.client.0).count();
+                (self.0.len() >= MAX || its >= MAX_EACH).then_some(true)
+            }
         }
     }
 
@@ -221,14 +193,43 @@ impl<C> Holds<C> {
     }
 
     /// Forgets what waited too long: the packets to refuse, and the connections.
-    pub fn expire(&mut self, now: Instant) -> (Vec<u32>, Vec<C>) {
+    pub fn expire(&mut self, now: Instant) -> (Vec<(Key, Vec<u32>)>, Vec<C>) {
         let late = |h: &mut Held<C>| now.saturating_duration_since(h.since) >= if h.open { CLAIM_WAIT } else { ANSWER_WAIT };
         let (mut packets, mut conns) = (Vec::new(), Vec::new());
-        for (_, h) in self.0.extract_if(|_, h| late(h)) {
-            packets.extend(h.packets);
+        for (key, h) in self.0.extract_if(|_, h| late(h)) {
+            if !h.open {
+                packets.push((key, h.packets));
+            }
             conns.push(h.conn);
         }
         (packets, conns)
+    }
+}
+
+/// Lets `packets` of `key` go on, or has the client's connection refused.
+pub fn release(queue: &Queue, key: Key, packets: &[u32], open: bool) {
+    let [hi, lo] = key.port.to_be_bytes();
+    let refused = REFUSED | u32::from_le_bytes([hi, lo, 0, 0]);
+    for &p in packets {
+        queue.verdict(p, NF_ACCEPT, (!open).then_some(refused));
+    }
+}
+
+/// A packet from the queue: a new connection waits for the one `connect`
+/// makes to the host's port; with `None` it goes on unheld.
+pub fn take<C>(holds: &mut Holds<C>, queue: &Queue, p: &QueuedPacket, now: Instant, connect: impl FnOnce(Key) -> Option<C>) {
+    let on = match key(p) {
+        None => true,
+        Some(key) => holds.seen(key, p.id).unwrap_or_else(|| match connect(key) {
+            Some(conn) => {
+                holds.hold(key, p.id, conn, now);
+                false
+            }
+            None => true,
+        }),
+    };
+    if on {
+        queue.verdict(p.id, NF_ACCEPT, None);
     }
 }
 
@@ -282,10 +283,17 @@ mod tests {
         h.hold(open, 2, 'b', now);
         h.answer(open, true, now);
         assert_eq!(h.expire(now + CLAIM_WAIT), (vec![], vec!['b']), "never accepted");
-        assert_eq!(h.expire(now + ANSWER_WAIT), (vec![1], vec!['a']), "never answered");
-        for port in 0..MAX as u16 {
-            h.hold(Key { port, ..K }, 1, 'c', now);
+        assert_eq!(h.expire(now + ANSWER_WAIT), (vec![(K, vec![1])], vec!['a']), "never answered");
+        let from = |client: u8, port: u16| Key { client: ([172, 18, 0, client], port), port: 80 };
+        for port in 0..MAX_EACH as u16 {
+            assert_eq!(h.seen(from(1, port), 1), None);
+            h.hold(from(1, port), 1, 'c', now);
         }
-        assert_eq!(h.seen(Key { port: 9999, ..K }, 1), Some(true), "full: taken as before");
+        assert_eq!(h.seen(from(1, 999), 1), Some(true), "one client's limit: taken as before");
+        assert_eq!(h.seen(from(2, 999), 1), None, "not the next one's");
+        for n in MAX_EACH..MAX {
+            h.hold(from(3 + (n / MAX_EACH) as u8, n as u16), 1, 'c', now);
+        }
+        assert_eq!(h.seen(from(2, 999), 1), Some(true), "full");
     }
 }

@@ -27,7 +27,7 @@ use kiri_common::frame::{header, read_frame};
 #[cfg(target_os = "linux")]
 use kiri_common::{
     held::{self, Holds, Key},
-    netlink::{NF_ACCEPT, Queue},
+    netlink::Queue,
 };
 use std::collections::HashMap;
 use std::io::{self, BufReader, Read, Write};
@@ -597,19 +597,13 @@ impl Gate {
         self.holds.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn release(&self, packets: &[u32], open: bool) {
-        for &p in packets {
-            self.queue.verdict(p, NF_ACCEPT, (!open).then_some(held::REFUSED));
-        }
-    }
-
     /// Windows said whether connection `id` is made.
     fn answer(&self, id: u32, open: bool) {
         let mut holds = self.holds();
         let key = holds.waiting().find(|(_, c)| c.0 == id).map(|(k, _)| k);
         if let Some(key) = key {
             let packets = holds.answer(key, open, Instant::now());
-            self.release(&packets, open);
+            held::release(&self.queue, key, &packets, open);
         }
     }
 
@@ -629,39 +623,37 @@ impl Gate {
                 return;
             }
             let (late, gone) = self.holds().expire(Instant::now());
-            self.release(&late, false);
-            for (id, _) in gone {
+            for (key, packets) in late {
+                held::release(&self.queue, key, &packets, false);
+            }
+            // Their receivers go first: one that is full stops the frames' reader.
+            let gone: Vec<u32> = gone.into_iter().map(|(id, _)| id).collect();
+            for id in gone {
                 conns.close(id);
                 let _ = send(out, CLOSE, id, &[]);
             }
             for p in packets {
-                let Some(key) = held::key(&p) else {
-                    self.release(&[p.id], true);
-                    continue;
-                };
-                let mut holds = self.holds();
-                match holds.seen(key, p.id) {
-                    Some(true) => self.release(&[p.id], true),
-                    Some(false) => {}
-                    None => {
-                        let id = next.fetch_add(1, Ordering::SeqCst);
-                        let Some(rx) = conns.open(id) else { return };
-                        holds.hold(key, p.id, (id, rx), Instant::now());
-                        // Not while `out` may wait: `answer` needs the lock.
-                        drop(holds);
-                        let [hi, lo] = key.port.to_be_bytes();
-                        if send(out, OPEN, id, &[hi, lo, 1]).is_err() {
-                            return;
-                        }
+                let mut ask = None;
+                held::take(&mut self.holds(), &self.queue, &p, Instant::now(), |key| {
+                    let id = next.fetch_add(1, Ordering::SeqCst);
+                    ask = Some((id, key.port));
+                    conns.open(id).map(|rx| (id, rx))
+                });
+                // Without the lock: `out` may wait, and `answer` needs it.
+                if let Some((id, port)) = ask {
+                    let [hi, lo] = port.to_be_bytes();
+                    if send(out, OPEN, id, &[hi, lo, 1]).is_err() {
+                        self.answer(id, false);
+                        conns.close(id);
                     }
                 }
             }
         }
     }
 
-    /// The relay's connection already made for the one accepted as `s`.
-    fn claim(&self, s: &TcpStream, port: u16) -> Option<(u32, Receiver<Op>)> {
-        let std::net::SocketAddr::V4(peer) = s.peer_addr().ok()? else { return None };
+    /// The relay's connection already made for the client at `peer`.
+    fn claim(&self, peer: std::net::SocketAddr, port: u16) -> Option<(u32, Receiver<Op>)> {
+        let std::net::SocketAddr::V4(peer) = peer else { return None };
         self.holds().claim(Key { client: (peer.ip().octets(), peer.port()), port })
     }
 }
@@ -699,8 +691,9 @@ fn serve_host_gateway(
     }
     let (conns, out, next) = (conns.clone(), out.clone(), next.clone());
     std::thread::Builder::new().name("kiri-hostrelay-gw".into()).spawn(move || {
-        for s in listener.incoming() {
-            let s = match s {
+        loop {
+            // With its address: one that was reset already can't give it.
+            let (s, peer) = match listener.accept() {
                 Ok(s) => s,
                 Err(e) => {
                     if e.kind() != io::ErrorKind::Interrupted {
@@ -713,7 +706,7 @@ fn serve_host_gateway(
                 let _ = s.shutdown(Shutdown::Both);
                 continue;
             };
-            if let Some((id, rx)) = gate.as_ref().and_then(|g| g.claim(&s, target)) {
+            if let Some((id, rx)) = gate.as_ref().and_then(|g| g.claim(peer, target)) {
                 attach(&conns, &out, id, rx, s);
                 continue;
             }
@@ -818,6 +811,8 @@ mod host_net {
 
     pub const TABLE: &str = "kiri_host";
     const BRIDGE_PREFIX: &[u8] = b"kiri";
+    const META_IIFNAME: u32 = 6;
+    const META_L4PROTO: u32 = 16;
     /// Runs after conntrack (-200) and before `table ip kiri` (-100) so
     /// host-gateway traffic is never caught by published-port DNAT rules.
     const NAT_PRIORITY: i32 = -110;
@@ -960,19 +955,11 @@ mod host_net {
         rule.attr_str(1, TABLE).attr_str(2, chain);
         rule.nest(4);
         if from_bridges {
-            // meta iifname (6) => reg 1; cmp eq "kiri" prefix
-            rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 6).end().end();
-            rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
+            rule.nft_meta(META_IIFNAME).nft_cmp(0, BRIDGE_PREFIX);
         }
-        // payload network header + 16 (daddr), 4 bytes => reg 1; cmp eq addr
-        rule.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 16).attr_be32(4, 4).end().end();
-        rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &addr).end().end().end();
-        // meta l4proto (16) => reg 1; cmp eq tcp
-        rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 16).end().end();
-        rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &[libc::IPPROTO_TCP as u8]).end().end().end();
-        // payload transport header + 2 (dport), 2 bytes => reg 1; cmp neq 53
-        rule.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, 2).attr_be32(3, 2).attr_be32(4, 2).end().end();
-        rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 1).nest(3).attr(1, &53u16.to_be_bytes()).end().end().end();
+        rule.nft_payload(1, 16, 4).nft_cmp(0, &addr); // ip daddr
+        rule.nft_meta(META_L4PROTO).nft_cmp(0, &[libc::IPPROTO_TCP as u8]);
+        rule.nft_payload(2, 2, 2).nft_cmp(1, &53u16.to_be_bytes()); // dport
         // immediate reg 1 = addr, reg 2 = port; nat dnat ip addr reg 1 proto reg 2
         rule.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 1).nest(2).attr(1, &addr).end().end().end();
         rule.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 2).nest(2).attr(1, &port.to_be_bytes()).end().end().end();
@@ -989,15 +976,9 @@ mod host_net {
         let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | NLM_F_APPEND);
         rule.attr_str(1, TABLE).attr_str(2, "input");
         rule.nest(4);
-        // payload network header + 16 (daddr), 4 bytes => reg 1; cmp eq addr
-        rule.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 16).attr_be32(4, 4).end().end();
-        rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &addr).end().end().end();
-        // meta iifname (6) => reg 1; cmp neq "kiri" prefix
-        rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 6).end().end();
-        rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 1).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
-        // meta iifname (6) => reg 1; cmp neq "lo" exact (16-byte NUL-padded)
-        rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 6).end().end();
-        rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 1).nest(3).attr(1, &lo_full).end().end().end();
+        rule.nft_payload(1, 16, 4).nft_cmp(0, &addr); // ip daddr
+        rule.nft_meta(META_IIFNAME).nft_cmp(1, BRIDGE_PREFIX);
+        rule.nft_meta(META_IIFNAME).nft_cmp(1, &lo_full); // exactly "lo"
         // verdict DROP
         rule.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 0).nest(2).nest(2).attr_be32(1, libc::NF_DROP as u32).end().end().end().end();
         rule.end();
@@ -1030,13 +1011,9 @@ mod host_net {
         ];
         if let Some(queue) = queue {
             batch.extend([
-                chain("mark_pre", 0, held::MARK_PRIORITY, "filter"),
-                chain("mark_out", 3, held::MARK_PRIORITY, "filter"),
                 chain("hold", 1, held::HOLD_PRIORITY, "filter"),
                 chain("refuse", 1, held::REFUSE_PRIORITY, "filter"),
-                held::mark_rule(TABLE, "mark_pre", addr, true),
-                held::mark_rule(TABLE, "mark_out", addr, false),
-                held::hold_rule(TABLE, "hold", port, queue),
+                held::hold_rule(TABLE, "hold", addr, port, queue),
                 held::refuse_rule(TABLE, "refuse"),
             ]);
         }
@@ -1124,17 +1101,26 @@ pub fn dial_side_with_host(
     Ok(())
 }
 
-/// This machine's loopback at `port`: `127.0.0.1` first, falling back to
-/// `[::1]` on `ConnectionRefused` (for IPv6-only localhost servers such as
-/// Node/Vite on Windows).
+/// How long `127.0.0.1` has before `[::1]` is tried too.
+const V4_FIRST: Duration = Duration::from_millis(200);
+
+/// This machine's loopback at `port`: `127.0.0.1`, and `[::1]` for IPv6-only
+/// localhost servers such as Node/Vite on Windows. Not one after the other:
+/// Windows takes 2 s to say a port is closed, and the client waits for this.
 fn dial(port: u16) -> io::Result<TcpStream> {
     let wait = Duration::from_secs(5);
-    match TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), wait) {
+    let (tx, v4) = std::sync::mpsc::channel();
+    std::thread::Builder::new().spawn(move || {
+        let _ = tx.send(TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), wait));
+    })?;
+    let first = v4.recv_timeout(V4_FIRST);
+    if let Ok(Ok(s)) = first {
+        return Ok(s);
+    }
+    match TcpStream::connect_timeout(&(std::net::Ipv6Addr::LOCALHOST, port).into(), wait) {
         Ok(s) => Ok(s),
-        Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionRefused | io::ErrorKind::AddrNotAvailable) => {
-            TcpStream::connect_timeout(&(std::net::Ipv6Addr::LOCALHOST, port).into(), wait).map_err(|_| e)
-        }
-        Err(e) => Err(e),
+        // What 127.0.0.1 said, or will say.
+        Err(e) => first.ok().or_else(|| v4.recv().ok()).unwrap_or(Err(e)),
     }
 }
 
@@ -1171,6 +1157,25 @@ pub fn run() -> io::Result<()> {
     crate::daemon::raise_open_files();
     let out: Out = Arc::new(Mutex::new(io::stdout()));
     listen_side(io::stdin(), &out)
+}
+
+#[cfg(test)]
+mod dialling {
+    use super::*;
+
+    /// #1357: the client waits for this, so one address must not wait for the
+    /// other's refusal, which takes Windows 2 s.
+    #[test]
+    fn neither_loopback_waits_for_the_other() {
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let t = std::time::Instant::now();
+        assert_eq!(dial(closed).unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
+        assert!(t.elapsed() < Duration::from_millis(3500), "closed: {:?}", t.elapsed());
+        let Ok(v6) = TcpListener::bind("[::1]:0") else { return };
+        let t = std::time::Instant::now();
+        dial(v6.local_addr().unwrap().port()).unwrap();
+        assert!(t.elapsed() < Duration::from_millis(1500), "IPv6 only: {:?}", t.elapsed());
+    }
 }
 
 #[cfg(test)]
@@ -1760,7 +1765,7 @@ mod tests {
     fn host_gateway_nft_batch_matches_bridges_output_and_guards_input() {
         let batch = host_net::install_batch(WSL_HOST_ADDR, 45678, None);
         assert_eq!(batch.len(), 11);
-        assert_eq!(host_net::install_batch(WSL_HOST_ADDR, 45678, Some(1)).len(), 19, "the chains and rules that hold");
+        assert_eq!(host_net::install_batch(WSL_HOST_ADDR, 45678, Some(1)).len(), 15, "the chains and rules that hold");
         let has = |m: &kiri_common::netlink::Msg, needle: &[u8]| m.buf.windows(needle.len()).any(|w| w == needle);
         let pre = &batch[7];
         let out = &batch[8];
@@ -1813,8 +1818,11 @@ mod tests {
                 Ok(())
             });
         }
-        match again.status() {
-            Ok(status) => assert!(status.success(), "{status}"),
+        match again.output() {
+            Ok(o) => {
+                let said = String::from_utf8_lossy(&o.stdout);
+                assert!(o.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&o.stderr));
+            }
             Err(e) => eprintln!("skipped: no network of its own here: {e}"),
         }
         false
@@ -1844,21 +1852,7 @@ mod tests {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let open = server.local_addr().unwrap().port();
         let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let taken = Arc::new(AtomicU32::new(0));
-        let t = taken.clone();
-        std::thread::spawn(move || {
-            for s in server.incoming() {
-                t.fetch_add(1, Ordering::SeqCst);
-                std::thread::spawn(move || {
-                    let mut s = s.unwrap();
-                    // Speaks first, as SSH or MySQL do: it can arrive before the client is let in.
-                    s.write_all(b"hi ").unwrap();
-                    let mut got = Vec::new();
-                    s.read_to_end(&mut got).unwrap();
-                    s.write_all(&got).unwrap();
-                });
-            }
-        });
+        let taken = echo(server);
 
         let out = gateway(&listen_host());
         let clients: Vec<_> = (0..40u32)
@@ -1884,5 +1878,120 @@ mod tests {
         // A Windows end from before this one doesn't answer: taken at once, as then.
         let _old = gateway(&WSL_HOST_ADDR);
         connect(closed).expect("without answers every port is let in");
+    }
+
+    /// A service that speaks first, as SSH or MySQL do (it can arrive before
+    /// the client is let in), then sends back what it gets; how many it took.
+    #[cfg(target_os = "linux")]
+    fn echo(server: TcpListener) -> Arc<AtomicU32> {
+        let taken = Arc::new(AtomicU32::new(0));
+        let t = taken.clone();
+        std::thread::spawn(move || {
+            for s in server.incoming() {
+                t.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut s = s.ok()?;
+                    s.write_all(b"hi ").ok()?;
+                    let mut got = Vec::new();
+                    s.read_to_end(&mut got).ok()?;
+                    s.write_all(&got).ok()
+                });
+            }
+        });
+        taken
+    }
+
+    /// The relay pairs each client with the connection made for it: also two
+    /// from one source port, which conntrack gives another, and one that
+    /// resets before it is accepted. A miss makes a second connection.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn each_gateway_client_makes_one_connection() {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        if !in_own_network("hostrelay::tests::each_gateway_client_makes_one_connection") {
+            return;
+        }
+        let servers = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+        let ports = servers.each_ref().map(|s| s.local_addr().unwrap().port());
+        let taken = servers.map(echo);
+        let count = || taken.iter().map(|t| t.load(Ordering::SeqCst)).sum::<u32>();
+        let _out = gateway(&listen_host());
+
+        let from = |source: u16, port: u16| {
+            // SAFETY: a socket of its own, with valid addresses and options.
+            unsafe {
+                let s = TcpStream::from_raw_fd(libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0));
+                let one: libc::c_int = 1;
+                libc::setsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR, (&raw const one).cast(), 4);
+                let call = |f: unsafe extern "C" fn(libc::c_int, *const libc::sockaddr, libc::socklen_t) -> libc::c_int, ip: [u8; 4], port: u16| {
+                    let mut a: libc::sockaddr_in = std::mem::zeroed();
+                    a.sin_family = libc::AF_INET as _;
+                    a.sin_port = port.to_be();
+                    a.sin_addr.s_addr = u32::from_ne_bytes(ip);
+                    assert_eq!(f(s.as_raw_fd(), (&raw const a).cast(), 16), 0, "{}", io::Error::last_os_error());
+                };
+                call(libc::bind, [0; 4], source);
+                call(libc::connect, WSL_HOST_ADDR, port);
+                s
+            }
+        };
+        let pairs: Vec<_> = (0..5).map(|i| ports.map(|p| from(20_000 + i, p))).collect();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(count(), 10, "two from one source port");
+        drop(pairs);
+
+        for i in 0..40 {
+            let s = from(21_000 + i, ports[0]);
+            let l = libc::linger { l_onoff: 1, l_linger: 0 };
+            // SAFETY: a valid option on an open socket; its close then resets.
+            unsafe { libc::setsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, (&raw const l).cast(), std::mem::size_of_val(&l) as _) };
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(count(), 50, "reset at once");
+    }
+
+    /// From a container's network, over a bridge: the refusal has to come from
+    /// the port asked for, also with br_netfilter, where it isn't translated back.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_closed_port_is_refused_to_a_bridged_container() {
+        if !in_own_network("hostrelay::tests::a_closed_port_is_refused_to_a_bridged_container") {
+            return;
+        }
+        let ip = |args: &str| assert!(std::process::Command::new("ip").args(args.split(' ')).status().is_ok_and(|s| s.success()), "ip {args}");
+        if std::process::Command::new("ip").arg("-V").output().is_err() {
+            eprintln!("skipped: no ip command here");
+            return;
+        }
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = server.local_addr().unwrap().port();
+        echo(server);
+        let _out = gateway(&listen_host());
+        ip("link add kiri0 type bridge");
+        ip("addr add 172.30.0.1/24 dev kiri0");
+        ip("link set kiri0 up");
+        for (n, filtered) in ["1", "0"].into_iter().enumerate() {
+            // Not there without the module: then only the plain way is tried.
+            let _ = std::fs::write("/proc/sys/net/bridge/bridge-nf-call-iptables", filtered);
+            let (tid, (go, ready)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+            let container = std::thread::spawn(move || {
+                // SAFETY: this thread's own network, and its own id.
+                tid.0.send(unsafe { assert_eq!(libc::unshare(libc::CLONE_NEWNET), 0); libc::gettid() }).unwrap();
+                ready.recv().unwrap();
+                ip(&format!("addr add 172.30.0.1{n}/24 dev c{n}"));
+                ip(&format!("link set c{n} up"));
+                ip("route add default via 172.30.0.1");
+                let connect = |port: u16| TcpStream::connect_timeout(&(WSL_HOST_ADDR, port).into(), Duration::from_secs(5));
+                connect(open).unwrap();
+                let e = connect(1).expect_err("a closed port looked open");
+                assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused, "bridge-nf-call-iptables={filtered}: {e}");
+            });
+            let peer = tid.1.recv().unwrap();
+            ip(&format!("link add v{n} type veth peer name c{n} netns {peer}"));
+            ip(&format!("link set v{n} master kiri0"));
+            ip(&format!("link set v{n} up"));
+            go.send(()).unwrap();
+            container.join().unwrap();
+        }
     }
 }

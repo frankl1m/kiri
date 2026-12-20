@@ -840,6 +840,15 @@ fn install_nat(nat: Nat) -> io::Result<()> {
         )
     };
     let r = match attempt() {
+        // No nft_queue or nft_reject, which takes the whole table with it.
+        Err(e) if nat.redirect && netlink::host_held() && e.raw_os_error() == Some(libc::ENOENT) => {
+            eprintln!("kiri-init: this kernel can't hold connections; every port of the host's address looks open, as before");
+            netlink::disable_hold();
+            attempt()
+        }
+        r => r,
+    };
+    let r = match r {
         // The kernel has no nft_tproxy, and the `tproxy` rule takes the
         // whole table with it (ENOENT, as a missing nft_fib or nft_masq
         // does): built again without it.
