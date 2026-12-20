@@ -19,6 +19,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::Mutex;
 
+use kiri_common::netlink::{NF_ACCEPT, NF_DROP, Queue};
 use kiri_proto::{decode_icmp_frame, encode_icmp_frame};
 
 use super::sys;
@@ -35,30 +36,6 @@ const PEERS_PATH: &str = "/run/kiri-icmp-peers";
 const NETLINK_NETFILTER: libc::c_int = 12;
 const SOL_NETLINK: libc::c_int = 270;
 const NETLINK_NO_ENOBUFS: libc::c_int = 5;
-
-const NFNETLINK_V0: u8 = 0;
-const NFNL_SUBSYS_QUEUE: u16 = 3;
-const NFQNL_MSG_PACKET: u16 = 0;
-const NFQNL_MSG_VERDICT: u16 = 1;
-const NFQNL_MSG_CONFIG: u16 = 2;
-
-const NFQA_PACKET_HDR: u16 = 1;
-const NFQA_VERDICT_HDR: u16 = 2;
-const NFQA_MARK: u16 = 3;
-const NFQA_IFINDEX_INDEV: u16 = 5;
-const NFQA_PAYLOAD: u16 = 10;
-
-const NFQA_CFG_CMD: u16 = 1;
-const NFQA_CFG_PARAMS: u16 = 2;
-const NFQA_CFG_MASK: u16 = 4;
-const NFQA_CFG_FLAGS: u16 = 5;
-
-const NFQNL_CFG_CMD_BIND: u8 = 1;
-const NFQNL_COPY_PACKET: u8 = 2;
-const NFQA_CFG_F_FAIL_OPEN: u32 = 1 << 0;
-
-const NF_DROP: u32 = 0;
-const NF_ACCEPT: u32 = 1;
 
 const COPY_RANGE: u32 = 2048;
 const MAX_OUT_BUF: usize = 256 * 1024;
@@ -173,128 +150,6 @@ pub fn trusted_peer_matches(
         return false;
     }
     peers.get(&mark).is_some_and(|p| p.bridge_ifindex == indev && p.ip == src)
-}
-
-fn align4(n: usize) -> usize {
-    (n + 3) & !3
-}
-
-fn push_nla(buf: &mut Vec<u8>, attr_type: u16, payload: &[u8]) {
-    let len = (4 + payload.len()) as u16;
-    buf.extend_from_slice(&len.to_ne_bytes());
-    buf.extend_from_slice(&attr_type.to_ne_bytes());
-    buf.extend_from_slice(payload);
-    while !buf.len().is_multiple_of(4) {
-        buf.push(0);
-    }
-}
-
-fn build_nfq_msg(msg_type: u16, flags: u16, seq: u32, queue_num: u16, attrs: &[u8]) -> Vec<u8> {
-    let total = 16 + 4 + attrs.len();
-    let mut out = Vec::with_capacity(total);
-    // nlmsghdr (16 bytes)
-    out.extend_from_slice(&(total as u32).to_ne_bytes());
-    out.extend_from_slice(&((NFNL_SUBSYS_QUEUE << 8) | msg_type).to_ne_bytes());
-    out.extend_from_slice(&flags.to_ne_bytes());
-    out.extend_from_slice(&seq.to_ne_bytes());
-    out.extend_from_slice(&0u32.to_ne_bytes());
-    // nfgenmsg (4 bytes): family, version, res_id (BE queue number)
-    out.push(libc::AF_INET as u8);
-    out.push(NFNETLINK_V0);
-    out.extend_from_slice(&queue_num.to_be_bytes());
-    out.extend_from_slice(attrs);
-    out
-}
-
-pub fn build_nfq_config_bind(queue_num: u16, seq: u32) -> Vec<u8> {
-    let mut attrs = Vec::new();
-    // struct nfqnl_msg_config_cmd { u8 command; u8 _pad; __be16 pf; }
-    let mut cmd = [0u8; 4];
-    cmd[0] = NFQNL_CFG_CMD_BIND;
-    cmd[2..4].copy_from_slice(&(libc::AF_INET as u16).to_be_bytes());
-    push_nla(&mut attrs, NFQA_CFG_CMD, &cmd);
-    build_nfq_msg(NFQNL_MSG_CONFIG, (libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16, seq, queue_num, &attrs)
-}
-
-pub fn build_nfq_config_params(queue_num: u16, copy_range: u32, seq: u32) -> Vec<u8> {
-    let mut attrs = Vec::new();
-    // struct nfqnl_msg_config_params { __be32 copy_range; u8 copy_mode; }
-    let mut params = [0u8; 5];
-    params[0..4].copy_from_slice(&copy_range.to_be_bytes());
-    params[4] = NFQNL_COPY_PACKET;
-    push_nla(&mut attrs, NFQA_CFG_PARAMS, &params);
-    push_nla(&mut attrs, NFQA_CFG_MASK, &NFQA_CFG_F_FAIL_OPEN.to_be_bytes());
-    push_nla(&mut attrs, NFQA_CFG_FLAGS, &NFQA_CFG_F_FAIL_OPEN.to_be_bytes());
-    build_nfq_msg(NFQNL_MSG_CONFIG, (libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16, seq, queue_num, &attrs)
-}
-
-pub fn build_nfq_verdict(queue_num: u16, packet_id: u32, verdict: u32) -> Vec<u8> {
-    let mut attrs = Vec::new();
-    // struct nfqnl_msg_verdict_hdr { __be32 verdict; __be32 id; }
-    let mut vh = [0u8; 8];
-    vh[0..4].copy_from_slice(&verdict.to_be_bytes());
-    vh[4..8].copy_from_slice(&packet_id.to_be_bytes());
-    push_nla(&mut attrs, NFQA_VERDICT_HDR, &vh);
-    build_nfq_msg(NFQNL_MSG_VERDICT, libc::NLM_F_REQUEST as u16, 0, queue_num, &attrs)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NfqPacket {
-    pub id: u32,
-    pub mark: u32,
-    pub indev: u32,
-    pub payload: Vec<u8>,
-}
-
-/// Parses `NFQNL_MSG_PACKET` netlink messages from `buf`.
-pub fn parse_nfq_packets(buf: &[u8]) -> Vec<NfqPacket> {
-    let mut out = Vec::new();
-    let mut off = 0;
-    let want_type = (NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_PACKET;
-    while off + 16 <= buf.len() {
-        let nlmsg_len = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
-        if nlmsg_len < 16 || off + nlmsg_len > buf.len() {
-            break;
-        }
-        let nlmsg_type = u16::from_ne_bytes(buf[off + 4..off + 6].try_into().unwrap());
-        let msg = &buf[off..off + nlmsg_len];
-        if nlmsg_type == want_type && msg.len() >= 20 {
-            let mut aoff = 20;
-            let mut pkt_id: Option<u32> = None;
-            let mut mark: u32 = 0;
-            let mut indev: u32 = 0;
-            let mut payload: Option<&[u8]> = None;
-            while aoff + 4 <= msg.len() {
-                let nla_len = u16::from_ne_bytes(msg[aoff..aoff + 2].try_into().unwrap()) as usize;
-                let nla_type = u16::from_ne_bytes(msg[aoff + 2..aoff + 4].try_into().unwrap()) & 0x3fff;
-                if nla_len < 4 || aoff + nla_len > msg.len() {
-                    break;
-                }
-                let val = &msg[aoff + 4..aoff + nla_len];
-                match nla_type {
-                    NFQA_PACKET_HDR if val.len() >= 4 => {
-                        pkt_id = Some(u32::from_be_bytes(val[0..4].try_into().unwrap()));
-                    }
-                    NFQA_MARK if val.len() >= 4 => {
-                        mark = u32::from_be_bytes(val[0..4].try_into().unwrap());
-                    }
-                    NFQA_IFINDEX_INDEV if val.len() >= 4 => {
-                        indev = u32::from_be_bytes(val[0..4].try_into().unwrap());
-                    }
-                    NFQA_PAYLOAD => {
-                        payload = Some(val);
-                    }
-                    _ => {}
-                }
-                aoff += align4(nla_len);
-            }
-            if let (Some(id), Some(data)) = (pkt_id, payload) {
-                out.push(NfqPacket { id, mark, indev, payload: data.to_vec() });
-            }
-        }
-        off += align4(nlmsg_len);
-    }
-    out
 }
 
 /// Extracts `(src_ip, dst_ip, ttl, icmp_slice)` from a non-fragmented IPv4
@@ -437,45 +292,9 @@ impl SourceValidator {
     }
 }
 
-fn send_nfq_config_and_wait_ack(fd: RawFd, msg: &[u8], want_seq: u32) -> io::Result<()> {
-    // SAFETY: sending a valid netlink message on our owned netlink socket.
-    let n = unsafe { libc::send(fd, msg.as_ptr().cast(), msg.len(), 0) };
-    if n < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut buf = [0u8; 4096];
-    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-    let pr = loop {
-        // SAFETY: valid pollfd waiting up to 1s for netlink ACK during startup.
-        let r = unsafe { libc::poll(&mut pfd, 1, 1000) };
-        if r < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        break r;
-    };
-    if pr <= 0 {
-        return Err(io::Error::new(io::ErrorKind::TimedOut, "nfqueue config ack timed out"));
-    }
-    // SAFETY: reading ACK into stack buffer.
-    let r = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
-    if r < 20 {
-        return Err(if r < 0 { io::Error::last_os_error() } else { io::Error::other("short netlink ack") });
-    }
-    let nlmsg_type = u16::from_ne_bytes([buf[4], buf[5]]);
-    let nlmsg_seq = u32::from_ne_bytes([buf[8], buf[9], buf[10], buf[11]]);
-    if nlmsg_type == libc::NLMSG_ERROR as u16 && nlmsg_seq == want_seq {
-        let err = i32::from_ne_bytes([buf[16], buf[17], buf[18], buf[19]]);
-        if err == 0 {
-            return Ok(());
-        }
-        return Err(io::Error::from_raw_os_error(-err));
-    }
-    Ok(())
-}
-
 /// Guest-side non-blocking NFQUEUE + vsock + raw-injection ICMP echo relay.
 pub struct IcmpRelay {
-    nfq: OwnedFd,
+    nfq: Queue,
     raw: OwnedFd,
     vsock: Option<OwnedFd>,
     connecting: bool,
@@ -483,7 +302,6 @@ pub struct IcmpRelay {
     out_buf: Vec<u8>,
     in_buf: Vec<u8>,
     host_addr: [u8; 4],
-    queue_num: u16,
     validator: SourceValidator,
 }
 
@@ -502,7 +320,6 @@ impl IcmpRelay {
             out_buf: Vec::new(),
             in_buf: Vec::new(),
             host_addr,
-            queue_num: ICMP_NFQUEUE_NUM,
             validator: SourceValidator::default(),
         })
     }
@@ -591,37 +408,26 @@ impl IcmpRelay {
         }
     }
 
-    fn send_verdict(&self, packet_id: u32, verdict: u32) {
-        let msg = build_nfq_verdict(self.queue_num, packet_id, verdict);
-        // SAFETY: sending a verdict on our owned netlink socket.
-        let _ = unsafe { libc::send(self.nfq.as_raw_fd(), msg.as_ptr().cast(), msg.len(), libc::MSG_DONTWAIT) };
-    }
-
     fn drain_nfqueue(&mut self, dial: &mut impl FnMut() -> io::Result<(OwnedFd, bool)>) {
-        let mut buf = [0u8; 8192];
         let now_ns = sys::boottime_ns();
         for _ in 0..MAX_NFQ_PER_TICK {
-            // SAFETY: non-blocking recv on our owned NFQUEUE socket.
-            let n = unsafe { libc::recv(self.nfq.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
-            if n <= 0 {
-                break;
-            }
-            for pkt in parse_nfq_packets(&buf[..n as usize]) {
+            let Ok(packets) = self.nfq.packets() else { break };
+            for pkt in packets {
                 let fail_closed = if pkt.indev != 0 { NF_DROP } else { NF_ACCEPT };
                 let Some((src, dst, ttl, icmp)) = parse_ipv4_icmp_echo(&pkt.payload) else {
-                    self.send_verdict(pkt.id, fail_closed);
+                    self.nfq.verdict(pkt.id, fail_closed, None);
                     continue;
                 };
                 if !self.validator.source_valid(now_ns, pkt.indev, pkt.mark, src, self.host_addr) {
-                    self.send_verdict(pkt.id, fail_closed);
+                    self.nfq.verdict(pkt.id, fail_closed, None);
                     continue;
                 }
                 if !icmp_egress_dst_allowed(dst, self.host_addr) {
-                    self.send_verdict(pkt.id, fail_closed);
+                    self.nfq.verdict(pkt.id, fail_closed, None);
                     continue;
                 }
                 let Some(frame) = encode_icmp_frame(src, dst, ttl, icmp) else {
-                    self.send_verdict(pkt.id, fail_closed);
+                    self.nfq.verdict(pkt.id, fail_closed, None);
                     continue;
                 };
                 let verdict = if self.ensure_vsock(now_ns, dial) {
@@ -632,7 +438,7 @@ impl IcmpRelay {
                 } else {
                     NF_ACCEPT
                 };
-                self.send_verdict(pkt.id, verdict);
+                self.nfq.verdict(pkt.id, verdict, None);
             }
         }
         if !self.connecting && !self.out_buf.is_empty() {
@@ -727,11 +533,11 @@ impl IcmpRelay {
     }
 }
 
-fn open_nfqueue(queue_num: u16) -> io::Result<OwnedFd> {
+fn open_nfqueue(queue_num: u16) -> io::Result<Queue> {
     // SAFETY: creating and configuring an owned AF_NETLINK NFQUEUE socket.
     unsafe {
         let fd = sys::check(
-            libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, NETLINK_NETFILTER) as _,
+            libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, NETLINK_NETFILTER) as _,
             "nfqueue socket",
         )?;
         let sock = OwnedFd::from_raw_fd(fd as RawFd);
@@ -743,11 +549,9 @@ fn open_nfqueue(queue_num: u16) -> io::Result<OwnedFd> {
             libc::bind(sock.as_raw_fd(), (&sa as *const libc::sockaddr_nl).cast(), std::mem::size_of::<libc::sockaddr_nl>() as u32) as _,
             "nfqueue bind",
         )?;
-        let bind_msg = build_nfq_config_bind(queue_num, 1);
-        send_nfq_config_and_wait_ack(sock.as_raw_fd(), &bind_msg, 1)?;
-        let params_msg = build_nfq_config_params(queue_num, COPY_RANGE, 2);
-        send_nfq_config_and_wait_ack(sock.as_raw_fd(), &params_msg, 2)?;
-        Ok(sock)
+        let queue = Queue::bind(sock, queue_num, COPY_RANGE)?;
+        queue.set_nonblocking(true)?;
+        Ok(queue)
     }
 }
 
@@ -798,7 +602,7 @@ mod tests {
     }
 
     #[test]
-    fn encodes_and_decodes_icmp_relay_frame_and_nfq_messages() {
+    fn encodes_and_decodes_icmp_relay_frame() {
         let icmp = [8u8, 0, 0xf7, 0xff, 0x12, 0x34, 0x00, 0x01];
         let frame = encode_icmp_frame([172, 18, 0, 2], [1, 1, 1, 1], 64, &icmp).unwrap();
         let body_len = u16::from_be_bytes([frame[0], frame[1]]) as usize;
@@ -806,30 +610,6 @@ mod tests {
         let (src, dst, ttl, decoded) = decode_icmp_frame(&frame[2..]).unwrap();
         assert_eq!((src, dst, ttl), ([172, 18, 0, 2], [1, 1, 1, 1], 64));
         assert_eq!(decoded, &icmp);
-
-        // Synthetic NFQNL_MSG_PACKET with packet hdr, mark (ingress veth ifindex), indev, and payload.
-        let pkt = build_ipv4_icmp_packet([172, 18, 0, 2], [1, 1, 1, 1], 64, &icmp).unwrap();
-        let mut attrs = Vec::new();
-        let mut hdr = [0u8; 7];
-        hdr[0..4].copy_from_slice(&42u32.to_be_bytes());
-        push_nla(&mut attrs, NFQA_PACKET_HDR, &hdr);
-        push_nla(&mut attrs, NFQA_MARK, &19u32.to_be_bytes());
-        push_nla(&mut attrs, NFQA_IFINDEX_INDEV, &7u32.to_be_bytes());
-        push_nla(&mut attrs, NFQA_PAYLOAD, &pkt);
-        let msg = build_nfq_msg(NFQNL_MSG_PACKET, 0, 0, ICMP_NFQUEUE_NUM, &attrs);
-        let parsed = parse_nfq_packets(&msg);
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].id, 42);
-        assert_eq!(parsed[0].mark, 19);
-        assert_eq!(parsed[0].indev, 7);
-        assert_eq!(parsed[0].payload, pkt);
-
-        // Verdict message encodes NF_DROP and packet id in network byte order.
-        let verdict = build_nfq_verdict(ICMP_NFQUEUE_NUM, 42, NF_DROP);
-        assert_eq!(u16::from_ne_bytes([verdict[4], verdict[5]]), (NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_VERDICT);
-        assert_eq!(u16::from_be_bytes([verdict[18], verdict[19]]), ICMP_NFQUEUE_NUM);
-        assert_eq!(u32::from_be_bytes(verdict[24..28].try_into().unwrap()), NF_DROP);
-        assert_eq!(u32::from_be_bytes(verdict[28..32].try_into().unwrap()), 42);
     }
 
     #[test]

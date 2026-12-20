@@ -5,6 +5,9 @@
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
+pub use kiri_common::netlink::Msg;
+use kiri_common::netlink::nfgen;
+
 use super::sys;
 
 const NLMSG_ERROR: u16 = 2;
@@ -40,77 +43,6 @@ const RTA_DST: u16 = 1;
 const RTA_GATEWAY: u16 = 5;
 const RTA_OIF: u16 = 4;
 const RTA_PREFSRC: u16 = 7;
-
-/// One netlink message under construction.
-pub struct Msg {
-    buf: Vec<u8>,
-    nests: Vec<usize>,
-}
-
-fn pad(buf: &mut Vec<u8>) {
-    while buf.len() % 4 != 0 {
-        buf.push(0);
-    }
-}
-
-impl Msg {
-    pub fn new(ty: u16, flags: u16) -> Msg {
-        let mut buf = vec![0u8; 16];
-        buf[4..6].copy_from_slice(&ty.to_ne_bytes());
-        buf[6..8].copy_from_slice(&(flags | NLM_F_REQUEST).to_ne_bytes());
-        Msg { buf, nests: Vec::new() }
-    }
-
-    pub fn raw(&mut self, bytes: &[u8]) -> &mut Self {
-        self.buf.extend_from_slice(bytes);
-        pad(&mut self.buf);
-        self
-    }
-
-    pub fn attr(&mut self, ty: u16, data: &[u8]) -> &mut Self {
-        self.buf.extend_from_slice(&((4 + data.len()) as u16).to_ne_bytes());
-        self.buf.extend_from_slice(&ty.to_ne_bytes());
-        self.buf.extend_from_slice(data);
-        pad(&mut self.buf);
-        self
-    }
-
-    pub fn attr_str(&mut self, ty: u16, s: &str) -> &mut Self {
-        let mut v = s.as_bytes().to_vec();
-        v.push(0);
-        self.attr(ty, &v)
-    }
-
-    pub fn attr_u32(&mut self, ty: u16, v: u32) -> &mut Self {
-        self.attr(ty, &v.to_ne_bytes())
-    }
-
-    /// nf_tables attributes are big-endian.
-    pub fn attr_be32(&mut self, ty: u16, v: u32) -> &mut Self {
-        self.attr(ty, &v.to_be_bytes())
-    }
-
-    pub fn nest(&mut self, ty: u16) -> &mut Self {
-        self.nests.push(self.buf.len());
-        self.buf.extend_from_slice(&[0, 0]);
-        self.buf.extend_from_slice(&(ty | 0x8000).to_ne_bytes()); // NLA_F_NESTED
-        self
-    }
-
-    pub fn end(&mut self) -> &mut Self {
-        let start = self.nests.pop().expect("nest() before end()");
-        let len = (self.buf.len() - start) as u16;
-        self.buf[start..start + 2].copy_from_slice(&len.to_ne_bytes());
-        self
-    }
-
-    fn finish(&mut self, seq: u32) -> &[u8] {
-        let len = self.buf.len() as u32;
-        self.buf[0..4].copy_from_slice(&len.to_ne_bytes());
-        self.buf[8..12].copy_from_slice(&seq.to_ne_bytes());
-        &self.buf
-    }
-}
 
 const SOL_NETLINK: libc::c_int = 270;
 const NETLINK_CAP_ACK: libc::c_int = 10;
@@ -874,13 +806,6 @@ fn clear_table(family: u8) -> [Msg; 2] {
     let mut delete = nft_in(family, NFT_MSG_DELTABLE, NLM_F_ACK);
     delete.attr_str(1, "kiri");
     [add, delete]
-}
-
-fn nfgen(family: u8, res_id: u16) -> [u8; 4] {
-    let mut b = [0u8; 4];
-    b[0] = family;
-    b[2..4].copy_from_slice(&res_id.to_be_bytes());
-    b
 }
 
 fn nft(msg: u16, flags: u16) -> Msg {
@@ -3948,7 +3873,7 @@ mod tests {
             m.extend_from_slice(&seq.to_ne_bytes());
             m.extend_from_slice(&0u32.to_ne_bytes());
             m.extend_from_slice(payload);
-            pad(&mut m);
+            m.resize(m.len().next_multiple_of(4), 0);
             m
         };
 
