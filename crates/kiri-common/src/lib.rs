@@ -11,3 +11,4 @@ pub mod mounts;
 pub mod selinux;
 #[cfg(unix)]
 pub mod smallfile;
+pub mod sh;

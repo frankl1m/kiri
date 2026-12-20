@@ -108,10 +108,7 @@ impl CatchUp {
     }
 }
 
-/// `s` as one sh word.
-pub fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
-}
+pub use kiri_common::sh::quote as sh_quote;
 
 use kiri_common::b64::encode as base64;
 

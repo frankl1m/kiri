@@ -357,7 +357,7 @@ fn unpack_docker_binary(tgz_path: &Path, out_path: &Path) -> io::Result<()> {
 
 #[cfg(any(target_os = "linux", test))]
 fn linux_docker_wrapper(exec_bin: &Path) -> String {
-    let quoted = format!("'{}'", exec_bin.to_string_lossy().replace('\'', r"'\''"));
+    let quoted = kiri_common::sh::quote(&exec_bin.to_string_lossy());
     format!(
         "#!/bin/sh\n\
          if [ -z \"${{DOCKER_HOST:-}}\" ] && [ -z \"${{DOCKER_CONTEXT:-}}\" ]; then\n\

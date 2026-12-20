@@ -367,9 +367,7 @@ fn recv_fd(sock: &UnixStream) -> io::Result<(Vec<u8>, Option<OwnedFd>)> {
     Ok((buf, fd))
 }
 
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
+use kiri_common::sh::quote as sh_quote;
 
 #[cfg(test)]
 mod tests {

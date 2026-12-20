@@ -385,10 +385,7 @@ fn other_engine_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
-/// `'…'` for sh.
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
+use kiri_common::sh::quote as sh_quote;
 
 fn validate_plist_path_arg<'a>(path: &'a Path, what: &str) -> io::Result<&'a str> {
     let Some(s) = path.to_str() else {
