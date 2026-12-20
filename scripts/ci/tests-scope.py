@@ -124,7 +124,10 @@ def linux_host_change(change):
     path = change.path
     if path == "tests/linux-host.sh" or path.startswith("tests/lib/"):
         return True
-    if path.startswith(("crates/kiri/src/daemon/", "crates/kiri-init/", "crates/kiri-common/")):
+    # The engine, the agent, and the code that moved out of them to be shared.
+    if path == "crates/kiri-vmm/src/pipe.rs" or path.startswith(
+        ("crates/kiri/src/daemon/", "crates/kiri-init/", "crates/kiri-common/", "crates/kiri-proto/")
+    ):
         return "linux" in change.systems
     return False
 
