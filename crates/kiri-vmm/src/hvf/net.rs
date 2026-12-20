@@ -7,7 +7,7 @@ pub use crate::usernet::{NetHost, parse_mac, spawn_net_worker};
 use crate::usernet::GuestLink;
 
 use super::mem::GuestMemory;
-use super::virtio::{VIRTIO_F_VERSION_1, VirtQueue, VirtioDevice, VirtioMmio};
+use super::virtio::{VIRTIO_F_VERSION_1, VirtQueue, VirtioDevice, VirtioMmio, config_bytes};
 
 const VIRTIO_NET_F_MAC: u64 = 1 << 5;
 const VIRTIO_NET_F_STATUS: u64 = 1 << 16;
@@ -43,14 +43,7 @@ impl VirtioDevice for VirtioNet {
         let mut cfg = [0u8; 8];
         cfg[0..6].copy_from_slice(&self.mac);
         cfg[6..8].copy_from_slice(&VIRTIO_NET_S_LINK_UP.to_le_bytes());
-        let off = offset as usize;
-        let mut val = 0u64;
-        for i in 0..size.min(8) {
-            if let Some(&b) = cfg.get(off + i) {
-                val |= (b as u64) << (i * 8);
-            }
-        }
-        val
+        config_bytes(&cfg, offset, size)
     }
 
     fn handle_queue(&mut self, queue_idx: usize, q: &mut VirtQueue, mem: &GuestMemory) -> bool {

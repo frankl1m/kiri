@@ -14,7 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::mem::GuestMemory;
-use super::virtio::{VIRTIO_F_VERSION_1, VirtQueue, VirtioDevice, VirtioMmio};
+use super::virtio::{VIRTIO_F_VERSION_1, VirtQueue, VirtioDevice, VirtioMmio, config_bytes};
 
 pub const HOST_CID: u64 = 2;
 pub const GUEST_CID: u64 = 3;
@@ -588,15 +588,7 @@ impl VirtioDevice for VirtioVsock {
     }
 
     fn read_config(&self, offset: u64, size: usize) -> u64 {
-        let bytes = GUEST_CID.to_le_bytes();
-        let off = offset as usize;
-        let mut val = 0u64;
-        for i in 0..size.min(8) {
-            if let Some(&b) = bytes.get(off + i) {
-                val |= (b as u64) << (i * 8);
-            }
-        }
-        val
+        config_bytes(&GUEST_CID.to_le_bytes(), offset, size)
     }
 
     fn handle_queue(&mut self, queue_idx: usize, q: &mut VirtQueue, mem: &GuestMemory) -> bool {
