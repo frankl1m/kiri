@@ -389,7 +389,7 @@ pub fn download_catalog_bundle_bytes(plugin_id: &str) -> Result<Vec<u8>, String>
         use sha2::{Digest as _, Sha256};
         let mut h = Sha256::new();
         h.update(&bytes);
-        let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let got: String = kiri_image::hex(&h.finalize());
         if !got.eq_ignore_ascii_case(want) {
             return Err(format!("bundle digest mismatch for {plugin_id}: expected {want}, got {got}"));
         }

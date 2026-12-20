@@ -10757,7 +10757,7 @@ fn resolve(st: &State, key: &str) -> Result<String, Error> {
 pub fn random_hex(bytes: usize) -> String {
     let mut b = vec![0u8; bytes];
     random_fill(&mut b);
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    kiri_image::hex(&b)
 }
 
 /// Fills `b` from the system's generator (getrandom, getentropy,

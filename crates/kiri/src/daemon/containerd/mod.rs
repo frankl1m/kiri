@@ -357,7 +357,7 @@ fn server_uuid(data: &Path) -> io::Result<String> {
     io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut b)?;
     b[6] = (b[6] & 0x0f) | 0x40; // version 4
     b[8] = (b[8] & 0x3f) | 0x80; // RFC 4122 variant
-    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    let h: String = kiri_image::hex(&b);
     let uuid = format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]);
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;

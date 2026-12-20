@@ -70,7 +70,7 @@ pub fn sha256(path: &Path) -> io::Result<String> {
         }
         h.update(&buf[..n]);
     }
-    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(kiri_image::hex(&h.finalize()))
 }
 
 /// Refuses a file whose SHA-256 is not the pinned one, and deletes it.

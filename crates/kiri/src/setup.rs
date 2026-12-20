@@ -457,7 +457,7 @@ fn find_docker_socket_helper() -> io::Result<PathBuf> {
 fn sha256_file_hex(path: &Path) -> io::Result<String> {
     use sha2::{Digest, Sha256};
     let bytes = std::fs::read(path)?;
-    Ok(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
+    Ok(kiri_image::hex(&Sha256::digest(&bytes)))
 }
 
 fn parse_codesign_team_id(stderr: &str) -> Option<String> {

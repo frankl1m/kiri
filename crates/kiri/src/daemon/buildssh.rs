@@ -125,7 +125,7 @@ fn token() -> io::Result<String> {
     use ring::rand::SecureRandom as _;
     let mut b = [0u8; 16];
     ring::rand::SystemRandom::new().fill(&mut b).map_err(|_| io::Error::other("no random bytes for an ssh session"))?;
-    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+    Ok(kiri_image::hex(&b))
 }
 
 fn valid_id(id: &str) -> bool {

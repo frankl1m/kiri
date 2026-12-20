@@ -364,7 +364,7 @@ fn now_ns() -> u64 {
 fn builtin(name: &str, driver: &str, bridge: &str, subnet: [u8; 4], gateway: [u8; 4]) -> Network {
     Network {
         // Stable ids, so clients that remember them keep working.
-        id: format!("{:0<64}", name.bytes().map(|b| format!("{b:02x}")).collect::<String>()),
+        id: format!("{:0<64}", kiri_image::hex(name.as_bytes())),
         name: name.into(),
         driver: driver.into(),
         bridge: bridge.into(),

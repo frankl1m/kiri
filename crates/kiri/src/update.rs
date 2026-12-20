@@ -402,7 +402,7 @@ fn fetch_and_check(release: &Release, app: &Path, dir: &Path, progress: &mut dyn
         progress(got, total);
     }
     out.sync_all()?;
-    let sum: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let sum: String = kiri_image::hex(&hash.finalize());
     if !sum.eq_ignore_ascii_case(release.sha256.trim()) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("download does not match its SHA-256 (got {sum})")));
     }

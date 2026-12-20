@@ -125,7 +125,7 @@ impl Digest {
     }
 
     pub fn from_hash(hash: &[u8]) -> Digest {
-        Digest(format!("sha256:{}", hex_lower(hash)))
+        Digest(format!("sha256:{}", kiri_image::hex(hash)))
     }
 
     pub fn as_str(&self) -> &str {
@@ -142,16 +142,6 @@ impl fmt::Display for Digest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push(HEX[(b >> 4) as usize] as char);
-        s.push(HEX[(b & 15) as usize] as char);
-    }
-    s
 }
 
 /// Errors returned by Kiri's build ports over RPC.

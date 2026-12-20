@@ -351,7 +351,7 @@ pub fn sha256(path: &Path) -> io::Result<String> {
         }
         h.update(&buf[..n]);
     }
-    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(kiri_image::hex(&h.finalize()))
 }
 
 /// What the folder `dir` takes on its disk (blocks in use, a hard-linked
@@ -569,7 +569,7 @@ mod tests {
 
     fn sha256_of(b: &[u8]) -> String {
         use sha2::Digest as _;
-        sha2::Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+        kiri_image::hex(&sha2::Sha256::digest(b))
     }
 
     #[test]

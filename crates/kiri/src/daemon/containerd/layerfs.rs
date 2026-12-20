@@ -71,11 +71,7 @@ pub fn diff_id(blob: &Path) -> io::Result<String> {
         }
         h.update(&buf[..n]);
     }
-    Ok(format!("sha256:{}", hex(&h.finalize())))
-}
-
-pub fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    Ok(format!("sha256:{}", kiri_image::hex(&h.finalize())))
 }
 
 /// The chainID of a stack of diffIDs, bottom first (OCI image-spec):
@@ -91,7 +87,7 @@ pub fn chain_id(diff_ids: &[String]) -> Option<String> {
 }
 
 pub fn chain_next(parent: &str, diff_id: &str) -> String {
-    format!("sha256:{}", hex(&Sha256::digest(format!("{parent} {diff_id}").as_bytes())))
+    format!("sha256:{}", kiri_image::hex(&Sha256::digest(format!("{parent} {diff_id}").as_bytes())))
 }
 
 /// What one layer says about /etc/passwd and /etc/group.
@@ -353,7 +349,7 @@ mod tests {
         let a = "sha256:aa".to_owned();
         let b = "sha256:bb".to_owned();
         assert_eq!(chain_id(std::slice::from_ref(&a)).unwrap(), a);
-        let want = format!("sha256:{}", hex(&Sha256::digest(b"sha256:aa sha256:bb")));
+        let want = format!("sha256:{}", kiri_image::hex(&Sha256::digest(b"sha256:aa sha256:bb")));
         assert_eq!(chain_id(&[a, b]).unwrap(), want);
         assert_eq!(chain_id(&[]), None);
     }
@@ -362,7 +358,7 @@ mod tests {
     fn diff_id_is_the_uncompressed_tar_hash() {
         let d = scratch("diffid");
         let tar = tar_of(&[("etc/passwd", b"root:x:0:0::/root:/bin/sh\n")]);
-        let want = format!("sha256:{}", hex(&Sha256::digest(&tar)));
+        let want = format!("sha256:{}", kiri_image::hex(&Sha256::digest(&tar)));
         fs::write(d.join("plain"), &tar).unwrap();
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         io::Write::write_all(&mut gz, &tar).unwrap();

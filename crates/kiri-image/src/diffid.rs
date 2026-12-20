@@ -40,7 +40,8 @@ pub use kiri_proto::MAX_IMAGE_UNPACK_BYTES;
 use kiri_proto::UnpackMeter;
 use sha2::{Digest as _, Sha256};
 
-use crate::store::{Image, Layer, Pin, Store, digest_hex, hex};
+use crate::roots::hex;
+use crate::store::{Image, Layer, Pin, Store, digest_hex};
 
 /// Maximum worker threads decompressing unique layers of an image at once.
 pub const PARALLEL_DIFF_IDS: usize = 4;

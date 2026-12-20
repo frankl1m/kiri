@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::reference::Reference;
+use crate::roots::hex;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Layer {
@@ -820,7 +821,7 @@ impl Store {
             self.hashed.fetch_add(1, Ordering::Relaxed);
             let mut h = Sha256::new();
             io::copy(&mut File::open(&path)?, &mut HashWriter(&mut h))?;
-            if hex_of(&h.finalize()) == want && crate::stamps::Stat::of(&path).ok().as_ref() == Some(&stat) {
+            if crate::roots::hex(&h.finalize()) == want && crate::stamps::Stat::of(&path).ok().as_ref() == Some(&stat) {
                 self.touch_layer_tar_and_stamp(&path, &hex, &want, stat, false);
                 return Ok((path, pin));
             }
@@ -831,7 +832,7 @@ impl Store {
         let file = File::create(&tmp)?;
         let mut w = TarWriter { f: io::BufWriter::with_capacity(256 << 10, file), h: Sha256::new() };
         let written = unpack(&mut w).and_then(|()| w.f.flush());
-        let got = hex_of(&w.h.finalize());
+        let got = crate::roots::hex(&w.h.finalize());
         let file = w.f.into_inner().map_err(|e| e.into_error());
         let done = written.and(file).and_then(|f| {
             if got != want {
@@ -908,7 +909,7 @@ impl Store {
         let mut f = File::open(&path)?;
         let mut h = Sha256::new();
         io::copy(&mut f, &mut HashWriter(&mut h))?;
-        let got = hex_of(&h.finalize());
+        let got = crate::roots::hex(&h.finalize());
         // Stat again: a blob replaced while it was read is judged next time.
         if crate::stamps::Stat::of(&path).ok().as_ref() != Some(&stat) {
             return Ok(path);
@@ -1070,7 +1071,7 @@ impl Store {
                         self.hashed.fetch_add(1, Ordering::Relaxed);
                         let mut h = Sha256::new();
                         let read = File::open(&path).and_then(|mut f| io::copy(&mut f, &mut HashWriter(&mut h)));
-                        let got = hex_of(&h.finalize());
+                        let got = crate::roots::hex(&h.finalize());
                         if read.is_err() || crate::stamps::Stat::of(&path).ok().as_ref() != Some(&stat) {
                             continue;
                         }
@@ -2149,10 +2150,6 @@ pub fn sha256_digest(bytes: &[u8]) -> String {
     format!("sha256:{}", hex(&Sha256::digest(bytes)))
 }
 
-pub(crate) fn hex_of(bytes: &[u8]) -> String {
-    hex(bytes)
-}
-
 /// `; dropped images: a, b` for a log line, or nothing.
 fn dropped_text(names: &[String]) -> String {
     if names.is_empty() { String::new() } else { format!("; dropped the images naming it: {}", names.join(", ")) }
@@ -2288,16 +2285,6 @@ impl Write for HashWriter<'_> {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
-}
-
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push(HEX[(b >> 4) as usize] as char);
-        s.push(HEX[(b & 15) as usize] as char);
-    }
-    s
 }
 
 #[cfg(test)]

@@ -52,7 +52,7 @@ fn source() -> PathBuf {
 fn digest(path: &Path) -> io::Result<String> {
     use sha2::{Digest, Sha256};
     let bytes = std::fs::read(path)?;
-    Ok(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
+    Ok(kiri_image::hex(&Sha256::digest(&bytes)))
 }
 
 /// Whether the installed helper was copied from this Kiri. (Not compared

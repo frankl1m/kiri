@@ -97,16 +97,12 @@ pub struct Ingests {
     generations: std::sync::atomic::AtomicU64,
 }
 
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
 fn key(ns: &str, r: &str) -> String {
     let mut h = Sha256::new();
     h.update(ns.as_bytes());
     h.update([0]);
     h.update(r.as_bytes());
-    hex(&h.finalize())
+    kiri_image::hex(&h.finalize())
 }
 
 pub fn validate_ref(r: &str) -> Result<(), Error> {
@@ -349,7 +345,7 @@ impl Writer {
 
     /// The digest of what has been written so far.
     pub fn digest(&self) -> Result<String, Error> {
-        self.entry(|e| format!("sha256:{}", hex(&e.hasher.clone().finalize())))
+        self.entry(|e| format!("sha256:{}", kiri_image::hex(&e.hasher.clone().finalize())))
     }
 
     pub fn set_total(&self, total: i64) -> Result<(), Error> {
@@ -403,7 +399,7 @@ impl Writer {
     /// Returns (digest, size). On a mismatch the ingest stays, for the
     /// client to truncate or abort.
     pub fn commit(mut self, store: &kiri_image::Store, total: i64, expected: &str) -> Result<(String, i64), Error> {
-        let (offset, digest, want_total, want) = self.entry(|e| (e.offset, format!("sha256:{}", hex(&e.hasher.clone().finalize())), e.side.total, e.side.expected.clone()))?;
+        let (offset, digest, want_total, want) = self.entry(|e| (e.offset, format!("sha256:{}", kiri_image::hex(&e.hasher.clone().finalize())), e.side.total, e.side.expected.clone()))?;
         let total = if total > 0 { total } else { want_total };
         let expected = if expected.is_empty() { want } else { expected.to_owned() };
         if total > 0 && total != offset {

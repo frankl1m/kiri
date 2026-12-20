@@ -216,7 +216,7 @@ impl Host {
     }
 }
 
-/// `der` as lowercase hex.
+/// Bytes as lowercase hex: a certificate here, and digests elsewhere.
 pub fn hex(der: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(der.len().saturating_mul(2));

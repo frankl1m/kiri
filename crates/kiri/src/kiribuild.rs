@@ -887,7 +887,7 @@ fn private_dir(base: &Path, prefix: &str) -> io::Result<std::path::PathBuf> {
     for _ in 0..16 {
         let mut b = [0u8; 16];
         rng.fill(&mut b).map_err(|_| io::Error::other("no random source"))?;
-        let name: String = b.iter().map(|x| format!("{x:02x}")).collect();
+        let name: String = kiri_image::hex(&b);
         let dir = base.join(format!("{prefix}-{name}"));
         match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => return Ok(dir),

@@ -1276,7 +1276,7 @@ mod tests {
         std::fs::create_dir_all(root.join("blobs/sha256")).unwrap();
         std::fs::create_dir_all(root.join("vm")).unwrap();
         std::fs::write(root.join("images.json"), b"[]").unwrap();
-        let hex: String = sha2::Sha256::digest(b"x").iter().map(|b| format!("{b:02x}")).collect();
+        let hex: String = kiri_image::hex(&sha2::Sha256::digest(b"x"));
         std::fs::write(root.join("blobs/sha256").join(hex), b"x").unwrap();
         std::fs::File::create(root.join("vm/data.img")).unwrap().set_len(64 << 20).unwrap();
         std::fs::write(root.join("vm/mac"), b"02:00:00:00:00:01").unwrap();

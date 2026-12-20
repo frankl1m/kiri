@@ -19,6 +19,7 @@ use std::time::SystemTime;
 
 use sha2::{Digest as _, Sha256};
 
+use crate::roots::hex;
 use crate::stamps::Stat;
 use crate::store::{Layer, Store, digest_hex};
 
@@ -135,7 +136,7 @@ fn file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
 }
 
 fn line_check(body: &str) -> String {
-    crate::store::hex_of(&Sha256::digest(body.as_bytes())[..8])
+    hex(&Sha256::digest(body.as_bytes())[..8])
 }
 
 fn format_gzip_line(plain_hex: &str, m: &GzipMeta) -> String {
@@ -427,10 +428,6 @@ fn is_zero(f: &mut File) -> io::Result<bool> {
     let mut buf = [0u8; 1024];
     f.read_exact(&mut buf)?;
     Ok(buf.iter().all(|&b| b == 0))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]

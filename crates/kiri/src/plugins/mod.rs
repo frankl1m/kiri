@@ -1579,7 +1579,7 @@ fn keychain_set(plugin_id: &str, key: &str, val: &str) -> bool {
         return false;
     }
     let account = format!("{plugin_id}:{key}");
-    let hex: String = val.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let hex: String = kiri_image::hex(val.as_bytes());
     let line = format!("add-generic-password -U -s com.runkiri.plugin -a {account} -X {hex}\n");
     if line.len() >= 4000 {
         return false;
@@ -1686,7 +1686,7 @@ pub fn folder_sha256(dir: &Path) -> Result<String, String> {
             h.update(&buf[..n]);
         }
     }
-    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let hex: String = kiri_image::hex(&h.finalize());
     Ok(format!("sha256:{hex}"))
 }
 
