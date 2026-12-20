@@ -121,7 +121,7 @@ fn bool_value(v: &str) -> Option<bool> {
 
 /// A basic ("...") string without escapes, or a literal ('...') one, then
 /// nothing but a comment.
-fn string_value(v: &str) -> Option<&str> {
+pub(crate) fn string_value(v: &str) -> Option<&str> {
     let q = v.chars().next().filter(|c| *c == '"' || *c == '\'')?;
     let end = v[1..].find(q)? + 1;
     let s = &v[1..end];
