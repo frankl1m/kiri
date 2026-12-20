@@ -6975,32 +6975,6 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// Waits, for at most 5 seconds, until no writer of the pipe is left:
-    /// `poll` reports POLLHUP on the read end then, whatever the events
-    /// asked for. Tests run as threads of one process, and a child another
-    /// test forks holds a copy of every open descriptor until it execs or
-    /// exits, so a write end dropped here is not yet closed for the reader.
-    /// The real agent is single-threaded, so this cannot happen there.
-    fn wait_all_writers_gone(read_end: std::os::fd::RawFd) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            let mut pfd = libc::pollfd { fd: read_end, events: 0, revents: 0 };
-            // SAFETY: one valid pollfd.
-            let n = unsafe { libc::poll(&mut pfd, 1, left.as_millis().min(i32::MAX as u128) as i32) };
-            if n > 0 && pfd.revents & libc::POLLHUP != 0 {
-                return;
-            }
-            if n < 0 {
-                assert_eq!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::Interrupted, "poll failed");
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the write end is still held somewhere 5 s after it was dropped"
-            );
-        }
-    }
-
     /// A container's child closes every inherited descriptor but these
     /// (see `child_fds`): each one it uses must be among them, for a plain
     /// start with stdin, one with a terminal, one that joins another
@@ -7074,7 +7048,7 @@ mod tests {
         let r_fd = r.as_raw_fd();
         let mut p = Process::starting_for_test("c2", 101, r, None);
         drop(w);
-        wait_all_writers_gone(r_fd);
+        super::super::sys::wait_all_writers_gone(r_fd);
         assert_eq!(p.root(), Root::Ended);
         assert_eq!(p.root(), Root::Ended);
         assert!(!p.entered());
@@ -7097,7 +7071,7 @@ mod tests {
         assert_eq!(unsafe { libc::write(err_w.as_raw_fd(), said.as_ptr().cast(), said.len()) }, said.len() as isize);
         assert_eq!(p.root(), Root::Starting, "its message alone settles nothing");
         drop(w);
-        wait_all_writers_gone(r_fd);
+        super::super::sys::wait_all_writers_gone(r_fd);
         assert_eq!(p.root(), Root::Ended);
         assert_eq!(p.start_failure(), Some("mount /payload: No space left on device (os error 28)"));
     }
@@ -7232,7 +7206,7 @@ mod tests {
         assert_eq!(unsafe { libc::write(w.as_raw_fd(), b"r".as_ptr().cast(), 1) }, 1);
         assert_eq!(super::root_word(r.as_raw_fd(), Some(super::ROOT_READY_WAIT), &mut false).unwrap(), super::RootWord::Ready);
         drop(w);
-        wait_all_writers_gone(r.as_raw_fd());
+        super::super::sys::wait_all_writers_gone(r.as_raw_fd());
         assert_eq!(super::root_word(r.as_raw_fd(), Some(super::ROOT_READY_WAIT), &mut false).unwrap(), super::RootWord::Ended);
     }
 
@@ -7791,11 +7765,11 @@ mod tests {
         // SAFETY: writing a valid buffer to a pipe we own.
         assert_eq!(unsafe { libc::write(w.as_raw_fd(), said.as_ptr().cast(), said.len()) }, said.len() as isize);
         drop(w);
-        wait_all_writers_gone(r.as_raw_fd());
+        super::super::sys::wait_all_writers_gone(r.as_raw_fd());
         assert_eq!(super::exec_refused(r.as_raw_fd(), wait, || false).as_deref(), Some("unable to find user nosuchuser: no matching entries in passwd file"));
         let (r, w) = super::sys::pipe().unwrap();
         drop(w);
-        wait_all_writers_gone(r.as_raw_fd());
+        super::super::sys::wait_all_writers_gone(r.as_raw_fd());
         assert_eq!(super::exec_refused(r.as_raw_fd(), wait, || false), None, "closed at its execve");
         let (r, _w) = super::sys::pipe().unwrap();
         let begun = std::time::Instant::now();
@@ -7807,7 +7781,7 @@ mod tests {
         // SAFETY: writing a valid buffer to a pipe we own.
         unsafe { libc::write(w.as_raw_fd(), said.as_ptr().cast(), said.len()) };
         drop(w);
-        wait_all_writers_gone(r.as_raw_fd());
+        super::super::sys::wait_all_writers_gone(r.as_raw_fd());
         assert_eq!(super::exec_refused(r.as_raw_fd(), wait, || false), None);
     }
 
@@ -7828,7 +7802,7 @@ mod tests {
         // SAFETY: writing a valid buffer to a pipe we own.
         assert_eq!(unsafe { libc::write(w.as_raw_fd(), said.as_ptr().cast(), said.len()) }, said.len() as isize);
         drop(w);
-        wait_all_writers_gone(r.as_raw_fd());
+        super::super::sys::wait_all_writers_gone(r.as_raw_fd());
         assert_eq!(super::exec_refused(r.as_raw_fd(), wait, || true).as_deref(), Some("no such user"));
     }
 

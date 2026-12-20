@@ -528,6 +528,33 @@ pub fn open_thread_attr(lsm: &str, file: &str) -> io::Result<std::fs::File> {
     Ok(fd.into())
 }
 
+/// Waits, for at most 5 seconds, until no writer of the pipe is left:
+/// `poll` reports POLLHUP on the read end then, whatever the events
+/// asked for. Tests run as threads of one process, and a child another
+/// test forks holds a copy of every open descriptor until it execs or
+/// exits, so a write end dropped here is not yet closed for the reader.
+/// The real agent is single-threaded, so this cannot happen there.
+#[cfg(test)]
+pub fn wait_all_writers_gone(read_end: RawFd) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let mut pfd = libc::pollfd { fd: read_end, events: 0, revents: 0 };
+        // SAFETY: one valid pollfd.
+        let n = unsafe { libc::poll(&mut pfd, 1, left.as_millis().min(i32::MAX as u128) as i32) };
+        if n > 0 && pfd.revents & libc::POLLHUP != 0 {
+            return;
+        }
+        if n < 0 {
+            assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::Interrupted, "poll failed");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the write end is still held somewhere 5 s after it was dropped"
+        );
+    }
+}
+
 /// Writes all of `data`, giving up silently on an error: a status byte or
 /// message to a peer that may already have gone.
 pub fn write_all_fd(fd: RawFd, mut data: &[u8]) {
