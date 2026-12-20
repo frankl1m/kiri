@@ -78,27 +78,6 @@ pub fn is_loop_block_uevent(packet: &[u8]) -> bool {
     is_block && is_loop
 }
 
-/// True when `/proc/self/uid_map`'s first line shows a non-initial user namespace (`#597`).
-pub fn uid_map_in_user_namespace(first_line: &str) -> bool {
-    if first_line.is_empty() {
-        return true;
-    }
-    let mut fields = first_line.split_whitespace().map(|f| f.parse::<u64>());
-    match (fields.next(), fields.next(), fields.next()) {
-        (Some(Ok(inside)), Some(Ok(outside)), Some(Ok(count))) => {
-            (inside, outside, count) != (0, 0, 4_294_967_295)
-        }
-        _ => false,
-    }
-}
-
-fn in_user_namespace() -> bool {
-    match fs::read_to_string("/proc/self/uid_map") {
-        Ok(map) => uid_map_in_user_namespace(map.lines().next().unwrap_or("")),
-        Err(_) => false,
-    }
-}
-
 /// Reads all current `loopN` and `loopNpM` `(major, minor)` pairs from `sys_block_dir`
 /// (`/sys/class/block`).
 pub fn read_sysfs_loops(sys_block_dir: &Path) -> BTreeMap<String, (u32, u32)> {
@@ -385,7 +364,7 @@ impl DevSync {
             return;
         }
         if self.uevent_fd.is_none() {
-            if in_user_namespace() {
+            if sys::in_user_namespace() {
                 eprintln!("kiri-init: devsync: disabled in non-initial user namespace");
                 self.disabled = true;
                 return;
@@ -565,9 +544,9 @@ mod tests {
         let non_block_ev = b"add@/devices/virtual/net/loop0\0ACTION=add\0SUBSYSTEM=net\0DEVNAME=loop0\0";
         assert!(!is_loop_block_uevent(non_block_ev));
 
-        assert!(!uid_map_in_user_namespace("         0          0 4294967295"));
-        assert!(uid_map_in_user_namespace("         0       1000      65536"));
-        assert!(uid_map_in_user_namespace(""));
+        assert!(!sys::uid_map_in_user_namespace("         0          0 4294967295"));
+        assert!(sys::uid_map_in_user_namespace("         0       1000      65536"));
+        assert!(sys::uid_map_in_user_namespace(""));
     }
 
     #[test]
@@ -599,7 +578,7 @@ mod tests {
     #[test]
     fn sync_adds_updates_removes_and_enforces_tmpfs_st_dev_and_symlink_guards() {
         // SAFETY: `geteuid` has no preconditions.
-        if unsafe { libc::geteuid() } != 0 || in_user_namespace() {
+        if unsafe { libc::geteuid() } != 0 || sys::in_user_namespace() {
             return;
         }
         let base = std::env::temp_dir().join(format!("kiri-devsync-root-{}", std::process::id()));

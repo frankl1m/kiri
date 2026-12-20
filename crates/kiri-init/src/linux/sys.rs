@@ -366,6 +366,30 @@ pub fn is_zfs(path: &Path) -> bool {
     is_zfs_mountinfo(&mi, canon.as_deref().unwrap_or(existing))
 }
 
+/// Whether this process runs in a user namespace other than the first, read
+/// as Docker reads it (moby/sys/userns): the first user namespace's
+/// /proc/self/uid_map is `0 0 4294967295`. No such file means a kernel
+/// without user namespaces.
+pub fn in_user_namespace() -> bool {
+    match std::fs::read_to_string("/proc/self/uid_map") {
+        Ok(map) => uid_map_in_user_namespace(map.lines().next().unwrap_or("")),
+        Err(_) => false,
+    }
+}
+
+pub fn uid_map_in_user_namespace(first_line: &str) -> bool {
+    // Empty: a namespace just made, its map not written yet.
+    if first_line.is_empty() {
+        return true;
+    }
+    let mut fields = first_line.split_whitespace().map(|f| f.parse::<u64>());
+    match (fields.next(), fields.next(), fields.next()) {
+        (Some(Ok(inside)), Some(Ok(outside)), Some(Ok(count))) => (inside, outside, count) != (0, 0, 4294967295),
+        // Not a map: taken as the first namespace, as Docker takes it.
+        _ => false,
+    }
+}
+
 /// Whether `statvfs(2)` reports `ST_RDONLY` on `path`.
 pub fn is_statvfs_readonly(path: &Path) -> io::Result<bool> {
     let c = cstr(path)?;

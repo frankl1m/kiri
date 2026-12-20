@@ -889,7 +889,7 @@ fn unpack_with_meter(blob: &mut impl Read, dest: &Path, custom: Option<UnpackMet
 /// `.wh..wh..opq` marks its directory opaque. Also how `copy` unpacks a
 /// container's imported writable layer.
 pub(super) fn untar(reader: impl Read, dest: &Path) -> io::Result<u64> {
-    untar_in(reader, dest, in_user_namespace)
+    untar_in(reader, dest, sys::in_user_namespace)
 }
 
 /// [`untar`], with how a user namespace is detected passed in, so tests can
@@ -1217,30 +1217,6 @@ fn make_special(dest: &Path, path: &Path, h: &tar::Header, kind: libc::mode_t, m
         sys::check(libc::utimensat(p, name.as_ptr(), t.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) as _, "set time")?;
     }
     Ok(())
-}
-
-/// Whether this process runs in a user namespace other than the first, read
-/// as Docker reads it (moby/sys/userns): the first user namespace's
-/// /proc/self/uid_map is `0 0 4294967295`. No such file means a kernel
-/// without user namespaces.
-fn in_user_namespace() -> bool {
-    match fs::read_to_string("/proc/self/uid_map") {
-        Ok(map) => uid_map_in_user_namespace(map.lines().next().unwrap_or("")),
-        Err(_) => false,
-    }
-}
-
-fn uid_map_in_user_namespace(first_line: &str) -> bool {
-    // Empty: a namespace just made, its map not written yet.
-    if first_line.is_empty() {
-        return true;
-    }
-    let mut fields = first_line.split_whitespace().map(|f| f.parse::<u64>());
-    match (fields.next(), fields.next(), fields.next()) {
-        (Some(Ok(inside)), Some(Ok(outside)), Some(Ok(count))) => (inside, outside, count) != (0, 0, 4294967295),
-        // Not a map: taken as the first namespace, as Docker takes it.
-        _ => false,
-    }
 }
 
 /// Puts back a time of 0 the tar crate made 1 (it does so for every 0, so
@@ -2839,7 +2815,7 @@ mod tests {
     fn devices_and_fifos_are_unpacked_as_themselves() {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
         // SAFETY: a plain getter.
-        if unsafe { libc::geteuid() } != 0 || in_user_namespace() {
+        if unsafe { libc::geteuid() } != 0 || sys::in_user_namespace() {
             eprintln!("skipped: needs root outside a user namespace for mknod");
             return;
         }
@@ -2925,7 +2901,7 @@ mod tests {
             ("", true),
             ("not a map", false),
         ] {
-            assert_eq!(uid_map_in_user_namespace(line), userns, "{line:?}");
+            assert_eq!(sys::uid_map_in_user_namespace(line), userns, "{line:?}");
         }
     }
 
@@ -2952,7 +2928,7 @@ mod tests {
         use std::os::unix::process::CommandExt;
         const INSIDE: &str = "KIRI_TEST_IN_USER_NAMESPACE";
         if std::env::var_os(INSIDE).is_some() {
-            assert!(in_user_namespace(), "uid_map: {:?}", fs::read_to_string("/proc/self/uid_map"));
+            assert!(sys::in_user_namespace(), "uid_map: {:?}", fs::read_to_string("/proc/self/uid_map"));
             let bytes = layer_with_devices();
             let dest = scratch("userns-real");
             untar(&bytes[..], &dest).expect("a layer with devices unpacks in a user namespace");
@@ -3310,7 +3286,7 @@ mod tests {
         // `"No space left on device"` (`os error 28`) is preserved, stream framing stays
         // aligned, `.tmp-*` staging is removed so free blocks recover, and a subsequent
         // small layer unpack succeeds on the same filesystem.
-        if unsafe { libc::geteuid() } != 0 || in_user_namespace() {
+        if unsafe { libc::geteuid() } != 0 || sys::in_user_namespace() {
             return;
         }
         let _loop_lock = LOOP_EXT4_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -3547,7 +3523,7 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&nonroot_store);
 
-        if unsafe { libc::geteuid() } != 0 || in_user_namespace() {
+        if unsafe { libc::geteuid() } != 0 || sys::in_user_namespace() {
             return;
         }
         let _loop_lock = LOOP_EXT4_LOCK.lock().unwrap_or_else(|e| e.into_inner());
