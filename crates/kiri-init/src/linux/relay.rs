@@ -1664,6 +1664,16 @@ mod tests {
         use std::net::Shutdown;
         use std::os::unix::net::UnixStream;
 
+        // A child another test forks may hold a copy of a closed end for a moment.
+        let until_dead = |relay: &mut super::Relay, turn: fn(&mut super::Relay)| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            turn(relay);
+            while !relay.dead && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                turn(relay);
+            }
+        };
+
         // 1. Half-close from host (`SHUT_WR` only): relay forwards EOF to target,
         //    stays alive while target can still send, and omits any zero-event
         //    pollfd so the poll loop cannot busy-spin on POLLHUP (#1412).
@@ -1734,12 +1744,9 @@ mod tests {
 
             host_peer.write_all(b"done").unwrap();
             drop(host_peer);
-            for _ in 0..4 {
-                relay.step();
-                if relay.dead {
-                    break;
-                }
-            }
+            until_dead(&mut relay, |r| {
+                r.step();
+            });
             assert!(relay.dead, "full host close must retire relay once response drains");
             drop(relay);
             let mut got = String::new();
@@ -1780,7 +1787,9 @@ mod tests {
 
             // Now host closes completely while target stays quiet.
             drop(host_peer);
-            relay.poll_peer_close();
+            until_dead(&mut relay, |r| {
+                r.poll_peer_close();
+            });
             assert!(relay.dead, "delayed full host close must retire half-closed relay");
         }
 
