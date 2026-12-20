@@ -5,7 +5,7 @@
 //! Terminal, the keychain, /etc/resolver) has a Windows equivalent here or
 //! is reported as not available yet.
 
-use kiri_common::host::public_host;
+use kiri_common::host::{public_host, valid_plugin_id};
 use std::io;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -421,14 +421,6 @@ fn watch_plugins() {
         }
         std::thread::sleep(Duration::from_secs(1));
     });
-}
-
-fn valid_plugin_id(id: &str) -> bool {
-    let b = id.as_bytes();
-    (2..=32).contains(&b.len())
-        && b[0].is_ascii_lowercase()
-        && b[b.len() - 1] != b'-'
-        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
 fn safe_plugin_url_host(url: &str) -> Option<String> {
@@ -3218,6 +3210,18 @@ mod plugin_open_tests {
         no_share["places"]["share"] = json!([]);
         assert!(!may(&no_share, "cf", "https://web-80.example.com/"));
         assert!(may(&no_share, "cf", "https://api.cloudflare.com/x"));
+    }
+
+    /// The engine installs a plugin called `1password`, so its buttons work too.
+    #[test]
+    fn plugin_ids_are_the_ones_the_engine_takes() {
+        for ok in ["1password", "cf", "a1", "my-plugin-2"] {
+            assert!(super::valid_plugin_id(ok), "{ok}");
+        }
+        let long = "a".repeat(33);
+        for bad in ["", "a", "-ab", "ab-", "Ab", "a_b", "..", "../x", "a/b", "a\\b", "a b", "a%2f", "a\r\nb", "caf\u{e9}", long.as_str()] {
+            assert!(!super::valid_plugin_id(bad), "{bad:?}");
+        }
     }
 
     #[test]
