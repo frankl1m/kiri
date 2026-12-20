@@ -37,29 +37,7 @@ pub const CANCELED: &str = "context canceled";
 
 /// Standard RFC 4648 Base64 encoder and decoder matching `kiri-forge::rpc::b64`.
 pub mod b64 {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-    pub fn encode(data: &[u8]) -> String {
-        let mut out = Vec::with_capacity(data.len().div_ceil(3) * 4);
-        for chunk in data.chunks(3) {
-            let b0 = chunk[0];
-            let b1 = chunk.get(1).copied().unwrap_or(0);
-            let b2 = chunk.get(2).copied().unwrap_or(0);
-            out.push(TABLE[(b0 >> 2) as usize]);
-            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize]);
-            if chunk.len() > 1 {
-                out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize]);
-            } else {
-                out.push(b'=');
-            }
-            if chunk.len() > 2 {
-                out.push(TABLE[(b2 & 0x3f) as usize]);
-            } else {
-                out.push(b'=');
-            }
-        }
-        String::from_utf8(out).unwrap_or_default()
-    }
+    pub use kiri_common::b64::encode;
 
     pub fn decode(s: &str) -> Option<Vec<u8>> {
         let val = |c: u8| -> Option<u8> {

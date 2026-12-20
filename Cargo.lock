@@ -1211,6 +1211,7 @@ name = "kiri-image"
 version = "0.0.0"
 dependencies = [
  "flate2",
+ "kiri-common",
  "kiri-proto",
  "kiri-zstd",
  "libc",

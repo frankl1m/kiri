@@ -1081,17 +1081,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn b64(b: &[u8]) -> String {
-        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut s = String::new();
-        for c in b.chunks(3) {
-            let n = c.iter().fold(0u32, |a, b| (a << 8) | *b as u32) << (8 * (3 - c.len()));
-            for i in 0..4 {
-                s.push(if i <= c.len() { A[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
-            }
-        }
-        s
-    }
+    use kiri_common::b64::encode as b64;
 
     /// The session the engine asks for connections over: each id it names
     /// gets a fresh connection to that id's agent, with the descriptor; an
