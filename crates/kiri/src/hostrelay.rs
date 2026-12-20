@@ -1992,6 +1992,12 @@ mod tests {
                 ip(&format!("addr add 172.30.0.1{n}/24 dev c{n}"));
                 ip(&format!("link set c{n} up"));
                 ip("route add default via 172.30.0.1");
+                // A busy machine can take seconds to bring a new link up: until
+                // the bridge itself, without the gateway, refuses a closed port.
+                let made = Instant::now();
+                while TcpStream::connect_timeout(&([172, 30, 0, 1], 1).into(), Duration::from_millis(500)).is_err_and(|e| e.kind() != io::ErrorKind::ConnectionRefused) {
+                    assert!(made.elapsed() < Duration::from_secs(60), "the bridge never came up");
+                }
                 let connect = |port: u16| TcpStream::connect_timeout(&(WSL_HOST_ADDR, port).into(), Duration::from_secs(5));
                 connect(open).unwrap();
                 let e = connect(1).expect_err("a closed port looked open");
