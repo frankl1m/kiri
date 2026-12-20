@@ -15,6 +15,11 @@ pub const MAX_STREAM_ITEMS: usize = 512;
 pub const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
 /// Safety ceiling on a single replaceable state payload (16 MiB).
 pub const MAX_COALESCED_SLOT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum streaming scripts delivered per `WM_RUN` pump so Win32 input,
+/// mouse, and paint messages always run between log bursts (#1317).
+pub const MAX_DRAIN_STREAM_ITEMS: usize = 8;
+/// Maximum streaming UTF-8 bytes delivered per `WM_RUN` pump (256 KiB).
+pub const MAX_DRAIN_STREAM_BYTES: usize = 256 * 1024;
 
 /// Maximum scripts held in `Ui::pending` while WebView2 is navigating (`!loaded`).
 pub const MAX_PENDING_ITEMS: usize = 64;
@@ -213,6 +218,53 @@ impl EvalQueue {
     /// Clears `wake_posted` at the start of `run_jobs()` before draining work.
     pub fn ack_wake(&mut self) {
         self.wake_posted = false;
+    }
+
+    /// Drains all coalesced snapshots (in first-seen key order) plus up to
+    /// `max_items` streaming scripts / `max_bytes` UTF-8 bytes (always making
+    /// forward progress on at least one queued streaming script). Returns `true`
+    /// when more streaming scripts remain and the caller should post another
+    /// `WM_RUN` wakeup after yielding to the Win32 message loop.
+    pub fn drain_budget(
+        &mut self,
+        out: &mut Vec<(Option<&'static str>, String)>,
+        max_items: usize,
+        max_bytes: usize,
+    ) -> bool {
+        while let Some(k) = self.coalesced_order.pop_front() {
+            if let Some(js) = self.coalesced.remove(k) {
+                out.push((Some(k), js));
+            }
+        }
+        self.coalesced_bytes = 0;
+
+        let mut taken_items = 0usize;
+        let mut taken_bytes = 0usize;
+        while let Some(front) = self.stream.front() {
+            if taken_items > 0 && (taken_items >= max_items || taken_bytes + front.len() > max_bytes) {
+                break;
+            }
+            let js = self.stream.pop_front().unwrap();
+            let len = js.len();
+            self.stream_bytes = self.stream_bytes.saturating_sub(len);
+            taken_items += 1;
+            taken_bytes += len;
+            out.push((None, js));
+        }
+
+        if self.stream.is_empty() {
+            self.wake_posted = false;
+            if self.stream.capacity() > 64 {
+                self.stream.shrink_to(32);
+            }
+            if self.coalesced_order.capacity() > 32 {
+                self.coalesced_order.shrink_to(16);
+            }
+            false
+        } else {
+            self.wake_posted = true;
+            true
+        }
     }
 
     /// Drains all coalesced snapshots (in first-seen key order) followed by
@@ -559,5 +611,43 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].1.len(), 256 * 1024);
         assert!(dec.pending_capacity() <= 64 * 1024, "capacity did not shrink: {}", dec.pending_capacity());
+    }
+
+    #[test]
+    fn drain_budget_yields_between_streaming_slices_and_rearms_wake() {
+        let mut q = EvalQueue::new();
+        assert!(q.push(Some("lists"), "lists()".into()));
+        for i in 0..20 {
+            assert!(!q.push(None, format!("log({i:02}, '{}')", "x".repeat(40 * 1024))));
+        }
+
+        // First slice drains all coalesced snapshots plus at most 256 KiB of streaming logs.
+        let mut batch1 = Vec::new();
+        let more1 = q.drain_budget(&mut batch1, MAX_DRAIN_STREAM_ITEMS, MAX_DRAIN_STREAM_BYTES);
+        assert!(more1, "expected remaining stream items after first budgeted drain");
+        assert_eq!(batch1[0].0, Some("lists"));
+        let stream_in_b1 = batch1.iter().filter(|(k, _)| k.is_none()).count();
+        assert!((1..=MAX_DRAIN_STREAM_ITEMS).contains(&stream_in_b1), "stream_in_b1={stream_in_b1}");
+        // While more items remain, wake_posted stays armed so background threads do not spam WM_RUN.
+        assert!(!q.push(None, "tail()".into()));
+
+        // Drain the rest across subsequent slices until empty.
+        let mut total_stream = stream_in_b1;
+        let mut slices = 1usize;
+        loop {
+            let mut slice = Vec::new();
+            let more = q.drain_budget(&mut slice, MAX_DRAIN_STREAM_ITEMS, MAX_DRAIN_STREAM_BYTES);
+            total_stream += slice.len();
+            slices += 1;
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(total_stream, 21);
+        assert!(slices >= 3, "expected multiple yielding slices, got {slices}");
+        assert_eq!(q.len(), 0);
+        assert_eq!(q.total_bytes(), 0);
+        // Once empty, the next push rearms WM_RUN wakeup.
+        assert!(q.push(None, "fresh()".into()));
     }
 }

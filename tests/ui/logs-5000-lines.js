@@ -61,4 +61,34 @@ t("the heading keeps its height while the log fills the rest of the window", () 
   eq(logEl.scrollHeight > logEl.clientHeight, true, "the log scrolls inside itself");
 });
 
+t("the log console isolates layout/paint and skips offscreen line work (#1317)", () => {
+  const cs = getComputedStyle(logEl);
+  const isolated = cs.contain === "content" || cs.contain === "strict"
+    || (cs.contain.includes("layout") && cs.contain.includes("style") && cs.contain.includes("paint"));
+  eq(isolated, true, "console contain=" + cs.contain);
+  const rowCs = getComputedStyle(logEl.firstElementChild);
+  eq(rowCs.contentVisibility, "auto", "row content-visibility");
+});
+
+t("a >5,000-line burst and oversized single lines trim cleanly without losing count accuracy (#1317)", () => {
+  const burst = Array.from({ length: 6200 }, (_, i) => `2026-12-12T10:00:00Z INFO burst ${i}`).join("\n") + "\n";
+  kiri.on({ type: "logs", id: "a1", parts: [{ e: false, t: burst }] });
+  eq(logEl.childElementCount, 5000, "capped at 5000");
+  eq(logEl._shown, 5000, "visible count matches");
+  eq(logEl.lastElementChild.textContent, "2026-12-12T10:00:00Z INFO burst 6199", "newest line kept");
+
+  // Streaming 300 more lines trims the oldest 300 in one range delete.
+  const more = Array.from({ length: 300 }, (_, i) => `2026-12-12T10:00:01Z WARN extra ${i}`).join("\n") + "\n";
+  kiri.on({ type: "logs", id: "a1", parts: [{ e: false, t: more }] });
+  eq(logEl.childElementCount, 5000, "still capped at 5000 after range trim");
+  eq(logEl._shown, 5000, "visible count exact after range trim");
+  eq(logEl.lastElementChild.textContent, "2026-12-12T10:00:01Z WARN extra 299", "latest line appended");
+
+  // A 20 KB single line without newlines is split at LOG_LINE_MAX (8192) instead of stalling wrap layout.
+  const huge = "z".repeat(20000) + "\n";
+  kiri.on({ type: "logs", id: "a1", parts: [{ e: false, t: huge }] });
+  eq(logEl.childElementCount, 5000, "still capped at 5000 after long line split");
+  eq(logEl.lastElementChild.textContent.length <= 8192, true, "long line split to <= 8192 chars");
+});
+
 report(R);

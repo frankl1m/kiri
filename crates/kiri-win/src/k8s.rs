@@ -914,40 +914,15 @@ fn logs_inner(ns: String, pod: String, container: String, previous: bool, since_
                 kill(prev_pid);
             }
         }
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(K8S_LOG_CHAN_CAP);
+        let (tx, rx) = mpsc::sync_channel::<(bool, Vec<u8>)>(K8S_LOG_CHAN_CAP);
         let flush_key = key.clone();
         spawn("kiri-k8s-logs-emit", move || {
-            let mut batch: Vec<u8> = Vec::new();
-            loop {
-                if LOGS_GEN.load(Ordering::SeqCst) != generation {
-                    return;
-                }
-                let ended = match rx.recv_timeout(Duration::from_millis(60)) {
-                    Ok(piece) => {
-                        batch.extend_from_slice(&piece);
-                        if batch.len() < 256 * 1024 {
-                            continue;
-                        }
-                        false
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => false,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => true,
-                };
-                if LOGS_GEN.load(Ordering::SeqCst) != generation {
-                    return;
-                }
-                if !batch.is_empty() {
-                    let text = String::from_utf8_lossy(&batch).replace("\r\n", "\n");
-                    emit(json!({"type": "k8slogs", "key": flush_key, "parts": [{"e": false, "t": text}]}).to_string());
-                    batch.clear();
-                    if batch.capacity() > 64 * 1024 {
-                        batch.shrink_to(16 * 1024);
-                    }
-                }
-                if ended {
-                    return emit(json!({"type": "k8slogs-end", "key": flush_key}).to_string());
-                }
-            }
+            crate::detail::lastlogs::run_paced_loop(
+                rx,
+                || LOGS_GEN.load(Ordering::SeqCst) == generation,
+                |parts| emit(json!({"type": "k8slogs", "key": flush_key, "parts": parts}).to_string()),
+                || emit(json!({"type": "k8slogs-end", "key": flush_key}).to_string()),
+            );
         });
         let mut buf = [0u8; 16 * 1024];
         loop {
@@ -957,7 +932,7 @@ fn logs_inner(ns: String, pod: String, container: String, previous: bool, since_
             match r.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if LOGS_GEN.load(Ordering::SeqCst) != generation || tx.send(buf[..n].to_vec()).is_err() {
+                    if LOGS_GEN.load(Ordering::SeqCst) != generation || tx.send((false, buf[..n].to_vec())).is_err() {
                         break;
                     }
                 }

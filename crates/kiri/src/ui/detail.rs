@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use serde_json::{Value, json};
 
@@ -52,30 +52,15 @@ pub fn logs(id: String) {
         if let Ok(closer) = stream.closer() {
             *LOGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(closer);
         }
-        let (tx, rx) = mpsc::channel::<(bool, Vec<u8>)>();
+        let (tx, rx) = mpsc::sync_channel::<(bool, Vec<u8>)>(super::lastlogs::LIVE_CHAN_CAP);
         let flush_id = id.clone();
         spawn("kiri-logs-emit", move || {
-            let mut batch: Vec<(bool, Vec<u8>)> = Vec::new();
-            loop {
-                match rx.recv_timeout(Duration::from_millis(60)) {
-                    Ok(piece) => {
-                        batch.push(piece);
-                        if batch.len() < 400 {
-                            continue;
-                        }
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) if LOGS_GEN.load(Ordering::SeqCst) != generation => return,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        send_batch(&flush_id, &mut batch);
-                        return emit(json!({"type": "logs-end", "id": flush_id}).to_string());
-                    }
-                }
-                if LOGS_GEN.load(Ordering::SeqCst) != generation {
-                    return;
-                }
-                send_batch(&flush_id, &mut batch);
-            }
+            super::lastlogs::run_paced_loop(
+                rx,
+                || LOGS_GEN.load(Ordering::SeqCst) == generation,
+                |parts| emit(json!({"type": "logs", "id": flush_id, "parts": parts}).to_string()),
+                || emit(json!({"type": "logs-end", "id": flush_id}).to_string()),
+            );
         });
         let mut pending = Vec::new();
         while let Some(c) = stream.next() {
@@ -83,31 +68,36 @@ pub fn logs(id: String) {
                 break;
             }
             if tty {
-                let _ = tx.send((false, c));
+                if tx.send((false, c)).is_err() {
+                    break;
+                }
                 continue;
             }
             // Docker's 8-byte frame headers: stream, 3 zero bytes, big-endian length.
             pending.extend_from_slice(&c);
-            while pending.len() >= 8 {
-                let len = u32::from_be_bytes([pending[4], pending[5], pending[6], pending[7]]) as usize;
-                if pending.len() < 8 + len {
+            let mut off = 0usize;
+            let mut disconnected = false;
+            while pending.len() - off >= 8 {
+                let len = u32::from_be_bytes([pending[off + 4], pending[off + 5], pending[off + 6], pending[off + 7]]) as usize;
+                if pending.len() - off < 8 + len {
                     break;
                 }
-                let err = pending[0] == 2;
-                let data = pending[8..8 + len].to_vec();
-                pending.drain(..8 + len);
-                let _ = tx.send((err, data));
+                let err = pending[off] == 2;
+                let data = pending[off + 8..off + 8 + len].to_vec();
+                off += 8 + len;
+                if LOGS_GEN.load(Ordering::SeqCst) != generation || tx.send((err, data)).is_err() {
+                    disconnected = true;
+                    break;
+                }
+            }
+            if off > 0 {
+                pending.drain(..off);
+            }
+            if disconnected {
+                break;
             }
         }
     });
-}
-
-fn send_batch(id: &str, batch: &mut Vec<(bool, Vec<u8>)>) {
-    if batch.is_empty() {
-        return;
-    }
-    let parts: Vec<Value> = batch.drain(..).map(|(err, d)| json!({"e": err, "t": String::from_utf8_lossy(&d)})).collect();
-    emit(json!({"type": "logs", "id": id, "parts": parts}).to_string());
 }
 
 /// A stopped container's last lines (crates/kiri/src/ui/lastlogs.rs):

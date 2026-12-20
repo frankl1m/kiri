@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1317 Logs: pace 5,000-line log bursts, yield Win32 script drains, and isolate console layout (unreleased)
+- Fixes: #1317 (streaming 5,000+ container log lines on Windows 11 froze the system and mouse pointer because `detail.rs` flushed every 400 frames with no minimum interval, no byte cap, and no adjacent same-stream coalescing, `kiri-win/src/app.rs::run_jobs` drained up to 512 / 8 MiB of `ExecuteScript` calls in a single `WM_RUN` message without yielding to Win32 input/paint, and `index.html` rendered 5,000 uncontained DOM nodes with per-node `drop.remove()` loops and unbounded single-line buffers. Adds a shared paced/byte-bounded `LogBatcher` (`50 ms` min interval, `128 KiB` max batch, `512 KiB` tail cap) across macOS, Linux, and Windows container and Kubernetes log streams, budgets `EvalQueue::drain_budget` to `8` items / `256 KiB` per `WM_RUN` slice, adds `contain: layout style paint` + `content-visibility: auto` on `.console` rows, splits oversized >8 KiB lines, and trims excess DOM rows in one `Range.deleteContents()` call)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/ui/lastlogs.rs::log_batcher_coalesces_caps_bytes_and_paces_5000_line_bursts`, `crates/kiri-win/src/ui_queue.rs::drain_budget_yields_between_streaming_slices_and_rearms_wake`, `tests/ui/logs-5000-lines.js`
+
 ### #1384 Proxy: add `kiri proxy` CLI, expose `proxy.json` path/diagnostics, and log startup proxy config (unreleased)
 - Fixes: #1384 (on Linux systemd hosts such as `kiri-lite`, `kiri.service` runs with `HOME=/var/lib/kiri-daemon` so `proxy.json` lives at `/var/lib/kiri-daemon/.kiri/proxy.json` rather than `~/.kiri/proxy.json`, yet there was no `kiri proxy` CLI to inspect/configure/import it, `GET /kiri/proxy` omitted the config path and validation problems, `proxy.rs` silently ignored malformed files and UTF-8 BOMs, daemon startup logged nothing about active proxy settings, and pull failure hints only named the GUI `Settings -> Network`. Adds `kiri proxy [status|set|system|off|import|example]` across macOS, Linux, and Windows/WSL, validates `proxy.json` with BOM/size/FIFO guards and password-redacted error reporting, logs active proxy settings and path on daemon startup, notes when `~/.kiri/proxy.json` differs from the daemon path, and adds `(kiri proxy)` to pull failure hints)
 - Caused: none known

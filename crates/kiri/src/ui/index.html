@@ -885,6 +885,8 @@ tr[data-rowopen] .sel, .sel { cursor: text; -webkit-user-select: text; user-sele
 .toggle { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); font-size: var(--fs); cursor: pointer; }
 .console { background: #0A0E12; border: 1px solid var(--line); border-radius: 10px; font: var(--fs-log)/1.5 var(--mono-font); color: #D9DEE4;
            height: calc(100vh - 260px); min-height: 220px; overflow: auto; padding: 10px 12px; white-space: pre-wrap; overflow-wrap: anywhere; -webkit-user-select: text; user-select: text; cursor: text; }
+.console.numbered { contain: layout style paint; }
+.console.numbered > div { content-visibility: auto; contain-intrinsic-size: auto 18px; }
 .console .err { color: #FF8C8C; }
 /* Each log line's number in a gutter; a wrapped line's rest stays clear of it.
    The numbers are generated content, so copying the log leaves them out. */
@@ -3899,6 +3901,7 @@ function scrollTermToPrompt() {
   }
 }
 const LOG_MAX = 5000;
+const LOG_LINE_MAX = 8192;
 const statsEl = Object.assign(document.createElement("div"), { className: "statsrow" });
 const SERIES = { rx: "#3D8BFF", tx: "#2FA57C" };   // validated pair on the console's dark surface
 const STATS_KEEP = 60;
@@ -4083,40 +4086,92 @@ function updateLogCount(el, countId, d) {
 function appendLogParts(el, countId, d, partial, nextN, parts) {
   const newest = Boolean(d.logNewest);
   const pinned = newest ? el.scrollTop < 40 : el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-  const prevHeight = el.scrollHeight, prevTop = el.scrollTop;
+  const prevHeight = newest ? el.scrollHeight : 0, prevTop = newest ? el.scrollTop : 0;
   const filter = d.logFilter.toLowerCase(), level = d.logLevel;
-  const frag = document.createDocumentFragment();
-  let addedShown = 0;
+
+  // Parse incoming chunks first, capping very long single lines so one
+  // megabyte-scale line without newlines cannot stall overflow-wrap layout.
+  const pending = [];
   for (const p of parts) {
     const key = Boolean(p.e);
-    const lines = ((partial[key] || "") + p.t.replace(ansi, "").replace(/\r\n/g, "\n")).split("\n");
-    partial[key] = lines.pop();
-    for (const line of lines) {
-      const div = document.createElement("div");
-      const lvl = levelOf(line);
-      div.dataset.lvl = lvl || "none";
-      if (lvl && lvl !== "info") div.className = `lvl-${lvl}`;
-      else if (p.e) div.className = "err";
-      div.textContent = line || " ";
-      div.dataset.n = nextN();
-      if (shown(div, filter, level)) addedShown++;
-      else div.classList.add("hide");
-      if (newest) frag.prepend(div);
-      else frag.append(div);
+    const cleaned = (p.t || "").replace(ansi, "").replace(/\r\n/g, "\n");
+    const lines = ((partial[key] || "") + cleaned).split("\n");
+    let tail = lines.pop();
+    for (const raw of lines) {
+      if (raw.length <= LOG_LINE_MAX) {
+        pending.push([key, raw]);
+      } else {
+        for (let off = 0; off < raw.length; off += LOG_LINE_MAX) {
+          pending.push([key, raw.slice(off, off + LOG_LINE_MAX)]);
+        }
+      }
     }
+    while (tail.length >= LOG_LINE_MAX) {
+      pending.push([key, tail.slice(0, LOG_LINE_MAX)]);
+      tail = tail.slice(LOG_LINE_MAX);
+    }
+    partial[key] = tail;
+  }
+  if (!pending.length) return;
+
+  // If this burst alone fills or exceeds LOG_MAX, skip creating DOM nodes
+  // that would be trimmed immediately, while still advancing line numbers.
+  let start = 0;
+  if (pending.length >= LOG_MAX) {
+    start = pending.length - LOG_MAX;
+    for (let i = 0; i < start; i++) nextN();
+    el.textContent = "";
+    el._shown = 0;
+  }
+
+  const frag = document.createDocumentFragment();
+  let addedShown = 0;
+  for (let i = start; i < pending.length; i++) {
+    const [isErr, line] = pending[i];
+    const div = document.createElement("div");
+    const lvl = levelOf(line);
+    div.dataset.lvl = lvl || "none";
+    if (lvl && lvl !== "info") div.className = `lvl-${lvl}`;
+    else if (isErr) div.className = "err";
+    div.textContent = line || " ";
+    div.dataset.n = nextN();
+    if (shown(div, filter, level)) addedShown++;
+    else div.classList.add("hide");
+    if (newest) frag.prepend(div);
+    else frag.append(div);
   }
   el._shown = (el._shown ?? el.childElementCount) + addedShown;
   if (newest) el.prepend(frag);
   else el.append(frag);
-  while (el.childElementCount > LOG_MAX) {
-    const drop = newest ? el.lastElementChild : el.firstElementChild;
-    if (!drop.classList.contains("hide")) el._shown--;
-    drop.remove();
+
+  const excess = el.childElementCount - LOG_MAX;
+  if (excess > 0) {
+    const range = document.createRange();
+    let droppedShown = 0;
+    if (newest) {
+      let node = el.lastElementChild;
+      for (let i = 0; i < excess && node; i++) {
+        if (!node.classList.contains("hide")) droppedShown++;
+        if (i === excess - 1) range.setStartBefore(node);
+        node = node.previousElementSibling;
+      }
+      range.setEndAfter(el.lastElementChild);
+    } else {
+      let node = el.firstElementChild;
+      range.setStartBefore(node);
+      for (let i = 0; i < excess && node; i++) {
+        if (!node.classList.contains("hide")) droppedShown++;
+        if (i === excess - 1) range.setEndAfter(node);
+        node = node.nextElementSibling;
+      }
+    }
+    range.deleteContents();
+    el._shown = Math.max(0, (el._shown ?? el.childElementCount) - droppedShown);
   }
   if (newest) {
-    if (d.follow && (pinned || parts.length > 50)) el.scrollTop = 0;
+    if (d.follow && (pinned || pending.length > 50)) el.scrollTop = 0;
     else if (prevTop > 0) el.scrollTop = prevTop + (el.scrollHeight - prevHeight);
-  } else if (d.follow && pinned || d.follow && parts.length > 50) {
+  } else if (d.follow && (pinned || pending.length > 50)) {
     el.scrollTop = el.scrollHeight;
   }
   updateLogCount(el, countId, d);

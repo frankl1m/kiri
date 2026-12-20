@@ -6,7 +6,6 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -14,7 +13,7 @@ use crate::client::{self, Closer};
 use crate::engine::{emit, notice, trf};
 
 #[path = "../../kiri/src/ui/lastlogs.rs"]
-mod lastlogs;
+pub(crate) mod lastlogs;
 
 /// The one log stream and the one stats stream: what ends each, and a
 /// generation so a stream that was replaced says nothing more.
@@ -26,9 +25,6 @@ static STATS: Mutex<Option<Closer>> = Mutex::new(None);
 static STATS_GEN: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_STATS: Mutex<Option<String>> = Mutex::new(None);
 static PAUSED_STATS: Mutex<Option<String>> = Mutex::new(None);
-
-/// Bounded capacity between the log reader and the 60 ms batch emitter.
-const LOG_CHAN_CAP: usize = 512;
 
 fn unix_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -89,37 +85,15 @@ fn logs_since(id: String, since: Option<u64>) {
                 prev.close();
             }
         }
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(bool, Vec<u8>)>(LOG_CHAN_CAP);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(bool, Vec<u8>)>(lastlogs::LIVE_CHAN_CAP);
         let emit_id = id.clone();
         spawn("kiri-logs-emit", move || {
-            let mut parts = Vec::new();
-            let flush = |parts: &mut Vec<Value>| {
-                if !parts.is_empty() && LOGS_GEN.load(Ordering::SeqCst) == generation {
-                    emit(json!({"type": "logs", "id": emit_id, "parts": std::mem::take(parts)}).to_string());
-                }
-                parts.clear();
-            };
-            loop {
-                if LOGS_GEN.load(Ordering::SeqCst) != generation {
-                    return;
-                }
-                match rx.recv_timeout(Duration::from_millis(60)) {
-                    Ok((e, t)) => {
-                        parts.push(json!({"e": e, "t": String::from_utf8_lossy(&t)}));
-                        if parts.len() >= 400 {
-                            flush(&mut parts);
-                        }
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => flush(&mut parts),
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        flush(&mut parts);
-                        if LOGS_GEN.load(Ordering::SeqCst) == generation {
-                            emit(json!({"type": "logs-end", "id": emit_id}).to_string());
-                        }
-                        return;
-                    }
-                }
-            }
+            lastlogs::run_paced_loop(
+                rx,
+                || LOGS_GEN.load(Ordering::SeqCst) == generation,
+                |parts| emit(json!({"type": "logs", "id": emit_id, "parts": parts}).to_string()),
+                || emit(json!({"type": "logs-end", "id": emit_id}).to_string()),
+            );
         });
         let mut decoder = crate::ui_queue::MuxDecoder::new();
         loop {

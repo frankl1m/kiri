@@ -746,13 +746,20 @@ fn run_jobs() {
         return;
     }
     let mut scripts = Vec::new();
-    EVAL_QUEUE.lock().unwrap_or_else(PoisonError::into_inner).drain_into(&mut scripts);
+    let more = EVAL_QUEUE.lock().unwrap_or_else(PoisonError::into_inner).drain_budget(
+        &mut scripts,
+        crate::ui_queue::MAX_DRAIN_STREAM_ITEMS,
+        crate::ui_queue::MAX_DRAIN_STREAM_BYTES,
+    );
     if !scripts.is_empty() {
         with_ui(|ui| {
             for (key, js) in scripts {
                 ui.eval_keyed(key, js);
             }
         });
+    }
+    if more {
+        post_wake_if_needed(true);
     }
 }
 
@@ -1601,9 +1608,16 @@ mod tests {
             assert!(!spun, "re-entrant run_jobs() must not re-post WM_RUN while UI is borrowed");
             assert!(DEFERRED_RUN.get(), "DEFERRED_RUN must be set when UI is busy");
         });
-        // Next with_ui call clears DEFERRED_RUN and posts a single WM_RUN, then run_jobs drains everything.
+        // Next with_ui call clears DEFERRED_RUN and posts a single WM_RUN; each run_jobs()
+        // drains a budgeted slice and re-posts WM_RUN until empty so Win32 input/paint stays responsive (#1317).
         with_ui(|_| {});
-        run_jobs();
+        let mut drain_steps = 0usize;
+        while EVAL_QUEUE.lock().unwrap().total_bytes() > 0 {
+            run_jobs();
+            drain_steps += 1;
+            assert!(drain_steps <= 256, "budgeted drain did not converge");
+        }
+        assert!(drain_steps >= 2, "expected large log backlog to yield across multiple WM_RUN slices, got {drain_steps}");
         assert_eq!(EVAL_QUEUE.lock().unwrap().total_bytes(), 0);
         UI.with(|u| {
             assert!(
