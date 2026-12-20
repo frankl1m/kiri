@@ -12658,13 +12658,9 @@ mod vm_recovery_tests {
     fn rm_kill_and_stop_cancel_a_start_that_never_finishes() {
         let dir = std::env::temp_dir().join(format!("kiri-cancel-start-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let engine = Engine::boot(Store::open(&dir).unwrap()).unwrap();
+        let engine = boot_without_vm(&dir);
         // No real VM: the start below stands in for the guest's answers.
-        engine.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
-        let image = Image { mirror: None,
-            name: "test:local".into(), digest: "sha256:test".into(), index_digest: None, config_digest: "sha256:test".into(),
-            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
-        };
+        let image = test_image();
         for op in ["rm -f", "kill", "kill TERM", "stop"] {
             let spec: Spec = serde_json::from_value(serde_json::json!({
                 "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
@@ -12752,13 +12748,9 @@ mod vm_recovery_tests {
     fn a_stop_or_kill_during_a_healthy_start_waits_for_it() {
         let dir = std::env::temp_dir().join(format!("kiri-signal-during-start-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let engine = Engine::boot(Store::open(&dir).unwrap()).unwrap();
+        let engine = boot_without_vm(&dir);
         // No real VM: the threads below stand in for the guest.
-        engine.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
-        let image = Image { mirror: None,
-            name: "test:local".into(), digest: "sha256:test".into(), index_digest: None, config_digest: "sha256:test".into(),
-            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
-        };
+        let image = test_image();
         let start_takes = Duration::from_millis(150);
         assert!(start_takes < REMOVE_GRACE && REMOVE_GRACE < START_GRACE);
         for op in ["kill", "kill TERM", "kill USR1", "stop", "rm -f"] {
@@ -12869,10 +12861,7 @@ mod vm_recovery_tests {
     fn a_policy_start_waits_while_kiri_stops() {
         let dir = std::env::temp_dir().join(format!("kiri-vm-parking-{}", std::process::id()));
         let engine = Engine::boot(Store::open(&dir).unwrap()).unwrap();
-        let image = Image { mirror: None,
-            name: "test:local".into(), digest: "sha256:test".into(), index_digest: None, config_digest: "sha256:test".into(),
-            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
-        };
+        let image = test_image();
         let spec: Spec = serde_json::from_value(serde_json::json!({
             "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
             "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
@@ -12913,10 +12902,7 @@ mod vm_recovery_tests {
         let engine = Engine::boot(store).unwrap();
         // Prevent any real VM boot: this test supplies the guest events.
         engine.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
-        let image = Image { mirror: None,
-            name: "test:local".into(), digest: "sha256:test".into(), index_digest: None, config_digest: "sha256:test".into(),
-            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
-        };
+        let image = test_image();
         let cases = [
             ("always-live", "always", Status::Running, false),
             ("unless-live", "unless-stopped", Status::Running, false),
@@ -13111,19 +13097,7 @@ mod vm_recovery_tests {
         engine.lock_networks().reserve("link-net", ip_a).unwrap();
         engine.lock_networks().reserve("link-net", ip_b).unwrap();
 
-        let image = Image {
-            mirror: None,
-            name: "test:local".into(),
-            digest: "sha256:test".into(),
-            index_digest: None,
-            config_digest: "sha256:test".into(),
-            layers: Vec::new(),
-            size: 0,
-            platform: "linux/arm64".into(),
-            created: String::new(),
-            pulled_at: 0,
-            config: Default::default(),
-        };
+        let image = test_image();
         let make_spec = || -> Spec {
             serde_json::from_value(serde_json::json!({
                 "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
@@ -13223,19 +13197,7 @@ mod vm_recovery_tests {
         let store = Store::open(&dir).unwrap();
         let engine = Engine::boot(store).unwrap();
         engine.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
-        let image = Image {
-            mirror: None,
-            name: "test:local".into(),
-            digest: "sha256:test".into(),
-            index_digest: None,
-            config_digest: "sha256:test".into(),
-            layers: Vec::new(),
-            size: 0,
-            platform: "linux/arm64".into(),
-            created: String::new(),
-            pulled_at: 0,
-            config: Default::default(),
-        };
+        let image = test_image();
         let make_spec = |auto_remove: bool| -> Spec {
             serde_json::from_value(serde_json::json!({
                 "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "300"],
@@ -13528,6 +13490,24 @@ mod start_exit_tests {
     }
 }
 
+/// An image with no layers, for containers that never start.
+#[cfg(test)]
+fn test_image() -> Image {
+    Image {
+        mirror: None,
+        name: "test:local".into(),
+        digest: "sha256:test".into(),
+        index_digest: None,
+        config_digest: "sha256:test".into(),
+        layers: Vec::new(),
+        size: 0,
+        platform: "linux/arm64".into(),
+        created: String::new(),
+        pulled_at: 0,
+        config: Default::default(),
+    }
+}
+
 /// An engine that never boots a VM, for tests outside this file.
 #[cfg(test)]
 pub fn boot_without_vm(root: &std::path::Path) -> Arc<Engine> {
@@ -13588,13 +13568,6 @@ mod records_tests {
     use super::*;
     use std::path::Path;
 
-    fn image() -> Image {
-        Image { mirror: None,
-            name: "test:local".into(), digest: "sha256:test".into(), index_digest: None, config_digest: "sha256:test".into(),
-            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
-        }
-    }
-
     fn boot(root: &Path) -> Arc<Engine> {
         let engine = Engine::boot(Store::open(root).unwrap()).unwrap();
         // Nothing here may boot a real VM.
@@ -13621,7 +13594,7 @@ mod records_tests {
                 "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
                 "restart": {"name": "no", "max_retries": 0}
             })).unwrap();
-            let id = engine.create(Some(n.into()), spec, &image()).unwrap();
+            let id = engine.create(Some(n.into()), spec, &test_image()).unwrap();
             engine.lock().containers.get_mut(&id).unwrap().status = Status::Exited;
         }
         engine.save();
@@ -14003,12 +13976,8 @@ mod save_speed_tests {
     fn back_to_back_saves_leave_syncing_to_the_syncer() {
         let root = std::env::temp_dir().join(format!("kiri-save-speed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let engine = Engine::boot(Store::open(&root).unwrap()).unwrap();
-        engine.stopped.store(true, Ordering::SeqCst);
-        let image = Image { mirror: None,
-            name: "test:local".into(), digest: "sha256:test".into(), index_digest: None, config_digest: "sha256:test".into(),
-            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
-        };
+        let engine = boot_without_vm(&root);
+        let image = test_image();
         for i in 0..20 {
             let spec: Spec = serde_json::from_value(serde_json::json!({
                 "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["true"],
@@ -14107,12 +14076,8 @@ mod start_wait_tests {
     fn engine(name: &str) -> (Arc<Engine>, String, PathBuf) {
         let dir = std::env::temp_dir().join(format!("kiri-start-wait-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let engine = Engine::boot(Store::open(&dir).unwrap()).unwrap();
-        engine.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
-        let image = Image { mirror: None,
-            name: "test:local".into(), digest: "sha256:test".into(), index_digest: None, config_digest: "sha256:test".into(),
-            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
-        };
+        let engine = boot_without_vm(&dir);
+        let image = test_image();
         let spec: Spec = serde_json::from_value(serde_json::json!({
             "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
             "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
@@ -14598,10 +14563,7 @@ mod start_wait_tests {
     /// C fills v1 for a long time; B uses v2; A uses both.
     fn three(name: &str) -> (Arc<Engine>, [String; 3], PathBuf) {
         let (engine, c, dir) = engine(name);
-        let image = Image { mirror: None,
-            name: "test:local".into(), digest: "sha256:test".into(), index_digest: None, config_digest: "sha256:test".into(),
-            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
-        };
+        let image = test_image();
         let base = engine.lock().containers[&c].spec.clone();
         let with = |vols: &[&str]| {
             let mut s = base.clone();
@@ -14770,16 +14732,12 @@ mod leave_first_network_tests {
     fn engine(name: &str, nets: &[(&str, bool)]) -> (Arc<Engine>, String, PathBuf) {
         let dir = std::env::temp_dir().join(format!("kiri-leave-first-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let engine = Engine::boot(Store::open(&dir).unwrap()).unwrap();
-        engine.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        let engine = boot_without_vm(&dir);
         for (i, (net, internal)) in nets.iter().enumerate() {
             let ipam = parse_ipam(&serde_json::json!({"Config": [{"Subnet": format!("10.98.{i}.0/24")}]})).unwrap();
             engine.lock_networks().create(net, Settings { ipam, internal: *internal, ..Default::default() }).unwrap();
         }
-        let image = Image { mirror: None,
-            name: "test:local".into(), digest: "sha256:test".into(), index_digest: None, config_digest: "sha256:test".into(),
-            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
-        };
+        let image = test_image();
         let spec: Spec = serde_json::from_value(serde_json::json!({
             "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "30"],
             "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "bridge", "labels": {},
@@ -15391,22 +15349,6 @@ mod internal_port_isolation_tests {
     use super::super::ports::{Binding, Forwards};
     use std::net::{IpAddr, Ipv4Addr, TcpListener};
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    fn test_image() -> Image {
-        Image {
-            mirror: None,
-            name: "test:local".into(),
-            digest: "sha256:test".into(),
-            index_digest: None,
-            config_digest: "sha256:test".into(),
-            layers: Vec::new(),
-            size: 0,
-            platform: "linux/arm64".into(),
-            created: String::new(),
-            pulled_at: 0,
-            config: Default::default(),
-        }
-    }
 
     fn setup_engine(
         name: &str,
@@ -16239,19 +16181,7 @@ mod exit_log_tests {
         let dir = std::env::temp_dir().join(format!("kiri-exit-log-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let engine = boot_without_vm(&dir);
-        let image = Image {
-            mirror: None,
-            name: "test:local".into(),
-            digest: "sha256:test".into(),
-            index_digest: None,
-            config_digest: "sha256:test".into(),
-            layers: Vec::new(),
-            size: 0,
-            platform: "linux/arm64".into(),
-            created: String::new(),
-            pulled_at: 0,
-            config: Default::default(),
-        };
+        let image = test_image();
         let spec: Spec = serde_json::from_value(serde_json::json!({
             "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
             "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
@@ -16741,22 +16671,6 @@ mod awake_hold_tests {
 mod volume_remove_tests {
     use super::*;
 
-    fn test_image() -> Image {
-        Image {
-            mirror: None,
-            name: "test:local".into(),
-            digest: "sha256:test".into(),
-            index_digest: None,
-            config_digest: "sha256:test".into(),
-            layers: Vec::new(),
-            size: 0,
-            platform: "linux/arm64".into(),
-            created: String::new(),
-            pulled_at: 0,
-            config: Default::default(),
-        }
-    }
-
     fn container_with_volumes(engine: &Engine, image: &Image, name: &str, volumes: Vec<String>, anon_volumes: Vec<String>) -> String {
         let spec: Spec = serde_json::from_value(serde_json::json!({
             "image": image.name, "image_id": image.config_digest, "entrypoint": [], "cmd": ["true"],
@@ -17035,21 +16949,8 @@ mod exit_forwards_tests {
     fn engine_running(name: &str) -> (Arc<Engine>, String, PathBuf) {
         let dir = std::env::temp_dir().join(format!("kiri-exit-fwd-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let engine = Engine::boot(Store::open(&dir).unwrap()).unwrap();
-        engine.stopped.store(true, Ordering::SeqCst);
-        let image = Image {
-            mirror: None,
-            name: "test:local".into(),
-            digest: "sha256:test".into(),
-            index_digest: None,
-            config_digest: "sha256:test".into(),
-            layers: Vec::new(),
-            size: 0,
-            platform: "linux/arm64".into(),
-            created: String::new(),
-            pulled_at: 0,
-            config: Default::default(),
-        };
+        let engine = boot_without_vm(&dir);
+        let image = test_image();
         let spec: Spec = serde_json::from_value(serde_json::json!({
             "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
             "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
