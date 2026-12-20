@@ -13,7 +13,7 @@
 //! them; its `kiri` context is put into %USERPROFILE%\.kube\config at each
 //! start and whenever the window finds the engine with the node running.
 
-use std::io::{self, BufRead, Read};
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::client::{self, Closer};
-use crate::detail::live::Live;
+use crate::detail::live;
 use crate::engine::{brand, brands, emit, ensure_daemon, notice, tr, trf};
 
 // The lists as the page shows them, and the names it may send: the Mac's.
@@ -33,6 +33,9 @@ use items::valid;
 // The lists, Delete and the commands one at a time.
 #[path = "../../kiri/src/ui/k8s_lists.rs"]
 mod lists;
+#[path = "../../kiri/src/ui/podlog.rs"]
+mod podlog;
+use podlog::PodLog;
 use lists::{delete, list, now, op};
 // kubectl's own file, as the Mac's `kiri k8s` writes it.
 #[path = "../../kiri/src/kubeconfig.rs"]
@@ -44,10 +47,7 @@ use node::*;
 pub(crate) use node::NAME;
 
 /// The one pod log stream the page shows, as detail.rs keeps the container's.
-static LOGS: Live<Closer> = Live::new(|c| c.close());
-/// The node's process for the stream: closing the connection doesn't end an
-/// exec, so a stop kills it.
-static LOGS_PID: Mutex<Option<u32>> = Mutex::new(None);
+static LOGS: PodLog<Closer> = PodLog::new(|c| c.close(), kill);
 static ACTIVE_LOGS: Mutex<Option<(String, String, String)>> = Mutex::new(None);
 static PAUSED_LOGS: Mutex<Option<(String, String, String, u64)>> = Mutex::new(None);
 
@@ -540,20 +540,9 @@ fn logs_inner(ns: String, pod: String, container: String, previous: bool, since_
                 return;
             }
         };
-        if !LOGS.keep(generation, r.closer()) {
+        let closer = r.closer();
+        if !LOGS.opened(generation, &mut r, Some(closer)) {
             return;
-        }
-        let mut first = String::new();
-        let _ = r.read_line(&mut first);
-        if let Ok(pid) = first.trim().parse::<u32>() {
-            let mut pid_slot = LOGS_PID.lock().unwrap_or_else(|e| e.into_inner());
-            if !LOGS.is(generation) {
-                r.closer().close();
-                return kill(pid);
-            }
-            if let Some(prev_pid) = pid_slot.replace(pid) {
-                kill(prev_pid);
-            }
         }
         let (tx, rx) = mpsc::sync_channel::<(bool, Vec<u8>)>(K8S_LOG_CHAN_CAP);
         let flush_key = key.clone();
@@ -579,11 +568,7 @@ fn logs_inner(ns: String, pod: String, container: String, previous: bool, since_
                 }
             }
         }
-        // Ended by itself: its pid may be another process's soon.
-        let mut pid = LOGS_PID.lock().unwrap_or_else(|e| e.into_inner());
-        if LOGS.is(generation) {
-            pid.take();
-        }
+        LOGS.ended(generation);
     });
 }
 
@@ -605,11 +590,7 @@ fn stop_logs_inner(clear_paused: bool) -> u64 {
     if clear_paused {
         *PAUSED_LOGS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
-    let next = LOGS.stop();
-    if let Some(pid) = LOGS_PID.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        kill(pid);
-    }
-    next
+    LOGS.stop()
 }
 
 pub(crate) fn pause_logs() {
@@ -806,6 +787,35 @@ mod tests {
         c
     }
 
+    /// Closing the connection doesn't end an exec, so kubectl is killed however
+    /// early the page moves on.
+    #[cfg(windows)]
+    #[test]
+    fn leaving_a_pod_log_while_it_opens_ends_its_kubectl() {
+        if !alone("leaving_a_pod_log_while_it_opens_ends_its_kubectl", &std::env::temp_dir()) {
+            return;
+        }
+        let engine = engine();
+        let killed = |pid: &str| {
+            let (req, _) = engine.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or_else(|_| panic!("kubectl {pid} goes on"));
+            assert!(req.contains(r#""kill""#) && req.contains(&format!("\"{pid}\"")), "{req}");
+        };
+        let head = b"HTTP/1.1 101 UPGRADED\r\n\r\n";
+        // Before the exec has answered.
+        let c = opening(&engine);
+        super::stop_logs();
+        c.write(head).unwrap();
+        let _ = c.write(b"41\r\n");
+        killed("41");
+        // After, but before the shell has said its pid.
+        let c = opening(&engine);
+        c.write(head).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        super::stop_logs();
+        let _ = c.write(b"42\r\n");
+        killed("42");
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_pod_log_that_ended_leaves_the_next_ones_process() {
@@ -817,17 +827,17 @@ mod tests {
         let c = opening(&engine);
         c.write(b"HTTP/1.1 101 UPGRADED\r\n\r\n43\r\n").unwrap();
         pause();
-        let mut pid = super::LOGS_PID.lock().unwrap();
+        let mut pid = super::LOGS.pid.lock().unwrap();
         assert_eq!(*pid, Some(43));
         // It ends while the next log is taking its place.
         c.flush();
         drop(c);
         pause();
-        super::LOGS.stop();
+        super::LOGS.live.stop();
         *pid = Some(44);
         drop(pid);
         pause();
-        assert_eq!(*super::LOGS_PID.lock().unwrap(), Some(44));
+        assert_eq!(*super::LOGS.pid.lock().unwrap(), Some(44));
     }
 
     #[test]

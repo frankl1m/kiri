@@ -9,13 +9,12 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::Mutex;
 use std::sync::mpsc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::live::Live;
+use super::live;
 use super::{brand, brands, emit, ensure_daemon, notice, tr};
 use crate::client;
 use crate::k8s::{DEFAULT_VERSION, NAME, bound_port, config, manifests_dir};
@@ -28,15 +27,18 @@ use items::valid;
 // The lists, Delete and the commands one at a time.
 #[path = "k8s_lists.rs"]
 mod lists;
+#[path = "podlog.rs"]
+mod podlog;
+use podlog::PodLog;
 use lists::{delete, list, op};
 
 /// The one pod log stream the page shows, as detail.rs keeps the container's.
-static LOGS: Live<UnixStream> = Live::new(|s| {
-    let _ = s.shutdown(std::net::Shutdown::Both);
-});
-/// The node's process for the stream: closing the connection doesn't end an
-/// exec, so a stop kills it.
-static LOGS_PID: Mutex<Option<u32>> = Mutex::new(None);
+static LOGS: PodLog<UnixStream> = PodLog::new(
+    |s| {
+        let _ = s.shutdown(std::net::Shutdown::Both);
+    },
+    kill,
+);
 
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new().name(name.into()).spawn(f);
@@ -247,18 +249,8 @@ fn logs(ns: String, pod: String, container: String, previous: bool) {
                 return;
             }
         };
-        let mut first = String::new();
-        let _ = r.read_line(&mut first);
-        if let Ok(pid) = first.trim().parse::<u32>() {
-            let mut slot = LOGS_PID.lock().unwrap_or_else(|e| e.into_inner());
-            if !LOGS.is(generation) {
-                drop(slot);
-                return kill(pid);
-            }
-            *slot = Some(pid);
-        }
-        // Left meanwhile: stop_logs has the pid, and ends the process.
-        if r.get_ref().try_clone().is_ok_and(|c| !LOGS.keep(generation, c)) {
+        let closer = r.get_ref().try_clone().ok();
+        if !LOGS.opened(generation, &mut r, closer) {
             return;
         }
         // No read timeout: a quiet pod can say nothing for minutes.
@@ -284,11 +276,7 @@ fn logs(ns: String, pod: String, container: String, previous: bool) {
                 }
             }
         }
-        // Ended by itself: its pid may be another process's soon.
-        let mut slot = LOGS_PID.lock().unwrap_or_else(|e| e.into_inner());
-        if LOGS.is(generation) {
-            slot.take();
-        }
+        LOGS.ended(generation);
     });
 }
 
@@ -302,11 +290,7 @@ fn kill(pid: u32) {
 
 /// Ends the pod log on the page; the generation of the next.
 pub(super) fn stop_logs() -> u64 {
-    let next = LOGS.stop();
-    if let Some(pid) = LOGS_PID.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        kill(pid);
-    }
-    next
+    LOGS.stop()
 }
 
 #[cfg(test)]
