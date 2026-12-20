@@ -239,8 +239,14 @@ fn may_navigate(host_load: bool, main_frame: bool, url: &str) -> bool {
     host_load && main_frame && url == "about:blank"
 }
 
+/// What the page was sent, for the tests.
+#[cfg(test)]
+static EMITTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// Delivers one JSON event to the page. Callable from any thread.
 fn emit(json: String) {
+    #[cfg(test)]
+    EMITTED.lock().unwrap_or_else(|e| e.into_inner()).push(json.clone());
     window::eval(format!("window.kiri && kiri.on({json})"));
 }
 

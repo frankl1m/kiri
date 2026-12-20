@@ -240,7 +240,12 @@ fn logs(ns: String, pod: String, container: String, previous: bool) {
         // The shell says its pid first, then becomes kubectl.
         let (mut r, _) = match exec_start(&["sh", "-c", "echo $$; exec kubectl logs \"$@\"", "logs", which, "--tail=2000", "-n", &ns, &pod, "-c", &container]) {
             Ok(s) => s,
-            Err(e) => return emit(notice("error", &super::trf("Logs: {error}", &[("error", &e)]))),
+            Err(e) => {
+                if LOGS.is(generation) {
+                    emit(notice("error", &super::trf("Logs: {error}", &[("error", &e)])));
+                }
+                return;
+            }
         };
         let mut first = String::new();
         let _ = r.read_line(&mut first);

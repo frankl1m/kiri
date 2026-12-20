@@ -43,7 +43,12 @@ pub fn logs(id: String) {
         let tty = client::get(&format!("/containers/{id}/json")).is_ok_and(|v| v["Config"]["Tty"] == true);
         let mut stream = match client::Stream::open(&format!("/containers/{id}/logs?follow=1&stdout=1&stderr=1&tail={}", lastlogs::LIVE_TAIL)) {
             Ok(s) => s,
-            Err(e) => return emit(notice("error", &super::trf("Logs: {error}", &[("error", &e)]))),
+            Err(e) => {
+                if LOGS.is(generation) {
+                    emit(notice("error", &super::trf("Logs: {error}", &[("error", &e)])));
+                }
+                return;
+            }
         };
         if stream.closer().is_ok_and(|c| !LOGS.keep(generation, c)) {
             return;
@@ -313,6 +318,9 @@ pub fn reveal(name: &str, path: &str) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::time::Duration;
+
     /// Against a running daemon with a running `myapp` nginx container:
     /// `KIRI_LIVE=1 cargo test -p kiri live_container_page -- --nocapture`.
     #[test]
@@ -404,45 +412,82 @@ mod tests {
         eprintln!("linux files tab: {} entries in /data, downloads {} and {}", data.len(), first.display(), second.display());
     }
 
+    /// Runs `test` again in a process of its own, with the engine this gives there.
+    fn engine(test: &str) -> Option<UnixListener> {
+        if std::env::var_os("KIRI_TEST_SWITCH").is_some() {
+            return Some(UnixListener::bind(std::env::var_os("KIRI_SOCKET").unwrap()).unwrap());
+        }
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let sock = std::env::temp_dir().join(format!("kiri-switch-{}-{n}.sock", std::process::id()));
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", test.strip_prefix("kiri::").unwrap_or(test)])
+            .env("KIRI_TEST_SWITCH", "1")
+            .env("KIRI_SOCKET", &sock)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&sock);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+        None
+    }
+
+    /// The next request that starts with `what`; a container's details are
+    /// answered on the way.
+    fn next(engine: &UnixListener, what: &str) -> UnixStream {
+        use std::io::{Read, Write};
+        loop {
+            let (mut c, _) = engine.accept().unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut req = Vec::new();
+            let mut b = [0u8; 1];
+            while !req.ends_with(b"\r\n\r\n") {
+                c.read_exact(&mut b).unwrap();
+                req.push(b[0]);
+            }
+            if String::from_utf8_lossy(&req).starts_with(what) {
+                return c;
+            }
+            c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+        }
+    }
+
+    /// A container or a pod whose log can't open says so on its own page only.
+    #[test]
+    fn the_error_of_a_log_that_was_left_is_not_shown() {
+        use std::io::Write;
+        use super::super::{EMITTED, k8s};
+        let Some(engine) = engine(concat!(module_path!(), "::the_error_of_a_log_that_was_left_is_not_shown")) else { return };
+        let pod = || k8s::handle("logs", &serde_json::json!({"ns": "default", "pod": "web-0", "container": "nginx"}));
+        let pages: [(&str, &dyn Fn(), &dyn Fn()); 2] = [
+            ("GET /containers/a/logs", &|| super::logs("a".into()), &super::stop_logs),
+            ("POST /containers/kiri-k8s/exec", &pod, &|| k8s::handle("logsstop", &serde_json::Value::Null)),
+        ];
+        for (what, start, stop) in pages {
+            for left in [false, true] {
+                EMITTED.lock().unwrap().clear();
+                start();
+                let mut c = next(&engine, what);
+                if left {
+                    stop();
+                }
+                c.write_all(b"HTTP/1.1 500 no\r\nContent-Length: 18\r\n\r\n{\"message\":\"gone\"}").unwrap();
+                drop(c);
+                std::thread::sleep(Duration::from_millis(300));
+                let shown = EMITTED.lock().unwrap().iter().any(|e| e.contains(r#""kind":"error""#));
+                assert_eq!(shown, !left, "{what}, left: {left}");
+            }
+        }
+    }
+
     /// Switching from one container to another while the first one's stream
     /// is still opening: the first is closed, and leaving the page closes the
     /// second. In a process of its own, for its engine's socket.
     #[test]
     fn switching_fast_leaves_no_stream_open() {
         use std::io::{Read, Write};
-        use std::os::unix::net::{UnixListener, UnixStream};
-        use std::time::Duration;
-        if std::env::var_os("KIRI_TEST_SWITCH").is_none() {
-            let sock = std::env::temp_dir().join(format!("kiri-switch-{}.sock", std::process::id()));
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "--nocapture", concat!(module_path!(), "::switching_fast_leaves_no_stream_open")].map(|a| a.strip_prefix("kiri::").unwrap_or(a)))
-                .env("KIRI_TEST_SWITCH", "1")
-                .env("KIRI_SOCKET", &sock)
-                .output()
-                .unwrap();
-            let _ = std::fs::remove_file(&sock);
-            let said = String::from_utf8_lossy(&out.stdout);
-            assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
-            return;
-        }
-        let engine = UnixListener::bind(std::env::var_os("KIRI_SOCKET").unwrap()).unwrap();
-        // The next request for `what`; a container's details are answered on the way.
-        let next = |what: &str| -> UnixStream {
-            loop {
-                let (mut c, _) = engine.accept().unwrap();
-                c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-                let mut req = Vec::new();
-                let mut b = [0u8; 1];
-                while !req.ends_with(b"\r\n\r\n") {
-                    c.read_exact(&mut b).unwrap();
-                    req.push(b[0]);
-                }
-                if String::from_utf8_lossy(&req).starts_with(&format!("GET /containers/{what}")) {
-                    return c;
-                }
-                c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap();
-            }
-        };
+        let Some(engine) = engine(concat!(module_path!(), "::switching_fast_leaves_no_stream_open")) else { return };
+        let next = |what: &str| next(&engine, &format!("GET /containers/{what}"));
         let open = |c: &mut UnixStream| c.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
         let closed = |c: &mut UnixStream| matches!(c.read(&mut [0u8; 1]), Ok(0));
         for (what, start, stop) in [("logs", super::logs as fn(String), super::stop_logs as fn()), ("stats", super::stats, super::stop_stats)] {
