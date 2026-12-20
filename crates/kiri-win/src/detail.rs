@@ -254,12 +254,14 @@ fn sample(id: &str, s: &Value) -> Value {
     let sys_delta = n(&s["cpu_stats"]["system_cpu_usage"]) - n(&s["precpu_stats"]["system_cpu_usage"]);
     let cpus = n(&s["cpu_stats"]["online_cpus"]).max(1.0);
     let has_pre = s["precpu_stats"]["system_cpu_usage"].is_number();
-    let cpu = if has_pre && sys_delta > 0.0 && cpu_delta >= 0.0 { cpu_delta / sys_delta * cpus * 100.0 } else { 0.0 };
+    // A share of all the CPUs the container can use (100% = every one busy),
+    // not docker's per-core figure, which reads 250% on a busy four-CPU engine.
+    let cpu = if has_pre && sys_delta > 0.0 && cpu_delta >= 0.0 { (cpu_delta / sys_delta * 100.0).min(100.0) } else { 0.0 };
     let mem = n(&s["memory_stats"]["usage"]) - n(&s["memory_stats"]["stats"]["inactive_file"]);
     let io = |op: &str| s["blkio_stats"]["io_service_bytes_recursive"].as_array().into_iter().flatten().filter(|e| e["op"] == op).map(|e| n(&e["value"])).sum::<f64>();
     json!({
         "type": "stats", "id": id, "first": !has_pre,
-        "cpu": (cpu * 10.0).round() / 10.0, "cpus": cpus,
+        "cpu": (cpu * 1000.0).round() / 1000.0, "cpus": cpus,
         "mem": mem.max(0.0), "limit": n(&s["memory_stats"]["limit"]),
         "rx": n(&s["networks"]["eth0"]["rx_bytes"]), "tx": n(&s["networks"]["eth0"]["tx_bytes"]),
         "read": io("read"), "write": io("write"),
@@ -505,6 +507,21 @@ pub fn terminal(name: &str, pipe: &str) {
 mod tests {
     use std::sync::{PoisonError, mpsc};
     use std::time::Duration;
+
+    /// The page says "of all N CPUs": four busy CPUs of four are 100%, not 400%.
+    #[test]
+    fn cpu_is_a_share_of_every_cpu() {
+        let s = serde_json::json!({
+            "cpu_stats": {"cpu_usage": {"total_usage": 3_000}, "system_cpu_usage": 4_000, "online_cpus": 4},
+            "precpu_stats": {"cpu_usage": {"total_usage": 1_000}, "system_cpu_usage": 2_000},
+        });
+        assert_eq!(super::sample("c1", &s)["cpu"], 100.0);
+        // A nearly idle container isn't rounded to nothing.
+        let mut idle = s.clone();
+        idle["cpu_stats"]["cpu_usage"]["total_usage"] = 1_001.into();
+        idle["cpu_stats"]["system_cpu_usage"] = 10_000.into();
+        assert_eq!(super::sample("c1", &idle)["cpu"], 0.013);
+    }
 
     use super::{ACTIVE_LOGS, ACTIVE_STATS, PAUSED_LOGS, PAUSED_STATS, pause_streams, safe_filename};
 
