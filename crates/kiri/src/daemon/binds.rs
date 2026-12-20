@@ -40,7 +40,7 @@ pub fn valid_distro_name(name: &str) -> bool {
 
 /// Normalizes a path into `/a/b/c`, clamping `..` at `/` so traversal can never
 /// climb above the root.
-fn lexical_clean(p: &str) -> String {
+pub(super) fn lexical_clean(p: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     for c in p.split('/') {
         match c {

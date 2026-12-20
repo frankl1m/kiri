@@ -2528,7 +2528,7 @@ fn ssh_agent_source_for(linux: bool) -> &'static str {
 }
 
 fn is_ssh_agent_sock(src: &str) -> bool {
-    src.starts_with('/') && lexical_path(src) == SSH_AGENT_SOCK
+    src.starts_with('/') && super::binds::lexical_clean(src) == SSH_AGENT_SOCK
 }
 
 /// Classification of a container bind mount source that should be backed by
@@ -2572,7 +2572,7 @@ fn ssh_agent_bind_for(src: &str, mac: bool) -> Option<SshAgentBind> {
             // Not on disk yet (e.g. gpg-agent not started): still translate
             // well-known Mac agent socket paths to the guest relay so `-v` does
             // not create a directory over `S.gpg-agent.ssh`.
-            let clean = std::path::PathBuf::from(lexical_path(src));
+            let clean = std::path::PathBuf::from(super::binds::lexical_clean(src));
             if !super::ports::is_kiri_socket_path(&clean)
                 && super::ports::is_known_mac_ssh_agent_sock_path(&clean)
             {
@@ -2635,11 +2635,11 @@ const MAC_ROOT: &str = "";
 const MAC_SHARES: &[&str] = &["/Users", "/Volumes", "/private", "/tmp", "/var/folders", "/opt", "/usr/local"];
 
 fn mac_shared(src: &str) -> bool {
-    let clean = lexical_path(src);
+    let clean = super::binds::lexical_clean(src);
     MAC_SHARES.iter().any(|s| clean.strip_prefix(s).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
 }
 
-/// Resolves the deepest existing prefix of `clean` (an already `lexical_path`-normalized
+/// Resolves the deepest existing prefix of `clean` (an already `lexical_clean`-normalized
 /// path) via `std::fs::canonicalize`, following dangling symlinks up to 40 hops,
 /// and appends any trailing non-existent components.
 fn resolve_mac_deepest(raw_src: &str, clean: &str) -> Result<String, Error> {
@@ -2671,7 +2671,7 @@ fn resolve_mac_deepest(raw_src: &str, clean: &str) -> Result<String, Error> {
                     real.push(comp);
                 }
                 let s = real.into_os_string().into_string().map_err(|_| bad("invalid UTF-8 in resolved path"))?;
-                return Ok(lexical_path(&s));
+                return Ok(super::binds::lexical_clean(&s));
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 // `prefix` or an ancestor is a dangling symlink: expand the first symlink along `cur`.
@@ -2696,7 +2696,7 @@ fn resolve_mac_deepest(raw_src: &str, clean: &str) -> Result<String, Error> {
                             target.push(rest);
                         }
                         let t_str = target.to_str().ok_or_else(|| bad("invalid UTF-8 in symlink target"))?;
-                        cur = PathBuf::from(lexical_path(t_str));
+                        cur = PathBuf::from(super::binds::lexical_clean(t_str));
                         expanded = true;
                         break;
                     }
@@ -2704,7 +2704,7 @@ fn resolve_mac_deepest(raw_src: &str, clean: &str) -> Result<String, Error> {
                 }
                 if !expanded {
                     let c_str = cur.to_str().ok_or_else(|| bad("invalid UTF-8 in path"))?;
-                    return Ok(lexical_path(c_str));
+                    return Ok(super::binds::lexical_clean(c_str));
                 }
             }
             Err(e) => return Err(bad(&e.to_string())),
@@ -2730,7 +2730,7 @@ fn resolve_mac_deepest(raw_src: &str, clean: &str) -> Result<String, Error> {
 ///   Mac's.
 /// - what the Mac lacks stays the VM's.
 fn mac_source(src: &str) -> Result<Option<String>, Error> {
-    let clean = lexical_path(src);
+    let clean = super::binds::lexical_clean(src);
     if mac_shared(&clean) {
         let resolved = resolve_mac_deepest(src, &clean)?;
         if !mac_shared(&resolved) {
@@ -3277,8 +3277,8 @@ fn guest_share_path(src: &str, root: &str) -> bool {
     if !src.starts_with('/') || !root.starts_with('/') {
         return false;
     }
-    let clean = lexical_path(src);
-    let r = lexical_path(root);
+    let clean = super::binds::lexical_clean(src);
+    let r = super::binds::lexical_clean(root);
     clean == r
         || clean.strip_prefix(&r).is_some_and(|rest| rest.starts_with('/'))
         || clean == "/"
@@ -3286,27 +3286,12 @@ fn guest_share_path(src: &str, root: &str) -> bool {
         || is_proc_magic_path(&clean)
 }
 
-/// An absolute path with empty and `.` components dropped and `..` applied.
-fn lexical_path(p: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    for c in p.split('/') {
-        match c {
-            "" | "." => {}
-            ".." => {
-                out.pop();
-            }
-            c => out.push(c),
-        }
-    }
-    format!("/{}", out.join("/"))
-}
-
 fn is_dev_volume_device(device: &str) -> bool {
     if device == "/dev" || device.starts_with("/dev/") {
         return true;
     }
     if device.starts_with('/') {
-        let clean = lexical_path(device);
+        let clean = super::binds::lexical_clean(device);
         return clean == "/dev" || clean.starts_with("/dev/");
     }
     false
@@ -3530,7 +3515,7 @@ fn prepare_bind_source_at(
     linux_tz_guard: bool,
     tz_env: Option<&str>,
 ) -> Result<(), Error> {
-    let norm = lexical_path(here);
+    let norm = super::binds::lexical_clean(here);
     let p = if root == std::path::Path::new("/") {
         std::path::PathBuf::from(here)
     } else {

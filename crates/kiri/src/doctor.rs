@@ -624,7 +624,7 @@ fn run_for(cmd: &mut Command, until: Instant) -> io::Result<Option<Ran>> {
             break s;
         }
         if Instant::now() >= until {
-            kill_tree(&mut child);
+            crate::builds::kill_tree(&mut child);
             return Ok(None);
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -651,31 +651,6 @@ fn reader(r: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
         let _ = tx.send(b);
     });
     rx
-}
-
-/// Kills `child` and every process it started (its process group; on
-/// Windows, its tree).
-fn kill_tree(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    if let Ok(pid) = i32::try_from(child.id()) {
-        // SAFETY: a plain signal to the group this child leads (`process_group(0)`).
-        unsafe {
-            libc::killpg(pid, libc::SIGKILL);
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        let _ = Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &child.id().to_string()])
-            .creation_flags(0x0800_0000)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 // ---- Windows ----

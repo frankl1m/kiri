@@ -54,7 +54,7 @@ fn stamp_of(m: &std::fs::Metadata) -> Stamp {
 /// waiting (a FIFO would wait for a writer) and then looked at, the file
 /// that was opened rather than whatever the path names by then: a FIFO or
 /// `/dev/zero` (which never ends) is refused before anything is read.
-fn read_limited(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+pub(super) fn read_limited(path: &std::path::Path, max: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -65,13 +65,13 @@ fn read_limited(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     if !m.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
-    if m.len() > MAX_BYTES {
-        return Err(std::io::Error::other(format!("larger than {} KiB", MAX_BYTES >> 10)));
+    if m.len() > max {
+        return Err(std::io::Error::other(format!("larger than {} KiB", max >> 10)));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(std::io::Error::other(format!("larger than {} KiB", MAX_BYTES >> 10)));
+    file.take(max + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(std::io::Error::other(format!("larger than {} KiB", max >> 10)));
     }
     Ok(bytes)
 }
@@ -125,7 +125,7 @@ fn with_current<T>(f: impl FnOnce(&Read) -> T) -> T {
     let mut slot = READ.lock().unwrap_or_else(|e| e.into_inner());
     if slot.as_ref().is_none_or(|r| r.stamp != stamp) {
         let parsed = match (&path, stamp) {
-            (Some(p), Some(_)) => match read_limited(p) {
+            (Some(p), Some(_)) => match read_limited(p, MAX_BYTES) {
                 Ok(bytes) => parse_all(&bytes),
                 Err(e) => Parsed {
                     config: RegistryConfig::default(),
@@ -457,7 +457,7 @@ fn save_at_with(
     rename: impl FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
 ) -> Result<(), String> {
     let existing_mode = std::fs::metadata(path).ok().map(|m| mode_of(&m));
-    let mut file = match read_limited(path) {
+    let mut file = match read_limited(path, MAX_BYTES) {
         Ok(b) if without_bom(&b).iter().all(u8::is_ascii_whitespace) => Map::new(),
         Ok(b) => match serde_json::from_slice::<Value>(without_bom(&b)) {
             Ok(Value::Object(m)) => m,
@@ -636,16 +636,16 @@ mod tests {
         let d = scratch("read");
         let f = d.join("daemon.json");
         std::fs::write(&f, br#"{"debug": true}"#).unwrap();
-        assert!(read_limited(&f).is_ok());
+        assert!(read_limited(&f, MAX_BYTES).is_ok());
         std::fs::write(&f, vec![b' '; MAX_BYTES as usize + 1]).unwrap();
-        assert!(read_limited(&f).unwrap_err().to_string().contains("larger"));
-        assert!(read_limited(&d).unwrap_err().to_string().contains("regular"));
+        assert!(read_limited(&f, MAX_BYTES).unwrap_err().to_string().contains("larger"));
+        assert!(read_limited(&d, MAX_BYTES).unwrap_err().to_string().contains("regular"));
         #[cfg(unix)]
         {
-            assert!(read_limited(std::path::Path::new("/dev/zero")).unwrap_err().to_string().contains("regular"));
+            assert!(read_limited(std::path::Path::new("/dev/zero"), MAX_BYTES).unwrap_err().to_string().contains("regular"));
             let fifo = d.join("fifo");
             assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
-            assert!(read_limited(&fifo).unwrap_err().to_string().contains("regular"), "a FIFO is not opened");
+            assert!(read_limited(&fifo, MAX_BYTES).unwrap_err().to_string().contains("regular"), "a FIFO is not opened");
         }
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -810,7 +810,7 @@ mod tests {
         let entries: Vec<String> = (0..40).map(|i| format!("registry-{i}.lan:5000")).collect();
         assert!(save_at(&f, &json!({INSECURE: entries})).unwrap_err().contains("larger"));
         assert_eq!(std::fs::read(&f).unwrap(), before, "the file is as it was");
-        assert!(read_limited(&f).is_ok());
+        assert!(read_limited(&f, MAX_BYTES).is_ok());
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -4033,22 +4033,6 @@ pub const SSH_AGENT_PORT: u32 = 1027;
 /// never Kiri's own socket) and re-checked on every connection.
 static PREFERRED_SSH_AUTH_SOCK: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
-/// Normalizes an absolute path lexically (`//`, `/./`, `/../`) without
-/// touching the filesystem.
-fn lexical_clean_path(p: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    for c in p.split('/') {
-        match c {
-            "" | "." => {}
-            ".." => {
-                out.pop();
-            }
-            c => out.push(c),
-        }
-    }
-    format!("/{}", out.join("/"))
-}
-
 /// Whether `path` is Apple launchd's default per-session SSH agent socket:
 /// `/private/tmp/com.apple.launchd.<id>/Listeners`,
 /// `/tmp/com.apple.launchd.<id>/Listeners`,
@@ -4059,7 +4043,7 @@ pub(crate) fn is_launchd_ssh_sock(path: &std::path::Path) -> bool {
     if !s.starts_with('/') {
         return false;
     }
-    let clean = lexical_clean_path(s);
+    let clean = super::binds::lexical_clean(s);
     const PREFIXES: &[&str] = &["/private/tmp/", "/tmp/", "/private/var/run/", "/var/run/"];
     let Some(rest) = PREFIXES.iter().find_map(|p| clean.strip_prefix(p)) else {
         return false;
@@ -4103,10 +4087,10 @@ pub(crate) fn is_kiri_socket_path(path: &std::path::Path) -> bool {
     if super::binds::engine_socket(s).is_some() {
         return true;
     }
-    let clean = std::path::PathBuf::from(lexical_clean_path(s));
+    let clean = std::path::PathBuf::from(super::binds::lexical_clean(s));
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| clean.clone());
     for own in [super::socket_path().ok(), super::home_socket_path().ok()].into_iter().flatten() {
-        let own_clean = std::path::PathBuf::from(lexical_clean_path(&own.to_string_lossy()));
+        let own_clean = std::path::PathBuf::from(super::binds::lexical_clean(&own.to_string_lossy()));
         let own_canon = std::fs::canonicalize(&own).unwrap_or_else(|_| own_clean.clone());
         if canon == own_canon || clean == own_clean {
             return true;
@@ -4141,7 +4125,7 @@ pub(crate) fn is_known_mac_ssh_agent_sock_path(path: &std::path::Path) -> bool {
     if !s.starts_with('/') {
         return false;
     }
-    let clean = lexical_clean_path(s);
+    let clean = super::binds::lexical_clean(s);
     if clean.ends_with("/S.gpg-agent.ssh") {
         const SHARES: &[&str] = &[
             "/Users/",
@@ -4156,7 +4140,7 @@ pub(crate) fn is_known_mac_ssh_agent_sock_path(path: &std::path::Path) -> bool {
         }
         for var in ["HOME", "GNUPGHOME"] {
             if let Some(dir) = std::env::var_os(var).filter(|v| !v.is_empty()) {
-                let base = lexical_clean_path(&dir.to_string_lossy());
+                let base = super::binds::lexical_clean(&dir.to_string_lossy());
                 if clean.strip_prefix(&base).is_some_and(|r| r.starts_with('/')) {
                     return true;
                 }
@@ -4174,7 +4158,7 @@ pub(crate) fn is_known_mac_ssh_agent_sock_path(path: &std::path::Path) -> bool {
                 return true;
             }
             if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty())
-                && prefix == lexical_clean_path(&home.to_string_lossy())
+                && prefix == super::binds::lexical_clean(&home.to_string_lossy())
             {
                 return true;
             }
@@ -4201,15 +4185,15 @@ fn is_strict_mac_ssh_agent_sock_path_for(
     if !s.starts_with('/') {
         return false;
     }
-    let clean = lexical_clean_path(s);
+    let clean = super::binds::lexical_clean(s);
     let same = |candidate: std::path::PathBuf| -> bool {
-        let cand_clean = lexical_clean_path(&candidate.to_string_lossy());
+        let cand_clean = super::binds::lexical_clean(&candidate.to_string_lossy());
         if clean == cand_clean {
             return true;
         }
         std::fs::canonicalize(&candidate)
             .ok()
-            .and_then(|c| c.to_str().map(lexical_clean_path))
+            .and_then(|c| c.to_str().map(super::binds::lexical_clean))
             .is_some_and(|c| c == clean)
     };
     if let Some(h) = home {
