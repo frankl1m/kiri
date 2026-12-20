@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The commands passed to the engine in WSL.
-pub const COMMANDS: &[&str] = &["k8s", "machine", "diag", "usb", "domains", "proxy", "registry", "scan", "storage"];
+pub const COMMANDS: &[&str] = &["k8s", "machine", "diag", "usb", "domains", "proxy", "addresses", "registry", "scan", "storage"];
 
 /// In Kiri Linux, kiri-start wakes the engine if it isn't up (`domains` skips
 /// waking so `kiri domains` reports when stopped and `set`/`reset` edit
@@ -869,7 +869,7 @@ pub(crate) fn help_for(args: &[String]) -> Option<&'static str> {
     };
     let has_flag = sub[..scan_end].iter().any(|a| matches!(a.as_str(), "-h" | "--help"));
     let help_word = sub.first().map(String::as_str) == Some("help")
-        && matches!(cmd, "k8s" | "machine" | "diag" | "usb" | "domains" | "proxy" | "registry" | "storage");
+        && matches!(cmd, "k8s" | "machine" | "diag" | "usb" | "domains" | "proxy" | "addresses" | "registry" | "storage");
     if !has_flag && !help_word {
         return None;
     }
@@ -895,6 +895,9 @@ pub(crate) fn help_for(args: &[String]) -> Option<&'static str> {
         ),
         "proxy" => Some(
             "usage: kiri proxy [status] [--json]                   show proxy settings, active proxy, and config path\n       kiri proxy set [--mode system|custom|none] [--http URL] [--https URL]\n                      [--no-proxy LIST] [--containers on|off] [--json]\n       kiri proxy system [--containers on|off] [--json]\n       kiri proxy off [--json]\n       kiri proxy import PATH [--json]\n       kiri proxy example    print a valid proxy.json example",
+        ),
+        "addresses" => Some(
+            "usage: kiri addresses [status] [--json]   show the container address pool and default bridge\n       kiri addresses set CIDR [--json]   set the pool for new container networks (e.g. 10.200.0.0/16)\n       kiri addresses reset [--json]      reset to the default range (172.16.0.0/12)",
         ),
         "registry" => Some(
             "usage: kiri registry                                  both lists and the file they are in\n       kiri registry insecure [list] | add HOST... | remove HOST...\n       kiri registry mirror [list] | add URL... | remove URL...\n       --json, with any of them: one line of JSON",
@@ -1635,6 +1638,7 @@ mod tests {
     #[test]
     fn forwards_scan_to_wsl() {
         assert!(COMMANDS.contains(&"scan"));
+        assert!(COMMANDS.contains(&"addresses"));
     }
 
     #[test]
@@ -1731,6 +1735,9 @@ mod tests {
             &["proxy", "--help"],
             &["proxy", "set", "-h"],
             &["proxy", "help"],
+            &["addresses", "--help"],
+            &["addresses", "set", "-h"],
+            &["addresses", "help"],
             &["registry", "--help"],
             &["scan", "--help"],
             &["storage", "--help"],

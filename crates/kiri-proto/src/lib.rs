@@ -734,6 +734,18 @@ pub const DNS_RELAY_PORT: u32 = 1037;
 /// relays bytes both ways.
 pub const EGRESS_TCP_PORT: u32 = 1038;
 
+/// vsock port of the host's outbound ICMP echo relay (VM only). Framed stream:
+/// each frame is `u16 BE len | ip_a[4] | ip_b[4] | ttl u8 | flags u8 | icmp[..]`.
+/// Guest -> host carries an Echo Request (`ip_a` = guest/container src,
+/// `ip_b` = target dst); host -> guest carries Echo Reply / Unreachable / Time
+/// Exceeded (`ip_a` = responder src, `ip_b` = guest/container dst).
+pub const EGRESS_ICMP_PORT: u32 = 1039;
+
+/// Maximum ICMP relay frame body size (`10`-byte header + ICMP payload).
+pub const EGRESS_ICMP_MAX_FRAME: usize = 1600;
+/// Minimum ICMP relay frame body size (`10`-byte header + `8`-byte ICMP header).
+pub const EGRESS_ICMP_MIN_FRAME: usize = 18;
+
 /// vsock port of the guest's USB passthrough: one connection per device,
 /// `speed u32 | devid u32` then USB/IP (crates/kiri-init/src/linux/usb.rs).
 pub const USB_PORT: u32 = 1040;

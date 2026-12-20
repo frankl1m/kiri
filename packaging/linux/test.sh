@@ -160,9 +160,43 @@ test_ui_package() {
   [ $code -ne 0 ] && sed 's/^/         /' "$tmp/rpm-ui-test.log" | tail -5
 }
 
+test_appimage() {
+  local appimage zsync appname clicheck=""
+  for appimage in "$out"/Kiri-*.AppImage; do break; done
+  zsync="${appimage}.zsync"
+  appname=$(basename "$appimage")
+  echo "== AppImage ($appname)"
+  check ".zsync exists next to $appname" "test -x '$appimage' && test -s '$zsync'"
+  [ -n "${clidir:-}" ] && clicheck="test -x squashfs-root/usr/libexec/kiri/bin/docker && test -x squashfs-root/usr/libexec/kiri/docker && test -x squashfs-root/usr/libexec/kiri/cli-plugins/docker-compose && test -x squashfs-root/usr/libexec/kiri/cli-plugins/docker-buildx || exit 6"
+  $docker run --rm -v "$out:/pkg:ro" ubuntu:24.04 bash -c "
+    set -e
+    arch=\$(uname -m)
+    case '/pkg/$appname' in
+      *-\$arch.AppImage) ;;
+      *) echo APPIMAGE-SKIP; exit 0 ;;
+    esac
+    '/pkg/$appname' --appimage-updateinformation | grep -q '^gh-releases-zsync|libracoder|kiri|latest|Kiri-\*-'\"\$arch\"'\.AppImage\.zsync\$' || exit 2
+    APPIMAGE_EXTRACT_AND_RUN=1 '/pkg/$appname' --version | grep -qi kiri || exit 3
+    mkdir -p /tmp/app && cd /tmp/app && '/pkg/$appname' --appimage-extract >/dev/null || exit 4
+    test -x squashfs-root/AppRun && test -x squashfs-root/usr/bin/kiri && test -x squashfs-root/usr/bin/kiri-init && test -x squashfs-root/usr/bin/kiri-window || exit 5
+    test -L squashfs-root/usr/bin/kiri-forge || test -x squashfs-root/usr/bin/kiri-forge || exit 5
+    test -L squashfs-root/usr/bin/kfg && test -f squashfs-root/kiri.desktop && test -f squashfs-root/usr/share/applications/kiri.desktop || exit 5
+    test -f squashfs-root/kiri.png && readlink squashfs-root/.DirIcon | grep -qx kiri.png && test -f squashfs-root/.DirIcon || exit 5
+    for s in 16 32 64 128 256 512; do test -f squashfs-root/usr/share/icons/hicolor/\${s}x\${s}/apps/kiri.png || exit 5; done
+    test -f squashfs-root/usr/share/icons/hicolor/scalable/apps/kiri.svg || exit 5
+    test -f squashfs-root/usr/share/metainfo/dev.kiri.Kiri.metainfo.xml && test -f squashfs-root/usr/share/doc/kiri/LICENSE && test -f squashfs-root/usr/share/doc/kiri/NOTICE || exit 5
+    grep -q '^X-AppImage-UpdateInformation=gh-releases-zsync|libracoder|kiri|latest|Kiri-\*-'\"\$arch\"'\.AppImage\.zsync\$' squashfs-root/kiri.desktop || exit 5
+    $clicheck
+    echo APPIMAGE-OK" >"$tmp/appimage-test.log" 2>&1
+  local code=$?
+  check "AppImage extracts, reports zsync info, runs --version (exit $code)" "test $code -eq 0 && grep -qE 'APPIMAGE-(OK|SKIP)' '$tmp/appimage-test.log'"
+  [ $code -ne 0 ] && sed 's/^/         /' "$tmp/appimage-test.log" | tail -10
+}
+
 test_package kiri-lite 0
 ls "$out"/kiri_*.deb >/dev/null 2>&1 && test_package kiri 1
 ls "$out"/kiri-ui_*.deb >/dev/null 2>&1 && test_ui_package
+ls "$out"/Kiri-*.AppImage >/dev/null 2>&1 && test_appimage
 echo
 echo "== $fail failed"
 exit $fail

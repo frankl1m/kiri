@@ -13,7 +13,8 @@
 #   and WebKitGTK) for this machine's own architecture, when
 #   libwebkit2gtk-4.1-dev is installed; packaged separately as kiri-ui
 # - kiri and kiri-lite as .deb and .rpm for each arch, plus kiri-ui for the
-#   host arch (packaging/linux/build.sh)
+#   host arch (packaging/linux/build.sh), and Kiri as an AppImage with .zsync
+#   when libwebkit2gtk-4.1-dev is installed (packaging/linux/appimage.sh)
 #
 #   scripts/ci/linux-build.sh
 #
@@ -49,8 +50,15 @@ for arch in x86_64 aarch64; do
   bash packaging/linux/fetch-forge.sh "$bins/$arch" "$HOME/.cache/kiri-linux-cli" "$arch"
   [ -x "$bins/$arch/kiri-forge" ] || { echo "no $bins/$arch/kiri-forge" >&2; exit 1; }
   w=; [ "$arch" = "$(uname -m)" ] && w=$window
-  bash packaging/linux/build.sh "$bins/$arch" target/packages "$arch" "target/linux-cli-$arch" $w
+  bash packaging/linux/build.sh "$bins/$arch" target/packages "$arch" "target/linux-cli-$arch" "$w"
 done
+if [ -n "$window" ]; then
+  bash packaging/linux/appimage.sh "$bins/$(uname -m)" "$window" target/packages "target/linux-cli-$(uname -m)"
+fi
 cd target/packages
-sha256sum *.deb *.rpm > SHA256SUMS-linux
+set -- *.deb *.rpm
+for f in *.AppImage *.AppImage.zsync; do
+  [ -e "$f" ] && set -- "$@" "$f"
+done
+sha256sum "$@" > SHA256SUMS-linux
 cat SHA256SUMS-linux

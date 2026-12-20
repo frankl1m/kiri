@@ -295,7 +295,7 @@ impl Drop for Pipe {
         // caller while an `Arc<Pipe>` is still held so handover can cancel an
         // in-flight flush via `abort()`; drop itself never blocks.
         unsafe {
-            if self.server {
+            if self.server && self.is_aborted() {
                 DisconnectNamedPipe(self.h);
             }
             CloseHandle(self.h);

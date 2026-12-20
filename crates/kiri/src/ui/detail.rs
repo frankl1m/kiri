@@ -24,7 +24,8 @@ static LOGS_GEN: AtomicU64 = AtomicU64::new(0);
 static STATS: Mutex<Option<UnixStream>> = Mutex::new(None);
 static STATS_GEN: AtomicU64 = AtomicU64::new(0);
 
-/// A file preview's limit; larger files open in Finder instead.
+/// A file preview's limit; larger files open in Finder (on Linux, Save to
+/// Downloads) instead.
 const PREVIEW_MAX: u64 = 256 * 1024;
 
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
@@ -262,6 +263,7 @@ fn linux_terminal(file: &std::path::Path) -> io::Result<()> {
 /// they are there only while the engine's Finder mount is: it is skipped
 /// when the folder already holds the person's own files, and those must
 /// never be listed as the container's.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn shown_path(name: &str, path: &str) -> io::Result<PathBuf> {
     #[cfg(target_os = "macos")]
     if !crate::daemon::nfs::is_mounted() {
@@ -271,6 +273,7 @@ fn shown_path(name: &str, path: &str) -> io::Result<PathBuf> {
     host_path(name, path)
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn host_path(name: &str, path: &str) -> io::Result<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| io::Error::other("HOME is not set"))?;
     let root = home.join(crate::flavor::APP.get()).join(name);
@@ -294,7 +297,17 @@ pub fn files(name: String, path: String) {
     });
 }
 
+/// The folder's entries. On a Linux host a container's files are not under
+/// `~/Kiri` (that is the Mac's Finder mount): the engine is asked (#1346).
 fn list(name: &str, path: &str) -> io::Result<Vec<Value>> {
+    #[cfg(target_os = "linux")]
+    return super::containerfiles::list(name, path);
+    #[cfg(not(target_os = "linux"))]
+    list_shown(name, path)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn list_shown(name: &str, path: &str) -> io::Result<Vec<Value>> {
     let dir = shown_path(name, path)?;
     let mut entries: Vec<Value> = Vec::new();
     for e in std::fs::read_dir(&dir)?.flatten() {
@@ -322,6 +335,14 @@ pub fn preview(name: String, path: String) {
 
 /// The file's text, or `None` when it is binary or too large to show.
 fn read_text(name: &str, path: &str) -> io::Result<Option<String>> {
+    #[cfg(target_os = "linux")]
+    return super::containerfiles::read_text(name, path, PREVIEW_MAX);
+    #[cfg(not(target_os = "linux"))]
+    read_shown(name, path)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_shown(name: &str, path: &str) -> io::Result<Option<String>> {
     let file = shown_path(name, path)?;
     if std::fs::metadata(&file)?.len() > PREVIEW_MAX {
         return Ok(None);
@@ -333,6 +354,17 @@ fn read_text(name: &str, path: &str) -> io::Result<Option<String>> {
 /// Copies a file out of the container into ~/Downloads (keeping one already
 /// there: `name 2.ext`), then shows it.
 pub fn download(name: &str, path: &str) -> io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| io::Error::other("HOME is not set"))?;
+        super::containerfiles::download(name, path, &home.join("Downloads"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    download_shown(name, path)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn download_shown(name: &str, path: &str) -> io::Result<PathBuf> {
     let from = shown_path(name, path)?;
     let file = from.file_name().ok_or_else(|| io::Error::other("not a file"))?.to_owned();
     let downloads = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| io::Error::other("HOME is not set"))?.join("Downloads");
@@ -349,9 +381,18 @@ pub fn download(name: &str, path: &str) -> io::Result<PathBuf> {
 
 /// Shows the file or folder in Finder.
 pub fn reveal(name: &str, path: &str) -> io::Result<()> {
-    let p = shown_path(name, path)?;
-    super::reveal(&p);
-    Ok(())
+    // No folder on a Linux host holds them; the page offers Save to Downloads.
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (name, path);
+        Err(io::Error::other("a container's files are not in a folder on this computer: use Save to Downloads"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let p = shown_path(name, path)?;
+        super::reveal(&p);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -393,6 +434,58 @@ mod tests {
         assert!(mem > 1e6 && mem < limit, "mem {mem} of {limit}");
         assert!(pids >= 2.0, "nginx has a master and workers: {pids}");
         eprintln!("stats: cpu {cpu}% mem {mem} of {limit}, pids {pids}");
+    }
+
+    /// The Files tab on a Linux host (#1346), against an engine with a
+    /// running `lf-run` and a stopped `lf-stopped` alpine container that
+    /// `tests/linux-files.sh` makes: `KIRI_LIVE_FILES=1`, with `HOME` a
+    /// folder of the test's own (Downloads goes there).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_linux_files_tab() {
+        if std::env::var_os("KIRI_LIVE_FILES").is_none() {
+            return;
+        }
+        let names = |v: &[serde_json::Value]| v.iter().map(|e| e["name"].as_str().unwrap_or_default().to_owned()).collect::<Vec<_>>();
+        let root = super::list("lf-run", "/").unwrap();
+        assert!(root.iter().any(|e| e["name"] == "etc" && e["dir"] == true), "{:?}", names(&root));
+        let data = super::list("lf-run", "/data").unwrap();
+        let entry = |n: &str| data.iter().find(|e| e["name"] == n).unwrap_or_else(|| panic!("{n} in {:?}", names(&data))).clone();
+        assert_eq!((entry("hello.txt")["size"].as_u64(), entry("hello.txt")["dir"].as_bool()), (Some(3), Some(false)));
+        assert_eq!(entry("big.bin")["size"].as_u64(), Some(1 << 20));
+        assert_eq!((entry("sub")["dir"].as_bool(), entry("link")["link"].as_bool(), entry("link")["dir"].as_bool()), (Some(true), Some(true), Some(false)));
+        assert_eq!((entry("with space|bar")["size"].as_u64(), entry(".hidden")["size"].as_u64()), (Some(2), Some(2)));
+        assert!(entry("hello.txt")["mtime"].as_u64().unwrap() > 1_600_000_000);
+        // Folders first, then names.
+        assert_eq!(names(&data).first().map(String::as_str), Some("sub"));
+
+        assert_eq!(super::read_text("lf-run", "/data/hello.txt").unwrap().as_deref(), Some("hi\n"));
+        assert_eq!(super::read_text("lf-run", "/data/link").unwrap().as_deref(), Some("hi\n"), "a link previews what it names");
+        assert_eq!(super::read_text("lf-run", "/data/sub/up").unwrap().as_deref(), Some("hi\n"), "a relative link with ..");
+        let long = format!("/data/{}.txt", "l".repeat(150));
+        assert_eq!(super::read_text("lf-run", &long).unwrap().as_deref(), Some("long\n"), "a name past tar's 100 bytes");
+        assert_eq!(super::read_text("lf-run", "/data/big.bin").unwrap(), None, "too large to preview");
+        assert_eq!(super::read_text("lf-run", "/bin/busybox").unwrap(), None, "binary is not previewed");
+        assert!(super::read_text("lf-run", "/data/sub").is_err(), "a folder is no file");
+        assert!(super::read_text("lf-run", "/data/missing").is_err());
+        assert!(super::read_text("lf-run", "/data/../etc/hostname").is_err(), "no `..`");
+        assert!(super::list("lf-run", "/data/../..").is_err(), "no `..`");
+
+        let first = super::download("lf-run", "/data/hello.txt").unwrap();
+        let second = super::download("lf-run", "/data/hello.txt").unwrap();
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert_eq!((first.clone(), second.clone()), (home.join("Downloads/hello.txt"), home.join("Downloads/hello 2.txt")));
+        assert_eq!((std::fs::read(&first).unwrap(), std::fs::read(&second).unwrap()), (b"hi\n".to_vec(), b"hi\n".to_vec()));
+        let big = super::download("lf-run", "/data/big.bin").unwrap();
+        assert_eq!(std::fs::metadata(&big).unwrap().len(), 1 << 20);
+        assert_eq!(std::fs::read(super::download("lf-run", "/data/link").unwrap()).unwrap(), b"hi\n", "a link saves the file it names");
+
+        // A stopped container: its files are read as `docker cp` reads them,
+        // while listing a folder needs it running.
+        assert!(super::read_text("lf-stopped", "/etc/alpine-release").unwrap().unwrap().starts_with('3'));
+        let e = super::list("lf-stopped", "/").unwrap_err().to_string();
+        assert!(e.contains("while it runs"), "{e}");
+        eprintln!("linux files tab: {} entries in /data, downloads {} and {}", data.len(), first.display(), second.display());
     }
 
     #[test]

@@ -313,11 +313,13 @@ fn relay_step(mut from_guest: std::fs::File, mut to_guest: std::fs::File) {
     }
     let agent = UnixStream::from(agent);
     let (Ok(mut agent_read), mut agent_write) = (agent.try_clone(), agent) else { return };
-    let down = std::thread::spawn(move || {
+    // Not `thread::spawn`, which panics (and so ends the daemon) when out of threads.
+    let down = std::thread::Builder::new().name("kiri-build-ssh".into()).spawn(move || {
         let _ = io::copy(&mut agent_read, &mut to_guest);
         // SAFETY: half-closing a socket we own.
         unsafe { libc::shutdown(to_guest.as_raw_fd(), libc::SHUT_WR) };
     });
+    let Ok(down) = down else { return };
     let _ = io::copy(&mut from_guest, &mut agent_write);
     let _ = agent_write.shutdown(std::net::Shutdown::Write);
     let _ = down.join();

@@ -1,0 +1,68 @@
+# Header: /proc/kiri-fsnotify (0006, 0009) dropped or expired the guest's
+# cached name for a file the Mac changed, but skipped directories. A folder
+# renamed, deleted or replaced on the Mac stayed visible under its old name
+# in containers, with its old contents, until Apple's one-second cache
+# timeout ran out (#1044); with an inotify watcher, until someone happened to
+# look up the new name. Expire directories too, as Apple's timeout does,
+# only sooner: their entry and attributes, so the next lookup asks the Mac
+# again, drops the folder and what is cached below it if the name now leads
+# to another folder or nothing, and keeps it if it is the same folder. A
+# directory is never dropped outright: that would unhash it under a process
+# whose working directory it is. Mount points stay left alone.
+--- a/fs/notify/kiri_inject.c
++++ b/fs/notify/kiri_inject.c
+@@ -15,11 +15,12 @@
+  *   A  PATH's attributes changed (IN_ATTRIB)
+  *   D  PATH was deleted          (IN_DELETE on its directory, IN_DELETE_SELF)
+  *
+- * Nothing is written. Cached non-directory, non-mountpoint dentries are
+- * dropped before lookups and events so the guest sees host deletes,
++ * Nothing is written. Before lookups and events, a cached negative or
++ * deleted file's dentry is dropped and any other cached dentry, directories
++ * included, is expired, so the guest sees host deletes, renames,
+  * replacements, and attribute changes before Apple's cache timeout; when
+  * nobody is watching, only already-cached dentries are walked (no requests
+- * to the Mac). Directories and mount points are left alone. PATH is looked
++ * to the Mac). Mount points are left alone. PATH is looked
+  * up beneath /mnt/mac only, crossing no symlink and no mount, and /mnt/mac
+  * must be the FUSE (virtiofs) share: a name can't lead anywhere else in the
+  * VM. Only the VM's own agent may write: root, in the VM's first mount
+@@ -46,16 +47,21 @@
+ #define KIRI_SHARE "/mnt/mac"
+ #define KIRI_SCOPED (LOOKUP_BENEATH | LOOKUP_NO_SYMLINKS | LOOKUP_NO_XDEV | LOOKUP_NO_MAGICLINKS)
+ 
+-/* Drop a deleted/negative dentry or expire a positive file dentry so the next
+- * lookup revalidates with the Mac without evicting struct fuse_inode (keeping
+- * in-memory chown_uid/chown_gid intact when nodeid is unchanged). */
++/* Drop a deleted file's or a negative dentry, or expire a positive one so the
++ * next lookup revalidates with the Mac without evicting struct fuse_inode
++ * (keeping in-memory chown_uid/chown_gid intact when nodeid is unchanged).
++ * A directory is expired, never dropped, even when deleted: revalidating it
++ * then drops it and everything cached below it if the Mac has no directory
++ * or another one under that name, as Apple's cache timeout would, and keeps
++ * it if it is still the same one. Dropping it here would unhash it under a
++ * process whose working directory it is. Mount points are left alone. */
+ static void kiri_drop_dentry(struct dentry *dentry, bool drop, bool inval_data)
+ {
+ 	struct inode *inode = NULL;
+ 
+ 	spin_lock(&dentry->d_lock);
+-	if (!d_is_dir(dentry) && !d_mountpoint(dentry)) {
+-		if (drop || d_really_is_negative(dentry)) {
++	if (!d_mountpoint(dentry)) {
++		if (d_really_is_negative(dentry) || (drop && !d_is_dir(dentry))) {
+ 			__d_drop(dentry);
+ 		} else {
+ 			inode = d_inode(dentry);
+@@ -106,8 +112,9 @@
+ 	dput(cur);
+ }
+ 
+-/* The file was deleted outside: drop its cached name, tell its directory,
+- * and tell the file's own watchers if the VM still has its inode. */
++/* The file or directory was deleted outside: drop or expire its cached name,
++ * tell its directory, and tell its own watchers if the VM still has its
++ * inode. */
+ static int kiri_deleted(struct path *parent, struct qstr *name)
+ {
+ 	struct inode *dir = d_inode(parent->dentry);

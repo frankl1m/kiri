@@ -157,7 +157,11 @@ fn make_webview(mtm: MainThreadMarker, frame: NSRect, tx: Sender<Cmd>, autostart
         let webview = WebView::new(mtm, frame, &config);
         webview.setAllowsLinkPreview(false);
         if cfg!(debug_assertions) {
-            webview.setInspectable(true);
+            // `setInspectable:` arrived in macOS 13.3; guard so debug builds on macOS 12 do not throw.
+            let has_inspectable: bool = msg_send![&webview, respondsToSelector: objc2::sel!(setInspectable:)];
+            if has_inspectable {
+                webview.setInspectable(true);
+            }
         }
         // Let the page paint its own background instead of white.
         let no: Retained<AnyObject> = msg_send![objc2::class!(NSNumber), numberWithBool: false];

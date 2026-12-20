@@ -1,0 +1,52 @@
+From: Kiri <kiri@local>
+Subject: [PATCH 18/18] fsnotify: hold cached dentry across kiri_event lookup (#1073)
+
+kiri_drop_dentry() expires the cached dentry via fuse_invalidate_entry_cache(),
+which sets DCACHE_OP_DELETE when fc->delete_stale is enabled on virtiofs.
+Dropping the temporary reference to `cached` before vfs_path_lookup() allowed
+dput() to immediately unhash the dentry (since an inotify mark pins the inode,
+not the dentry), so vfs_path_lookup() allocated a fresh dentry instead of
+running fuse_dentry_revalidate() on the replaced entry and fuse_notify_replaced()
+never fired for single-file inotify watches.
+
+Keep `cached` referenced across vfs_path_lookup() and call dput(cached) right
+after so fuse_dentry_revalidate() sees the expired dentry, compares nodeids,
+raises IN_ATTRIB + IN_DELETE_SELF on the replaced inode, and invalidates it.
+
+---
+--- a/fs/notify/kiri_inject.c
++++ b/fs/notify/kiri_inject.c
+@@ -176,6 +176,7 @@
+ {
+ 	char *slash = strrchr(rel, '/');
+ 	struct path parent, target;
++	struct dentry *cached = NULL;
+ 	struct qstr name;
+ 	char *last;
+ 	int err;
+@@ -205,17 +206,22 @@
+ 		fuse_invalidate_attr(pdir);
+ 	}
+ 	if (op == 'M' || op == 'A' || op == 'C') {
+-		struct dentry *cached = try_lookup_noperm(&name, parent.dentry);
++		cached = try_lookup_noperm(&name, parent.dentry);
+ 
+ 		if (!IS_ERR_OR_NULL(cached)) {
+ 			/* Expire before looking up so a replacement or in-place
+ 			 * change refreshes attributes and inode before watchers
+-			 * read; an inotify mark pins the inode across the drop. */
++			 * read; hold cached until after vfs_path_lookup so
++			 * DCACHE_OP_DELETE does not unhash it before
++			 * fuse_dentry_revalidate can call fuse_notify_replaced. */
+ 			kiri_drop_dentry(cached, false, op == 'M');
+-			dput(cached);
++		} else {
++			cached = NULL;
+ 		}
+ 	}
+ 	err = vfs_path_lookup(share->dentry, share->mnt, rel, KIRI_SCOPED, &target);
++	if (cached)
++		dput(cached);
+ 	if (err)
+ 		goto out;
+ 	switch (op) {

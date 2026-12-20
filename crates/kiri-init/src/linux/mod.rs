@@ -11,6 +11,7 @@ mod fsnotify;
 mod firewall;
 mod fsview;
 mod hostopts;
+mod icmp_relay;
 mod inroot;
 mod keeper;
 mod layers;
@@ -172,6 +173,9 @@ fn run(init_start_ns: u64) -> io::Result<()> {
                         "kiri-init must run as PID 1, with KIRI_AGENT_DIR, or with --keeper <pod-id>",
                     ));
                 }
+                // Executing via `/proc/self/fd/<n>` sets `/proc/self/comm` to the fd
+                // number; restore `"kiri-init"` so process tools see the agent name.
+                sys::set_proc_name(c"kiri-init");
                 host_dirs(false)?
             }
         }
@@ -182,6 +186,14 @@ fn run(init_start_ns: u64) -> io::Result<()> {
         // Containers may bind the VM's /etc/hostname, as on a Linux host.
         let _ = std::fs::write("/etc/hostname", "kiri\n");
         sys::loopback_up()?;
+        // The kernel lets a user (root, in most containers) have 128 inotify
+        // instances across the whole VM, and no container can raise it for
+        // itself: a few .NET test hosts use them up (#1454). The files they
+        // watch have a limit too, by the VM's memory: about 32,000 with 4 GB,
+        // which 40 containers watching 1,000 files each go over. Only in the
+        // VM: a Linux host's limits are its owner's.
+        sys::raise_sysctl_min(std::path::Path::new("/proc/sys/fs/inotify/max_user_instances"), 8192);
+        sys::raise_sysctl_min(std::path::Path::new("/proc/sys/fs/inotify/max_user_watches"), 1_048_576);
         data_dirs()?
     };
 
@@ -1216,6 +1228,7 @@ fn meminfo() -> (u64, u64) {
 fn power_off() -> ! {
     if std::process::id() == 1 && !transport::is_host_process() {
         rmtree::stop_trash_reaper();
+        layers::stop_measuring();
         // Reap any remaining children (`kiri-trim`, stopped container helpers),
         // release PID 1's `/var/lib/kiri/layers` cwd, disable swap, and unmount
         // `/var/lib/kiri` cleanly so ext4 records `EXT4_VALID_FS` (#1118).

@@ -139,7 +139,7 @@ fn ensure_layers_with(
     }
     drop(held);
     for digest in &evict {
-        store.evict_unpacked_blob(digest);
+        store.evict_refetchable_blob(digest);
     }
     Ok(sent)
 }
@@ -283,11 +283,12 @@ mod tests {
         cw.write_all(&serde_json::to_vec(&cfg).unwrap()).unwrap();
         let (cfg_digest, _) = cw.finish().unwrap();
 
-        let layer = kiri_image::Layer::new(
+        let mut layer = kiri_image::Layer::new(
             layer_digest.clone(),
             layer_size,
             "application/vnd.oci.image.layer.v1.tar".into(),
         );
+        layer.source = Some("registry.example/test".into());
         let img = kiri_image::archive::from_config("raw-staging:1".into(), &cfg_digest, &cfg, vec![layer]);
         store.put_image(img.clone()).unwrap();
 

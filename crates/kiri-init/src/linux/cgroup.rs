@@ -95,6 +95,11 @@ pub fn freeze(dir: &Path, frozen: bool) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::TimedOut, "the container did not freeze in time"))
 }
 
+/// Whether everything in the cgroup is frozen, by its own freeze or one above it.
+pub fn is_frozen(dir: &Path) -> bool {
+    fs::read_to_string(dir.join("cgroup.events")).is_ok_and(|s| s.lines().any(|l| l == "frozen 1"))
+}
+
 fn keyed_opt(text: &str, key: &str) -> Option<u64> {
     text.lines().find_map(|l| l.strip_prefix(key).and_then(|v| v.strip_prefix(' '))).and_then(|v| v.trim().parse().ok())
 }

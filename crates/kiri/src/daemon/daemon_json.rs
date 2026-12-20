@@ -86,6 +86,7 @@ struct Read {
     /// registry mirror remove` can take one out.
     listed: Vec<Mirror>,
     builder_keep_storage: Option<u64>,
+    network_collision_avoidance: bool,
     problems: Vec<String>,
 }
 
@@ -94,6 +95,7 @@ struct Parsed {
     problems: Vec<String>,
     listed: Vec<Mirror>,
     builder_keep_storage: Option<u64>,
+    network_collision_avoidance: bool,
 }
 
 static READ: Mutex<Option<Read>> = Mutex::new(None);
@@ -109,6 +111,14 @@ pub fn builder_keep_storage() -> Option<u64> {
     with_current(|r| r.builder_keep_storage)
 }
 
+/// Whether Kiri avoids host-interface and Docker subnet collisions on Linux
+/// (`"network-collision-avoidance"` in `~/.kiri/daemon.json`, default `true`,
+/// #1203).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn network_collision_avoidance() -> bool {
+    with_current(|r| r.network_collision_avoidance)
+}
+
 fn with_current<T>(f: impl FnOnce(&Read) -> T) -> T {
     let path = path();
     let stamp = path.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|m| stamp_of(&m));
@@ -122,6 +132,7 @@ fn with_current<T>(f: impl FnOnce(&Read) -> T) -> T {
                     problems: vec![format!("{} could not be read: {e}", p.display())],
                     listed: Vec::new(),
                     builder_keep_storage: None,
+                    network_collision_avoidance: true,
                 },
             },
             _ => Parsed {
@@ -129,6 +140,7 @@ fn with_current<T>(f: impl FnOnce(&Read) -> T) -> T {
                 problems: Vec::new(),
                 listed: Vec::new(),
                 builder_keep_storage: None,
+                network_collision_avoidance: true,
             },
         };
         for p in &parsed.problems {
@@ -139,6 +151,7 @@ fn with_current<T>(f: impl FnOnce(&Read) -> T) -> T {
             config: Arc::new(parsed.config),
             listed: parsed.listed,
             builder_keep_storage: parsed.builder_keep_storage,
+            network_collision_avoidance: parsed.network_collision_avoidance,
             problems: parsed.problems,
         });
     }
@@ -171,6 +184,7 @@ fn parse_all(bytes: &[u8]) -> Parsed {
                 problems: vec!["daemon.json is not a JSON object".into()],
                 listed: Vec::new(),
                 builder_keep_storage: None,
+                network_collision_avoidance: true,
             };
         }
         Err(e) => {
@@ -179,6 +193,7 @@ fn parse_all(bytes: &[u8]) -> Parsed {
                 problems: vec![format!("daemon.json is not valid JSON: {e}")],
                 listed: Vec::new(),
                 builder_keep_storage: None,
+                network_collision_avoidance: true,
             };
         }
     };
@@ -208,7 +223,21 @@ fn parse_all(bytes: &[u8]) -> Parsed {
     }
     config.mirrors = usable;
     let builder_keep_storage = parse_keep_storage(&v, &mut problems);
-    Parsed { config, problems: problems.into_list(), listed, builder_keep_storage }
+    let network_collision_avoidance = parse_network_collision_avoidance(&v, &mut problems);
+    Parsed { config, problems: problems.into_list(), listed, builder_keep_storage, network_collision_avoidance }
+}
+
+const NETWORK_COLLISION_AVOIDANCE: &str = "network-collision-avoidance";
+
+fn parse_network_collision_avoidance(v: &Value, problems: &mut Problems) -> bool {
+    match v.get(NETWORK_COLLISION_AVOIDANCE) {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(other) => {
+            problems.push(|| format!("{NETWORK_COLLISION_AVOIDANCE} must be a boolean, not {}", kind(other)));
+            true
+        }
+    }
 }
 
 fn parse_keep_storage(v: &Value, problems: &mut Problems) -> Option<u64> {
@@ -419,6 +448,14 @@ fn set_with(body: &Value, path: &std::path::Path, current: impl Fn() -> Arc<Regi
 
 /// [`set`]'s work on the file at `path`.
 fn save_at(path: &std::path::Path, body: &Value) -> Result<(), String> {
+    save_at_with(path, body, |from, to| std::fs::rename(from, to))
+}
+
+fn save_at_with(
+    path: &std::path::Path,
+    body: &Value,
+    rename: impl FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+) -> Result<(), String> {
     let existing_mode = std::fs::metadata(path).ok().map(|m| mode_of(&m));
     let mut file = match read_limited(path) {
         Ok(b) if without_bom(&b).iter().all(u8::is_ascii_whitespace) => Map::new(),
@@ -465,9 +502,13 @@ fn save_at(path: &std::path::Path, body: &Value) -> Result<(), String> {
     }
     let tmp = path.with_extension("json.tmp");
     write_private(&tmp, text.as_bytes(), existing_mode).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    if let Err(e) = rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("{}: {e}", path.display()));
+    }
+    // Or a power loss may bring the old file back.
+    if let Some(dir) = path.parent() {
+        kiri_image::jsonfile::sync_dir(dir);
     }
     Ok(())
 }
@@ -488,21 +529,38 @@ fn mode_of(m: &std::fs::Metadata) -> u32 {
 /// was kept private must stay, and Docker's keys may hold a proxy
 /// credential), or the file's own mode when that is stricter.
 fn write_private(path: &std::path::Path, bytes: &[u8], existing_mode: Option<u32>) -> std::io::Result<()> {
+    write_private_with(path, bytes, existing_mode, kiri_image::jsonfile::synced)
+}
+
+fn write_private_with(
+    path: &std::path::Path,
+    bytes: &[u8],
+    existing_mode: Option<u32>,
+    sync: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     // A stale temp file, or a link put there, is not written through.
     let _ = std::fs::remove_file(path);
     #[cfg(unix)]
-    {
-        use std::io::Write;
+    let mut f = {
         use std::os::unix::fs::OpenOptionsExt;
         let mode = existing_mode.map(|m| m & 0o600).filter(|m| *m != 0).unwrap_or(0o600);
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(path)?;
-        f.write_all(bytes)
-    }
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(path)?
+    };
     #[cfg(not(unix))]
-    {
+    let mut f = {
         let _ = existing_mode;
-        std::fs::write(path, bytes)
+        std::fs::OpenOptions::new().write(true).create_new(true).open(path)?
+    };
+    use std::io::Write;
+    // On disk before it is renamed into place: after a power loss the
+    // file is the old one or the new one, never an empty one.
+    let res = f.write_all(bytes).and_then(|()| sync(&f));
+    drop(f);
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(path);
+        return Err(e);
     }
+    Ok(())
 }
 
 /// A list from Settings or the CLI: strings, each one checked and written
@@ -611,6 +669,47 @@ mod tests {
             write_private(&tmp, b"{}", Some(0o400)).unwrap();
             assert_eq!(mode(&tmp), 0o400);
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_save_syncs_the_file_to_disk() {
+        let d = scratch("durable");
+        let f = d.join("daemon.json");
+        let before = kiri_image::jsonfile::syncs_here();
+        save_at(&f, &json!({INSECURE: ["registry.lan:5000"]})).unwrap();
+        assert_eq!(kiri_image::jsonfile::syncs_here() - before, 1);
+        assert!(!d.join("daemon.json.tmp").exists());
+        assert!(parse_all(&std::fs::read(&f).unwrap()).config.is_insecure("registry.lan:5000"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_failed_write_or_rename_leaves_no_temp_file() {
+        let d = scratch("failed-save");
+        let f = d.join("daemon.json");
+        let tmp = d.join("daemon.json.tmp");
+        let err = write_private_with(&tmp, b"{}", None, |_| Err(std::io::Error::other("sync failed"))).unwrap_err();
+        assert_eq!(err.to_string(), "sync failed");
+        assert!(!tmp.exists(), "failed file sync must remove the temp file");
+
+        // A rename failure after writing the temp file keeps the original file and removes the temp file.
+        save_at(&f, &json!({INSECURE: ["old.lan:5000"]})).unwrap();
+        let mut rename_called = false;
+        let err = save_at_with(&f, &json!({INSECURE: ["new.lan:5000"]}), |from, to| {
+            rename_called = true;
+            assert_eq!(from, tmp);
+            assert_eq!(to, f);
+            assert!(from.exists(), "temp file must exist when rename is called");
+            Err(std::io::Error::other("rename failed"))
+        })
+        .unwrap_err();
+        assert!(rename_called, "rename hook must be reached");
+        assert!(err.contains("rename failed"), "{err}");
+        assert!(!tmp.exists(), "failed rename must remove the temp file");
+        let kept = parse_all(&std::fs::read(&f).unwrap()).config;
+        assert!(kept.is_insecure("old.lan:5000"));
+        assert!(!kept.is_insecure("new.lan:5000"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -785,6 +884,35 @@ mod tests {
         save_at(&f, &json!({INSECURE: ["registry.lan:5000"]})).unwrap();
         let p = parse_all(&std::fs::read(&f).unwrap());
         assert_eq!(p.builder_keep_storage, Some(12 * (1 << 30)));
+        assert!(p.config.is_insecure("registry.lan:5000"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn network_collision_avoidance_is_parsed_and_preserved() {
+        let p = parse_all(b"{}");
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        assert!(p.network_collision_avoidance);
+
+        let p = parse_all(br#"{"network-collision-avoidance": false}"#);
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        assert!(!p.network_collision_avoidance);
+
+        let p = parse_all(br#"{"network-collision-avoidance": true}"#);
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        assert!(p.network_collision_avoidance);
+
+        let p = parse_all(br#"{"network-collision-avoidance": "no"}"#);
+        assert!(p.network_collision_avoidance);
+        assert_eq!(p.problems.len(), 1, "{:?}", p.problems);
+
+        // Unrelated saves keep network-collision-avoidance intact.
+        let d = scratch("collision-avoidance");
+        let f = d.join("daemon.json");
+        std::fs::write(&f, br#"{"network-collision-avoidance": false}"#).unwrap();
+        save_at(&f, &json!({INSECURE: ["registry.lan:5000"]})).unwrap();
+        let p = parse_all(&std::fs::read(&f).unwrap());
+        assert!(!p.network_collision_avoidance);
         assert!(p.config.is_insecure("registry.lan:5000"));
         let _ = std::fs::remove_dir_all(&d);
     }

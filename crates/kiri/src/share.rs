@@ -1628,7 +1628,7 @@ struct Lanes {
 /// One connection's queue of `Chunk` frames, written by its own thread.
 struct Lane {
     tx: mpsc::SyncSender<Vec<u8>>,
-    queued: AtomicUsize,
+    queued: Arc<AtomicUsize>,
 }
 
 /// Frames a lane's queue holds before a sender waits.
@@ -1652,10 +1652,41 @@ impl Lanes {
         (0..list.len()).map(|i| &list[(start + i) % list.len()]).min_by_key(|l| l.queued.load(Ordering::Relaxed)).cloned()
     }
 
+    /// Starts a writer thread for a lane and registers it unless `end()` has
+    /// already run. The writer thread holds only `queued` (never `Arc<Lane>`,
+    /// which owns `tx`), so `end()` drops the sole sender and lets every writer
+    /// thread and its captured socket exit immediately instead of leaking.
+    fn add(&self, write: impl Fn(&[u8]) -> io::Result<()> + Send + 'static, on_error: impl Fn() + Send + 'static) {
+        if self.over.load(Ordering::Acquire) {
+            return;
+        }
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(LANE_QUEUE);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let lane = Arc::new(Lane { tx, queued: queued.clone() });
+        let spawned = std::thread::Builder::new().name("share-lane-out".into()).spawn(move || {
+            while let Ok(f) = rx.recv() {
+                let r = write(&f);
+                queued.fetch_sub(f.len(), Ordering::Relaxed);
+                if r.is_err() {
+                    on_error();
+                    break;
+                }
+            }
+        });
+        if spawned.is_ok() {
+            let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
+            if !self.over.load(Ordering::Acquire) {
+                list.push(lane);
+            }
+        }
+    }
+
     fn end(&self) {
+        let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut socks = self.socks.lock().unwrap_or_else(PoisonError::into_inner);
         self.over.store(true, Ordering::Release);
-        self.list.lock().unwrap_or_else(PoisonError::into_inner).clear();
-        for s in self.socks.lock().unwrap_or_else(PoisonError::into_inner).drain(..) {
+        list.clear();
+        for s in socks.drain(..) {
             let _ = s.shutdown(Shutdown::Both);
         }
     }
@@ -2072,22 +2103,12 @@ impl Session {
 
     /// Starts a writer thread for a lane that writes with `write`, and adds it.
     fn add_lane(self: &Arc<Self>, write: impl Fn(&[u8]) -> io::Result<()> + Send + 'static) {
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(LANE_QUEUE);
-        let lane = Arc::new(Lane { tx, queued: AtomicUsize::new(0) });
-        let (sess, me) = (self.clone(), lane.clone());
-        let spawned = std::thread::Builder::new().name("share-lane-out".into()).spawn(move || {
-            while let Ok(f) = rx.recv() {
-                let r = write(&f);
-                me.queued.fetch_sub(f.len(), Ordering::Relaxed);
-                if r.is_err() {
-                    sess.lost_lane();
-                    break;
-                }
+        let sess = Arc::downgrade(self);
+        self.lanes.add(write, move || {
+            if let Some(s) = sess.upgrade() {
+                s.lost_lane();
             }
         });
-        if spawned.is_ok() && !self.lanes.over.load(Ordering::Acquire) {
-            self.lanes.list.lock().unwrap_or_else(PoisonError::into_inner).push(lane);
-        }
     }
 
     /// After a `Welcome` that allows lanes: the first connection becomes a
@@ -2109,10 +2130,13 @@ impl Session {
     fn run_lane(self: Arc<Self>, key: &str) {
         let Ok((sock, conn)) = dial(&self.srv, proto::ALPN) else { return };
         let (Ok(mut reader), Ok(keep)) = (sock.try_clone(), sock.try_clone()) else { return };
-        if self.lanes.over.load(Ordering::Acquire) {
-            return;
+        {
+            let mut socks = self.lanes.socks.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.lanes.over.load(Ordering::Acquire) {
+                return;
+            }
+            socks.push(keep);
         }
-        self.lanes.socks.lock().unwrap_or_else(PoisonError::into_inner).push(keep);
         let _ = reader.set_read_timeout(Some(IDLE));
         let conn = Arc::new((Mutex::new(conn), sock));
         let mut join = Vec::new();
@@ -4568,5 +4592,61 @@ mod tests {
         edge.send_msg(Msg::Close { stream: 3 });
         let (r3, _) = edge.read_stream_to_end(3);
         assert!(std::str::from_utf8(&r3).unwrap().starts_with("HTTP/1.1 200 OK"));
+    }
+
+    #[test]
+    fn share_lanes_end_drops_senders_exits_writer_threads_and_releases_resources() {
+        struct DropGuard(Arc<AtomicUsize>);
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let lanes = Lanes::default();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+
+        // 16 lanes (matching a live multi-lane share session): each closure owns a
+        // DropGuard just like a live lane owns its Arc<(Mutex<ClientConnection>, TcpStream)>.
+        for _ in 0..16 {
+            let guard = DropGuard(dropped.clone());
+            let w = writes.clone();
+            lanes.add(
+                move |_bytes| {
+                    let _keep = &guard;
+                    w.fetch_add(1, Ordering::AcqRel);
+                    Ok(())
+                },
+                || {},
+            );
+        }
+        for _ in 0..16 {
+            assert!(lanes.pick().unwrap().send(b"hello".to_vec()));
+        }
+
+        lanes.end();
+
+        // Every share-lane-out thread must exit promptly once Lanes::end() clears the
+        // list and drops the sole SyncSenders; previously `Arc<Lane>` inside the
+        // thread kept `tx` alive forever, leaking 16 threads + 16 sockets per reconnect
+        // until the GUI hit macOS's 256-fd limit (os error 24).
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while dropped.load(Ordering::Acquire) < 16 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(dropped.load(Ordering::Acquire), 16, "all 16 lane writers must exit and drop their resources");
+        assert!(writes.load(Ordering::Acquire) >= 1);
+
+        // Adding a lane after end() must also drop its closure immediately without spawning/leaking.
+        let late_guard = DropGuard(dropped.clone());
+        lanes.add(
+            move |_| {
+                let _keep = &late_guard;
+                Ok(())
+            },
+            || {},
+        );
+        assert_eq!(dropped.load(Ordering::Acquire), 17, "late add after end() must drop immediately");
     }
 }

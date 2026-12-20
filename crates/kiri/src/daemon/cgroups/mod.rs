@@ -203,7 +203,7 @@ impl ScopeGuard {
         let pinned_fd = crate::guest::pinned_agent_fd().ok();
         let init_bin = match &pinned_fd {
             Some(fd) => std::path::PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd())),
-            None => std::path::PathBuf::from("/usr/bin/kiri-init"),
+            None => crate::guest::agent_binary(),
         };
         let mut child = Command::new(&init_bin)
             .arg("--scope-helper")

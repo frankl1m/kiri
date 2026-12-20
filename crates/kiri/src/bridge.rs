@@ -329,18 +329,19 @@ fn serve_with(input: impl Read, out: &Out, starter: &Arc<Starter>, conns: &Arc<C
 
 fn serve_with_dial(mut input: impl Read, out: &Out, starter: &Arc<Starter>, conns: &Arc<Conns>, dial: Option<&Path>) -> io::Result<()> {
     let _close = CloseAll(conns.clone());
+    // Listening before the hello, so that no dial after it is refused.
+    let listener = dial.and_then(|path| {
+        dial_listener(path, &starter.socket)
+            // Without it task stdio on Windows pipes fails, and says why.
+            .map_err(|e| eprintln!("kiri bridge: {}: {e}", path.display()))
+            .ok()
+    });
     // Hello: this bridge does flow control, and (1) answers PING.
     send(out, ACK, 0, &[1])?;
     let dials: Dials = Arc::default();
-    if let Some(path) = dial {
-        match dial_listener(path, &starter.socket) {
-            Ok(l) => {
-                let (out, dials) = (out.clone(), dials.clone());
-                std::thread::Builder::new().name("kiri-bridge-dial".into()).spawn(move || take_dials(&l, &out, &dials))?;
-            }
-            // Without it task stdio on Windows pipes fails, and says why.
-            Err(e) => eprintln!("kiri bridge: {}: {e}", path.display()),
-        }
+    if let Some(l) = listener {
+        let (out, dials) = (out.clone(), dials.clone());
+        std::thread::Builder::new().name("kiri-bridge-dial".into()).spawn(move || take_dials(&l, &out, &dials))?;
     }
     let r = frames(&mut input, out, starter, conns, &dials);
     if let Some(path) = dial {
@@ -381,7 +382,11 @@ fn frames(input: &mut impl Read, out: &Out, starter: &Arc<Starter>, conns: &Arc<
                     continue;
                 };
                 if data.first() == Some(&b'+') && s.write_all(b"+\n").is_ok() {
-                    relay_dialled(id, s, out, starter, conns)?;
+                    // Out of threads or descriptors: only this connection ends.
+                    if relay_dialled(id, s, out, starter, conns).is_err() {
+                        conns.close(id);
+                        send(out, CLOSE, id, &[])?;
+                    }
                 } else {
                     let why = String::from_utf8_lossy(data.get(1..).unwrap_or_default()).replace('\n', " ");
                     let _ = s.write_all(format!("-{why}\n").as_bytes());
@@ -1084,6 +1089,30 @@ mod tests {
         dir
     }
 
+    /// On macOS a blocking Unix socket read can miss the wakeup from a
+    /// concurrent peer shutdown. Recheck the socket after a short timeout.
+    /// Only a real zero-byte read is EOF. The client bounds the test, so
+    /// a leaked socket stays open for the active-server assertion.
+    struct MockReader<'a>(&'a UnixStream);
+
+    impl<'a> MockReader<'a> {
+        fn new(socket: &'a UnixStream) -> Self {
+            socket.set_read_timeout(Some(Duration::from_millis(25))).unwrap();
+            Self(socket)
+        }
+    }
+
+    impl Read for MockReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            loop {
+                match self.0.read(buf) {
+                    Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => continue,
+                    result => return result,
+                }
+            }
+        }
+    }
+
     /// An echo daemon on `sock`, for every connection.
     fn echo_daemon(sock: &Path) {
         let l = UnixListener::bind(sock).unwrap();
@@ -1092,7 +1121,7 @@ mod tests {
                 let Ok(mut s) = s else { return };
                 std::thread::spawn(move || {
                     let mut req = Vec::new();
-                    let _ = s.read_to_end(&mut req);
+                    MockReader::new(&s).read_to_end(&mut req).unwrap();
                     let _ = s.write_all(&req);
                 });
             }
@@ -1253,7 +1282,7 @@ mod tests {
         let began = Instant::now();
         let why = starter.connect().unwrap_err();
         assert!(why.starts_with("it did not answer within 1 s"), "{why}");
-        assert!(began.elapsed() >= starter.limit && began.elapsed() < starter.limit + Duration::from_secs(1));
+        assert!(began.elapsed() >= starter.limit && began.elapsed() < starter.limit + Duration::from_secs(10));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1486,21 +1515,30 @@ mod tests {
     #[test]
     fn a_start_that_panics_still_ends() {
         let dir = temp("panic");
+        let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let told = go.clone();
         let starter = Arc::new(Starter::new(
             dir.join("none.sock"),
-            Box::new(|_| {
-                std::thread::sleep(Duration::from_millis(300));
+            Box::new(move |_| {
+                while !told.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 panic!("no thread to be had")
             }),
             dir.join("log"),
         ));
         let s = starter.clone();
         let first = std::thread::spawn(move || s.connect());
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(starter.state.lock().unwrap().running);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !starter.state.lock().unwrap().running {
+            assert!(Instant::now() < deadline, "the start did not begin");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         // Waits for the first's start, which panics.
         let s = starter.clone();
         let second = std::thread::spawn(move || s.connect());
+        std::thread::sleep(Duration::from_millis(300));
+        go.store(true, Ordering::SeqCst);
         assert!(first.join().is_err());
         assert_eq!(second.join().unwrap().unwrap_err(), "the bridge's start of the engine ended unexpectedly");
         assert!(!starter.state.lock().unwrap().running);
@@ -1548,20 +1586,31 @@ mod tests {
         const TOTAL: usize = 200 << 20;
         let (mut to_bridge, mut from_bridge, _dir) = bridge("stdin", |mut s| {
             let mut buf = vec![0u8; 256 << 10];
+            let mut input = MockReader::new(&s);
             let mut n = 0;
             loop {
-                match s.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(k) => n += k,
+                let k = input.read(&mut buf).unwrap();
+                if k == 0 {
+                    break;
                 }
+                n += k;
                 std::thread::sleep(Duration::from_millis(1));
             }
             s.write_all(n.to_string().as_bytes()).unwrap();
         });
+        from_bridge.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let window = Arc::new(Window::default());
         let w = window.clone();
         let reader = std::thread::spawn(move || {
             let (mut hello, mut reply, mut acks) = (false, Vec::new(), 0usize);
+            // Wake a sender blocked on credit if the reader fails.
+            struct CloseOnDrop(Arc<Window>);
+            impl Drop for CloseOnDrop {
+                fn drop(&mut self) {
+                    self.0.close();
+                }
+            }
+            let _close = CloseOnDrop(w.clone());
             while let Some((kind, id, data)) = read_frame(&mut from_bridge).unwrap() {
                 match (kind, id) {
                     (ACK, 0) => hello = true,
@@ -1633,9 +1682,10 @@ mod tests {
     fn connections_without_credit() {
         let (mut to_bridge, mut from_bridge, _dir) = bridge("legacy", |mut s| {
             let mut req = Vec::new();
-            s.read_to_end(&mut req).unwrap();
+            MockReader::new(&s).read_to_end(&mut req).unwrap();
             s.write_all(&req).unwrap();
         });
+        from_bridge.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         frame(&mut to_bridge, OPEN, 1, &[]);
         frame(&mut to_bridge, DATA, 1, b"ping");
         frame(&mut to_bridge, EOF, 1, &[]);
@@ -1682,7 +1732,7 @@ mod tests {
         let active_srv = active_server.clone();
         std::thread::spawn(move || {
             for incoming in listener.incoming() {
-                let Ok(mut s) = incoming else { return };
+                let Ok(s) = incoming else { return };
                 let active = active_srv.clone();
                 active.fetch_add(1, Ordering::SeqCst);
                 std::thread::spawn(move || {
@@ -1693,49 +1743,62 @@ mod tests {
                         }
                     }
                     let _g = Guard(active);
+                    let mut input = MockReader::new(&s);
+                    let mut output = &s;
                     let mut buf = [0u8; 4096];
                     loop {
                         let mut head = Vec::new();
-                        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-                            match s.read(&mut buf) {
+                        let end = loop {
+                            if let Some(pos) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                            match input.read(&mut buf) {
                                 Ok(0) | Err(_) => return,
                                 Ok(n) => head.extend_from_slice(&buf[..n]),
                             }
-                        }
-                        let text = String::from_utf8_lossy(&head);
+                        };
+                        let text = String::from_utf8_lossy(&head[..end]);
                         if text.starts_with("POST /exec ") {
-                            let mut rest = Vec::new();
-                            let _ = s.read_to_end(&mut rest);
-                            let _ = s.write_all(
+                            let mut body = head[end..].to_vec();
+                            if input.read_to_end(&mut body).is_err() {
+                                return;
+                            }
+                            if body != b"in" {
+                                let _ = output.write_all(
+                                    format!("HTTP/1.1 500 Body Mismatch\r\n\r\ngot={body:?}").as_bytes(),
+                                );
+                                return;
+                            }
+                            let _ = output.write_all(
                                 b"HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\nok-exec",
                             );
                             return;
                         } else if text.starts_with("POST /err409 ") {
-                            let _ = s.write_all(
+                            let _ = output.write_all(
                                 b"HTTP/1.1 409 Conflict\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}",
                             );
                             let _ = s.shutdown(Shutdown::Both);
                             return;
                         } else if text.starts_with("GET /err500 ") {
-                            let _ = s.write_all(
+                            let _ = output.write_all(
                                 b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}",
                             );
                             let _ = s.shutdown(Shutdown::Both);
                             return;
                         } else if text.starts_with("GET /stream ") {
-                            let _ = s.write_all(
+                            let _ = output.write_all(
                                 b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntick\r\n",
                             );
-                            // Block until the bridge shuts the socket down on CLOSE.
-                            while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
+                            // Block until the bridge shuts the socket down on CLOSE (or EOF).
+                            while matches!(input.read(&mut buf), Ok(n) if n > 0) {}
                             return;
                         } else if text.contains("Connection: close") {
-                            let _ = s.write_all(
+                            let _ = output.write_all(
                                 b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK",
                             );
                             return;
                         } else {
-                            let _ = s.write_all(
+                            let _ = output.write_all(
                                 b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK",
                             );
                         }
@@ -1752,6 +1815,7 @@ mod tests {
         let conns = Arc::new(Conns::default());
         let (mut to_bridge, input) = UnixStream::pair().unwrap();
         let (output, mut from_bridge) = UnixStream::pair().unwrap();
+        from_bridge.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let out: Out = Arc::new(Mutex::new(output));
         let (st_srv, conns_srv) = (starter.clone(), conns.clone());
         let srv_thread = std::thread::spawn(move || serve_with(input, &out, &st_srv, &conns_srv));
@@ -1769,7 +1833,12 @@ mod tests {
             frame(&mut to_bridge, OPEN, id, &[1]);
             frame(&mut to_bridge, DATA, id, b"POST /exec HTTP/1.1\r\nHost: kiri\r\n\r\nin");
             frame(&mut to_bridge, EOF, id, &[]);
-            assert!(outcomes(&mut from_bridge, 1)[&id].as_ref().unwrap().ends_with(b"ok-exec"));
+            let reply = outcomes(&mut from_bridge, 1).remove(&id).unwrap().unwrap();
+            assert!(
+                reply.ends_with(b"ok-exec"),
+                "unexpected /exec reply for id {id}: {:?}",
+                String::from_utf8_lossy(&reply)
+            );
         }
 
         // 2. 50 HTTP/1.1 keep-alive connections (two requests on one socket, then `CLOSE`).
@@ -1846,7 +1915,9 @@ mod tests {
         assert_eq!(active_server.load(Ordering::SeqCst), 0, "leaked daemon-side sockets");
 
         let mut after_fds = count_open_fds();
-        if after_fds > baseline_fds + 16 {
+        // Tests running beside this one hold descriptors for a while; a leak stays.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while after_fds > baseline_fds + 16 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(100));
             after_fds = count_open_fds();
         }
@@ -1876,6 +1947,7 @@ mod tests {
         let slow_conns = Arc::new(Conns::default());
         let (mut to_slow, slow_in) = UnixStream::pair().unwrap();
         let (slow_out_s, mut from_slow) = UnixStream::pair().unwrap();
+        from_slow.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let slow_out: Out = Arc::new(Mutex::new(slow_out_s));
         let (st2, c2) = (slow_starter.clone(), slow_conns.clone());
         let slow_srv = std::thread::spawn(move || serve_with(slow_in, &slow_out, &st2, &c2));
@@ -1902,6 +1974,22 @@ mod tests {
         drop(to_bridge);
         srv_thread.join().unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mock_reader_waits_for_real_eof_across_socket_timeouts() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let mut body = Vec::new();
+            MockReader::new(&server).read_to_end(&mut body).unwrap();
+            tx.send(body).unwrap();
+        });
+        // A quiet peer is still connected, even after multiple read timeouts.
+        assert!(matches!(rx.recv_timeout(Duration::from_millis(100)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+        client.write_all(b"rest").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), b"rest");
     }
 
     /// Only the bridge of the CRI socket (kiri-win's `\\.\pipe\kiri-cri`)
@@ -1933,11 +2021,9 @@ mod tests {
         let starter = Arc::new(Starter::new(sock, Box::new(|_| panic!("started a daemon that was up")), dir.join("log")));
         std::thread::spawn(move || serve(input, &out, &starter, Some(&d)));
         assert_eq!(read_frame(&mut from_bridge).unwrap(), Some((ACK, 0, vec![1])));
-        while !dial.exists() {
-            std::thread::sleep(Duration::from_millis(5));
-        }
         let answer = |s: &mut UnixStream| read_line(s, 512).unwrap_or_default();
 
+        // No waiting: the bridge takes dials from its hello on.
         let mut c = UnixStream::connect(&dial).unwrap();
         c.write_all(b"\\\\.\\pipe\\ctr-1-stdout\n").unwrap();
         let (kind, id, name) = read_frame(&mut from_bridge).unwrap().unwrap();

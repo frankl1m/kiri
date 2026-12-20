@@ -1,16 +1,60 @@
-// Log text: small unless you choose a size in Settings → Appearance.
+// Interface font size, log font size, and zoom dropdowns in Settings -> Appearance.
 kiri.on({ type: "status", version: "0.1.4", dev: true, app: "Kiri Dev", ours: "kiri-dev", context: "kiri-dev" });
 const R = [];
 const t = (name, fn) => { try { fn(); R.push("PASS " + name); } catch (e) { R.push("FAIL " + name + ": " + e.message); } };
 const eq = (a, b, m) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(m + ": got " + JSON.stringify(a) + " want " + JSON.stringify(b)); };
 const probe = (cls) => { const el = document.createElement("div"); el.className = cls; document.body.append(el); const px = getComputedStyle(el).fontSize; el.remove(); return px; };
 t("logs are small by default", () => eq([probe("console"), probe("dg-log")], ["11px", "11px"], "sizes"));
-t("a size you choose applies to every log, and is saved", () => {
-  prefs.tab = "appearance"; show("settings");
-  sent.length = 0; document.querySelector('[data-logsize="15"]').click();
+t("log font size dropdown applies to every log and saves", () => {
+  prefs.tab = "appearance"; show("settings"); ssScan();
+  sent.length = 0;
+  const sel = document.querySelector("#pref-logsize");
+  eq(sel.tagName, "SELECT", "select element");
+  const btn = sel.ssb;
+  eq(btn.classList.contains("ss-num"), true, "compact number button");
+  btn.click();
+  const pop = document.querySelector(".sspop.ss-num");
+  eq(!!pop, true, "number popover opened");
+  eq(!!pop.querySelector(".lfind"), false, "short numeric list has no search");
+  eq(pop.querySelector(".ssrow.has-def bdi")?.textContent, "11px", "11px marked default");
+  const pick15 = [...pop.querySelectorAll(".ssrow")].find((r) => r.querySelector("bdi")?.textContent === "15px");
+  pick15.click();
+  ssScan();
   eq([probe("console"), probe("dg-log")], ["15px", "15px"], "sizes");
   eq(sent.filter((x) => x.type === "setpref").map((x) => [x.name, x.value]), [["logSize", 15]], "saved");
-  eq(document.querySelector('[data-logsize="15"]').getAttribute("aria-pressed"), "true", "shown as chosen");
+  eq(document.querySelector("#pref-logsize").value, "15", "select value");
+  eq(document.querySelector("#pref-logsize").ssb.querySelector(".ssv").textContent, "15px", "button label");
+});
+t("interface font size dropdown scales text in px and saves", () => {
+  prefs.tab = "appearance"; show("settings"); ssScan();
+  sent.length = 0;
+  const btn = document.querySelector("#pref-fontsize").ssb;
+  btn.click();
+  const pop = document.querySelector(".sspop.ss-num");
+  eq(pop.querySelector(".ssrow.has-def bdi")?.textContent, "12px", "12px marked default");
+  const pick14 = [...pop.querySelectorAll(".ssrow")].find((r) => r.querySelector("bdi")?.textContent === "14px");
+  pick14.click();
+  ssScan();
+  eq(getComputedStyle(document.body).fontSize, "14px", "body font size");
+  eq(sent.filter((x) => x.type === "setpref").map((x) => [x.name, x.value]), [["fontSize", 14]], "saved");
+  eq(document.querySelector("#pref-fontsize").ssb.querySelector(".ssv").textContent, "14px", "button label");
+  document.querySelector("#pref-fontsize").value = "12";
+  document.querySelector("#pref-fontsize").dispatchEvent(new Event("change", { bubbles: true }));
+  eq(getComputedStyle(document.body).fontSize, "12px", "restored body font size");
+});
+t("zoom dropdown scales the window in 5% steps and saves", () => {
+  prefs.tab = "appearance"; show("settings"); ssScan();
+  sent.length = 0;
+  const btn = document.querySelector("#pref-scale").ssb;
+  btn.click();
+  const pop = document.querySelector(".sspop.ss-num");
+  eq(pop.querySelector(".ssrow.has-def bdi")?.textContent, "100%", "100% marked default");
+  const pick105 = [...pop.querySelectorAll(".ssrow")].find((r) => r.querySelector("bdi")?.textContent === "105%");
+  pick105.click();
+  ssScan();
+  eq(document.body.style.zoom, "1.05", "zoom");
+  eq(sent.filter((x) => x.type === "setpref").map((x) => [x.name, x.value]), [["scale", 1.05]], "saved");
+  eq(document.querySelector("#pref-scale").ssb.querySelector(".ssv").textContent, "105%", "button label");
 });
 t("the terminal keeps its own size", () => eq(probe("term") && (() => { const w = document.createElement("div"); w.className = "term"; w.innerHTML = '<div class="console"></div>'; document.body.append(w); const px = getComputedStyle(w.firstChild).fontSize; w.remove(); return px; })(), "12px", "terminal"));
 report(R);

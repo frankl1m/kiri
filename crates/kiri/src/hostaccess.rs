@@ -158,10 +158,179 @@ pub fn run(args: &[String]) -> io::Result<u8> {
             must_output(tool_cmd(&groupadd).args(["--system", group]), "groupadd")
         },
         |member, group| add_member_with(member, group, find_tool("usermod").as_deref(), find_tool("gpasswd").as_deref()),
-        || engine(restart),
+        || install_from_appimage().and_then(|()| engine(restart)),
         |group| crate::daemon::access::grant(Path::new(SOCKET), group),
         |line| println!("{line}"),
     )
+}
+
+/// Returns `APPDIR` only when `current_exe` itself resides under it (so child
+/// processes inherited from another AppImage are not misdetected).
+pub fn appdir() -> Option<PathBuf> {
+    appdir_from(std::env::var_os("APPDIR").as_deref(), std::env::current_exe().ok().as_deref())
+}
+
+fn appdir_from(raw_appdir: Option<&std::ffi::OsStr>, current_exe: Option<&Path>) -> Option<PathBuf> {
+    let raw = raw_appdir?;
+    if raw.is_empty() {
+        return None;
+    }
+    let raw_path = PathBuf::from(raw);
+    if !raw_path.is_absolute() {
+        return None;
+    }
+    let dir = std::fs::canonicalize(&raw_path).unwrap_or(raw_path);
+    if dir.parent().is_none() {
+        return None;
+    }
+    let exe_raw = current_exe?;
+    let exe = std::fs::canonicalize(exe_raw).unwrap_or_else(|_| exe_raw.to_path_buf());
+    (exe != dir && exe.starts_with(&dir)).then_some(dir)
+}
+
+fn install_from_appimage() -> io::Result<()> {
+    let Some(appdir) = appdir() else { return Ok(()) };
+    if !install_from_appimage_at(&appdir, Path::new("/"))? {
+        return Ok(());
+    }
+    println!("Kiri's engine is installed in /usr/local/bin");
+    let systemctl = find_tool("systemctl").ok_or_else(|| io::Error::other("systemctl not found in system directories"))?;
+    must(tool_cmd(&systemctl).arg("daemon-reload"), "systemctl daemon-reload")
+}
+
+fn write_atomic(dst: &Path, mode: u32, write: impl FnOnce(&mut std::fs::File) -> io::Result<()>) -> io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("kiri");
+    let part = dst.with_file_name(format!(".{file_name}.part.{}", std::process::id()));
+    let _ = std::fs::remove_file(&part);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&part)?;
+    let res = write(&mut f)
+        .and_then(|()| f.set_permissions(std::fs::Permissions::from_mode(mode)))
+        .and_then(|()| std::fs::rename(&part, dst));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    res.map_err(|e| io::Error::other(format!("{}: {e}", dst.display())))
+}
+
+fn install_file(src: &Path, dst: &Path, mode: u32) -> io::Result<()> {
+    write_atomic(dst, mode, |out| {
+        let mut input = std::fs::File::open(src)?;
+        io::copy(&mut input, out).map(drop)
+    })
+}
+
+fn install_bytes(bytes: &[u8], dst: &Path, mode: u32) -> io::Result<()> {
+    use std::io::Write;
+    write_atomic(dst, mode, |out| out.write_all(bytes))
+}
+
+fn ensure_symlink(link: &Path, target: &Path, managed_prefix: Option<&Path>) -> io::Result<()> {
+    if let Some(parent) = link.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::symlink_metadata(link) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Ok(meta) => {
+            if !meta.file_type().is_symlink() {
+                return Ok(());
+            }
+            let Ok(existing) = std::fs::read_link(link) else {
+                return Ok(());
+            };
+            let matches_prefix = managed_prefix.is_some_and(|p| existing == target || existing.starts_with(p));
+            if !matches_prefix {
+                return Ok(());
+            }
+            if existing == target {
+                return Ok(());
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    let file_name = link.file_name().and_then(|n| n.to_str()).unwrap_or("kiri");
+    let part = link.with_file_name(format!(".{file_name}.part.{}", std::process::id()));
+    let _ = std::fs::remove_file(&part);
+    std::os::unix::fs::symlink(target, &part)?;
+    let res = std::fs::rename(&part, link);
+    if res.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    res.map_err(|e| io::Error::other(format!("{}: {e}", link.display())))
+}
+
+/// Copies the AppImage's engine, bundled CLI/plugins, systemd unit, and
+/// NetworkManager configuration under `root`, unless a distro package already
+/// owns `kiri.service`. Returns `Ok(true)` when installed or updated.
+fn install_from_appimage_at(appdir: &Path, root: &Path) -> io::Result<bool> {
+    if ["lib/systemd/system/kiri.service", "usr/lib/systemd/system/kiri.service"]
+        .iter()
+        .any(|p| root.join(p).exists())
+    {
+        return Ok(false);
+    }
+    let bin = root.join("usr/local/bin");
+    for name in ["kiri", "kiri-init"] {
+        install_file(&appdir.join("usr/bin").join(name), &bin.join(name), 0o755)?;
+    }
+    let forge_src = appdir.join("usr/bin/kiri-forge");
+    if std::fs::symlink_metadata(&forge_src).is_ok_and(|m| m.file_type().is_file()) {
+        install_file(&forge_src, &bin.join("kiri-forge"), 0o755)?;
+    } else {
+        ensure_symlink(&bin.join("kiri-forge"), Path::new("kiri"), Some(Path::new("kiri")))?;
+    }
+    ensure_symlink(&bin.join("kfg"), Path::new("kiri-forge"), Some(Path::new("kiri-forge")))?;
+
+    let docker_src = appdir.join("usr/libexec/kiri/bin/docker");
+    if docker_src.is_file() {
+        let cli_root = root.join("usr/local/lib/kiri/cli");
+        install_file(&docker_src, &cli_root.join("bin/docker"), 0o755)?;
+        let wrapper = include_str!("../../../packaging/linux/docker-wrapper")
+            .replace("/usr/libexec/kiri/bin/docker", "/usr/local/lib/kiri/cli/bin/docker");
+        install_bytes(wrapper.as_bytes(), &cli_root.join("docker"), 0o755)?;
+
+        for plugin in ["docker-compose", "docker-buildx"] {
+            let psrc = appdir.join("usr/libexec/kiri/cli-plugins").join(plugin);
+            if !psrc.is_file() {
+                continue;
+            }
+            install_file(&psrc, &cli_root.join("cli-plugins").join(plugin), 0o755)?;
+            let distro_has = ["usr/lib/docker/cli-plugins", "usr/libexec/docker/cli-plugins"]
+                .iter()
+                .any(|d| std::fs::symlink_metadata(root.join(d).join(plugin)).is_ok());
+            if !distro_has {
+                let target = format!("/usr/local/lib/kiri/cli/cli-plugins/{plugin}");
+                ensure_symlink(
+                    &root.join("usr/local/lib/docker/cli-plugins").join(plugin),
+                    Path::new(&target),
+                    Some(Path::new("/usr/local/lib/kiri/cli/")),
+                )?;
+            }
+        }
+        if std::fs::symlink_metadata(root.join("usr/bin/docker")).is_err() {
+            ensure_symlink(
+                &bin.join("docker"),
+                Path::new("/usr/local/lib/kiri/cli/docker"),
+                Some(Path::new("/usr/local/lib/kiri/cli/")),
+            )?;
+        }
+    }
+
+    let unit = include_str!("../../../packaging/linux/kiri.service").replace("/usr/bin/kiri", "/usr/local/bin/kiri");
+    install_bytes(unit.as_bytes(), &root.join("etc/systemd/system/kiri.service"), 0o644)?;
+
+    if root.join("etc/NetworkManager").is_dir() && !root.join("usr/lib/NetworkManager/conf.d/kiri.conf").exists() {
+        install_bytes(
+            include_bytes!("../../../packaging/linux/kiri-nm.conf"),
+            &root.join("etc/NetworkManager/conf.d/kiri.conf"),
+            0o644,
+        )?;
+    }
+    Ok(true)
 }
 
 /// The engine running and answering on its socket; with `restart`, a
@@ -357,5 +526,89 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("KCanon349") && !err.contains("kcanon349@corp.example"), "got: {err}");
+    }
+
+    #[test]
+    fn appdir_requires_executable_inside_appdir() {
+        use std::ffi::OsStr;
+
+        let dir = make_temp_dir("appdir");
+        let appdir = dir.join("mount");
+        let other = dir.join("other");
+        std::fs::create_dir_all(appdir.join("usr/bin")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let exe_in = write_script(&appdir.join("usr/bin"), "kiri", "#!/bin/sh\n");
+        let exe_out = write_script(&other, "kiri", "#!/bin/sh\n");
+
+        assert_eq!(appdir_from(Some(appdir.as_os_str()), Some(&exe_in)), Some(std::fs::canonicalize(&appdir).unwrap()));
+        assert_eq!(appdir_from(Some(appdir.as_os_str()), Some(&exe_out)), None);
+        assert_eq!(appdir_from(Some(OsStr::new("")), Some(&exe_in)), None);
+        assert_eq!(appdir_from(Some(OsStr::new("/")), Some(&exe_in)), None);
+        assert_eq!(appdir_from(Some(OsStr::new("relative/appdir")), Some(&exe_in)), None);
+        assert_eq!(appdir_from(Some(exe_in.as_os_str()), Some(&exe_in)), None);
+        assert_eq!(appdir_from(None, Some(&exe_in)), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_from_appimage_installs_engine_cli_and_skips_distro_package() {
+        let dir = make_temp_dir("install");
+        let appdir = dir.join("appdir");
+        let root = dir.join("root");
+        std::fs::create_dir_all(appdir.join("usr/bin")).unwrap();
+        std::fs::create_dir_all(appdir.join("usr/libexec/kiri/bin")).unwrap();
+        std::fs::create_dir_all(appdir.join("usr/libexec/kiri/cli-plugins")).unwrap();
+        std::fs::create_dir_all(root.join("etc/NetworkManager")).unwrap();
+
+        std::fs::write(appdir.join("usr/bin/kiri"), b"kiri-bin").unwrap();
+        std::fs::write(appdir.join("usr/bin/kiri-init"), b"init-bin").unwrap();
+        std::fs::write(appdir.join("usr/bin/kiri-forge"), b"forge-bin").unwrap();
+        std::fs::write(appdir.join("usr/libexec/kiri/bin/docker"), b"docker-bin").unwrap();
+        std::fs::write(appdir.join("usr/libexec/kiri/cli-plugins/docker-compose"), b"compose-bin").unwrap();
+        std::fs::write(appdir.join("usr/libexec/kiri/cli-plugins/docker-buildx"), b"buildx-bin").unwrap();
+
+        assert!(install_from_appimage_at(&appdir, &root).unwrap());
+        assert_eq!(std::fs::read(root.join("usr/local/bin/kiri")).unwrap(), b"kiri-bin");
+        assert_eq!(std::fs::read(root.join("usr/local/bin/kiri-init")).unwrap(), b"init-bin");
+        assert_eq!(std::fs::read(root.join("usr/local/bin/kiri-forge")).unwrap(), b"forge-bin");
+        assert_eq!(std::fs::read_link(root.join("usr/local/bin/kfg")).unwrap(), PathBuf::from("kiri-forge"));
+        assert_eq!(std::fs::read(root.join("usr/local/lib/kiri/cli/bin/docker")).unwrap(), b"docker-bin");
+        let wrapper = std::fs::read_to_string(root.join("usr/local/lib/kiri/cli/docker")).unwrap();
+        assert!(wrapper.contains("exec /usr/local/lib/kiri/cli/bin/docker"), "{wrapper}");
+        assert_eq!(
+            std::fs::read_link(root.join("usr/local/bin/docker")).unwrap(),
+            PathBuf::from("/usr/local/lib/kiri/cli/docker")
+        );
+        assert_eq!(
+            std::fs::read_link(root.join("usr/local/lib/docker/cli-plugins/docker-compose")).unwrap(),
+            PathBuf::from("/usr/local/lib/kiri/cli/cli-plugins/docker-compose")
+        );
+        assert_eq!(
+            std::fs::read_link(root.join("usr/local/lib/docker/cli-plugins/docker-buildx")).unwrap(),
+            PathBuf::from("/usr/local/lib/kiri/cli/cli-plugins/docker-buildx")
+        );
+        let unit = std::fs::read_to_string(root.join("etc/systemd/system/kiri.service")).unwrap();
+        assert!(unit.contains("ExecStart=/usr/local/bin/kiri daemon"), "{unit}");
+        assert!(root.join("etc/NetworkManager/conf.d/kiri.conf").is_file());
+
+        // Never shadow an existing system docker or plugin, and skip when a distro package owns kiri.service.
+        let root_pkg = dir.join("root-pkg");
+        std::fs::create_dir_all(root_pkg.join("usr/lib/systemd/system")).unwrap();
+        std::fs::write(root_pkg.join("usr/lib/systemd/system/kiri.service"), b"pkg-unit").unwrap();
+        assert!(!install_from_appimage_at(&appdir, &root_pkg).unwrap());
+        assert!(!root_pkg.join("usr/local/bin/kiri").exists());
+
+        let root_docker = dir.join("root-docker");
+        std::fs::create_dir_all(root_docker.join("usr/bin")).unwrap();
+        std::fs::create_dir_all(root_docker.join("usr/libexec/docker/cli-plugins")).unwrap();
+        std::fs::write(root_docker.join("usr/bin/docker"), b"real-docker").unwrap();
+        std::fs::write(root_docker.join("usr/libexec/docker/cli-plugins/docker-compose"), b"real-compose").unwrap();
+        assert!(install_from_appimage_at(&appdir, &root_docker).unwrap());
+        assert!(!root_docker.join("usr/local/bin/docker").exists());
+        assert!(!root_docker.join("usr/local/lib/docker/cli-plugins/docker-compose").exists());
+        assert!(root_docker.join("usr/local/lib/docker/cli-plugins/docker-buildx").is_symlink());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -46,6 +46,9 @@ fn unix_addr(path: &std::path::Path) -> io::Result<(libc::sockaddr_un, libc::soc
     Ok((a, std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t))
 }
 
+/// As many as the host relays at once: a connection past it is reset.
+const BACKLOG: libc::c_int = 1024;
+
 /// A non-blocking listener for `port`.
 pub fn listen(port: u32) -> io::Result<OwnedFd> {
     // SAFETY: plain socket setup; the fd is owned immediately.
@@ -57,7 +60,7 @@ pub fn listen(port: u32) -> io::Result<OwnedFd> {
             let sock = OwnedFd::from_raw_fd(fd as RawFd);
             let (a, len) = unix_addr(&path)?;
             sys::check(libc::bind(sock.as_raw_fd(), (&a as *const libc::sockaddr_un).cast(), len) as _, "bind")?;
-            sys::check(libc::listen(sock.as_raw_fd(), 128) as _, "listen")?;
+            sys::check(libc::listen(sock.as_raw_fd(), BACKLOG) as _, "listen")?;
             return Ok(sock);
         }
         let fd = sys::check(libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) as _, "vsock socket")?;
@@ -67,8 +70,50 @@ pub fn listen(port: u32) -> io::Result<OwnedFd> {
         addr.svm_cid = libc::VMADDR_CID_ANY;
         addr.svm_port = port;
         sys::check(libc::bind(sock.as_raw_fd(), (&addr as *const libc::sockaddr_vm).cast(), std::mem::size_of::<libc::sockaddr_vm>() as u32) as _, "vsock bind")?;
-        sys::check(libc::listen(sock.as_raw_fd(), 128) as _, "vsock listen")?;
+        sys::check(libc::listen(sock.as_raw_fd(), BACKLOG) as _, "vsock listen")?;
         Ok(sock)
+    }
+}
+
+/// A non-blocking connection to the host's `port`. Returns `(sock, connecting)`,
+/// where `connecting == true` means `connect(2)` returned `EINPROGRESS` and the
+/// caller must wait for `POLLOUT` + `SO_ERROR == 0` before writing.
+pub fn dial_nonblock(port: u32) -> io::Result<(OwnedFd, bool)> {
+    // SAFETY: plain socket setup and non-blocking connect; fd is owned immediately.
+    unsafe {
+        if let Some(dir) = host_dir() {
+            let fd = sys::check(
+                libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) as _,
+                "unix socket",
+            )?;
+            let sock = OwnedFd::from_raw_fd(fd as RawFd);
+            let (a, len) = unix_addr(&dir.join(format!("h{port}.sock")))?;
+            if libc::connect(sock.as_raw_fd(), (&a as *const libc::sockaddr_un).cast(), len) == 0 {
+                return Ok((sock, false));
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINPROGRESS) {
+                return Ok((sock, true));
+            }
+            return Err(err);
+        }
+        let fd = sys::check(
+            libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) as _,
+            "vsock socket",
+        )?;
+        let sock = OwnedFd::from_raw_fd(fd as RawFd);
+        let mut addr: libc::sockaddr_vm = std::mem::zeroed();
+        addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+        addr.svm_cid = VMADDR_CID_HOST;
+        addr.svm_port = port;
+        if libc::connect(sock.as_raw_fd(), (&addr as *const libc::sockaddr_vm).cast(), std::mem::size_of::<libc::sockaddr_vm>() as u32) == 0 {
+            return Ok((sock, false));
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINPROGRESS) {
+            return Ok((sock, true));
+        }
+        Err(err)
     }
 }
 

@@ -65,7 +65,9 @@ pub mod setup {
     fn wrapper_active() -> bool {
         let Some(docker) = crate::client::docker_cli() else { return false };
         let Ok(real) = std::fs::canonicalize(docker) else { return false };
-        if real != std::path::Path::new("/usr/libexec/kiri/docker") {
+        if real != std::path::Path::new("/usr/libexec/kiri/docker")
+            && real != std::path::Path::new("/usr/local/lib/kiri/cli/docker")
+        {
             return false;
         }
         wrapper_uses_default_config(crate::dockerctx::docker_dir().as_deref())
@@ -110,6 +112,12 @@ pub mod setup {
 
     pub fn set_start_at_login(on: bool) -> io::Result<()> {
         let dir = config_dir().ok_or_else(|| io::Error::other("HOME is not set"))?;
+        if let Some(appimage) = std::env::var_os("APPIMAGE")
+            .filter(|v| !v.is_empty() && crate::hostaccess::appdir().is_some())
+        {
+            let exec = crate::ui::format_desktop_exec(std::path::Path::new(&appimage));
+            return crate::ui::set_linux_autostart_exec(&dir, on, &exec);
+        }
         crate::ui::set_linux_autostart_at(&dir, on)
     }
 
@@ -122,6 +130,11 @@ pub mod update {
     use std::sync::atomic::AtomicBool;
 
     const BY_APT: &str = "on Linux, Kiri updates with your other packages (apt or dnf)";
+    const BY_APPIMAGE: &str = "on Linux, update the AppImage with AppImageUpdate or download the latest release from runkiri.com";
+
+    fn guidance() -> &'static str {
+        if crate::hostaccess::appdir().is_some() { BY_APPIMAGE } else { BY_APT }
+    }
 
     #[derive(serde::Serialize)]
     pub struct Release {
@@ -131,11 +144,11 @@ pub mod update {
     pub use crate::update::{is_test_build, newer};
 
     pub fn latest() -> io::Result<Release> {
-        Err(io::Error::other(BY_APT))
+        Err(io::Error::other(guidance()))
     }
 
     pub fn download(_: &Release, _: &mut dyn FnMut(u64, Option<u64>), _: &AtomicBool) -> io::Result<()> {
-        Err(io::Error::other(BY_APT))
+        Err(io::Error::other(guidance()))
     }
 
     pub fn staged() -> Option<String> {
@@ -143,7 +156,7 @@ pub mod update {
     }
 
     pub fn install_staged() -> io::Result<String> {
-        Err(io::Error::other(BY_APT))
+        Err(io::Error::other(guidance()))
     }
 
     pub fn app() -> io::Result<PathBuf> {
@@ -167,10 +180,28 @@ pub mod update {
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
-        Err(io::Error::other(match last {
+        Err(io::Error::other(restart_mismatch_message(
+            last.as_deref(),
+            expect,
+            etc_unit_overrides_package(std::path::Path::new("/")),
+        )))
+    }
+
+    pub(super) fn etc_unit_overrides_package(root: &std::path::Path) -> bool {
+        let pkg_exists = ["lib/systemd/system/kiri.service", "usr/lib/systemd/system/kiri.service"]
+            .iter()
+            .any(|p| root.join(p).exists());
+        pkg_exists && root.join("etc/systemd/system/kiri.service").exists()
+    }
+
+    pub(super) fn restart_mismatch_message(last: Option<&str>, expect: &str, etc_overrides: bool) -> String {
+        match last {
+            Some(v) if etc_overrides => format!(
+                "the engine came back on {v}, not {expect}: /etc/systemd/system/kiri.service overrides the packaged service (remove it and run sudo systemctl daemon-reload && sudo systemctl restart kiri)"
+            ),
             Some(v) => format!("the engine came back on {v}, not {expect}: is the kiri package upgraded?"),
             None => "the engine did not come back: journalctl -u kiri says why".to_owned(),
-        }))
+        }
     }
 
     /// Never called: the window doesn't start Linux's engine (systemd does).
@@ -236,7 +267,7 @@ pub mod onboarding {
                 return sib;
             }
         }
-        for cand in ["/run/current-system/sw/bin/kiri", "/usr/bin/kiri"] {
+        for cand in ["/run/current-system/sw/bin/kiri", "/usr/local/bin/kiri", "/usr/bin/kiri"] {
             let p = Path::new(cand);
             if p.is_file() {
                 return p.to_path_buf();
@@ -253,7 +284,9 @@ pub mod onboarding {
     pub fn checks() -> serde_json::Value {
         let installed = ["/lib/systemd/system/kiri.service", "/usr/lib/systemd/system/kiri.service", "/etc/systemd/system/kiri.service"]
             .iter()
-            .any(|p| Path::new(p).exists());
+            .any(|p| Path::new(p).exists())
+            // The AppImage carries the engine; "Start engine" installs it.
+            || crate::hostaccess::appdir().is_some();
         let (running, access) = match std::os::unix::net::UnixStream::connect(SOCKET) {
             Ok(_) => ("ok", "ok"),
             // The engine is there; this session may not use it. In the group
@@ -331,12 +364,55 @@ pub mod onboarding {
         pkexec_host_access(&["--restart"])
     }
 
+    pub(super) fn host_access_command_args(
+        appdir_present: bool,
+        appimage: Option<&std::ffi::OsStr>,
+        extract_and_run: bool,
+        kiri: &Path,
+        flags: &[&str],
+        user: &str,
+    ) -> (std::path::PathBuf, Vec<std::ffi::OsString>) {
+        if appdir_present
+            && let Some(image) = appimage
+            && !image.is_empty()
+        {
+            let mut args = Vec::new();
+            if extract_and_run {
+                args.push(std::ffi::OsString::from("--appimage-extract-and-run"));
+            }
+            args.push(std::ffi::OsString::from("host-access"));
+            args.extend(flags.iter().map(std::ffi::OsString::from));
+            args.push(std::ffi::OsString::from(user));
+            return (std::path::PathBuf::from(image), args);
+        }
+        let mut args = vec![std::ffi::OsString::from("host-access")];
+        args.extend(flags.iter().map(std::ffi::OsString::from));
+        args.push(std::ffi::OsString::from(user));
+        (kiri.to_path_buf(), args)
+    }
+
     fn pkexec_host_access(flags: &[&str]) -> io::Result<()> {
         let user = user();
+        // Root can't read a user-owned FUSE mount, so pkexec invokes the AppImage itself.
+        let in_appimage = crate::hostaccess::appdir().is_some();
+        let (prog, args) = host_access_command_args(
+            in_appimage,
+            std::env::var_os("APPIMAGE").as_deref(),
+            std::env::var_os("APPIMAGE_EXTRACT_AND_RUN").is_some(),
+            &kiri_bin(),
+            flags,
+            &user,
+        );
         if which("pkexec").is_none() {
-            return Err(io::Error::other(format!("this system has no pkexec to ask for your password: in a terminal, run  sudo kiri host-access {}{user}", flags.iter().map(|f| format!("{f} ")).collect::<String>())));
+            let cmdline: Vec<_> = std::iter::once(prog.to_string_lossy().into_owned())
+                .chain(args.iter().map(|a| a.to_string_lossy().into_owned()))
+                .collect();
+            return Err(io::Error::other(format!(
+                "this system has no pkexec to ask for your password: in a terminal, run  sudo {}",
+                cmdline.join(" ")
+            )));
         }
-        let out = Command::new("pkexec").arg(kiri_bin()).arg("host-access").args(flags).arg(&user).stdin(Stdio::null()).output()?;
+        let out = Command::new("pkexec").arg(&prog).args(&args).stdin(Stdio::null()).output()?;
         match out.status.code() {
             Some(0) | Some(10) => Ok(()),
             // pkexec: 126 the dialog was dismissed or the password refused, 127 not allowed.
@@ -443,5 +519,33 @@ mod tests {
         let e = sock_event("/var/run/docker.sock", &Endpoint::Taken("/run/podman/podman.sock".into()), "unix:///run/kiri/docker.sock", false);
         assert_eq!((e["owner"].as_str(), e["engine"].as_str(), e["take"].as_bool()), (Some("other"), Some("Podman"), Some(false)));
         let _ = setup::docker_socket();
+    }
+
+    #[test]
+    fn pkexec_args_use_appimage_when_inside_appdir() {
+        use std::ffi::{OsStr, OsString};
+        use std::path::{Path, PathBuf};
+
+        let kiri = Path::new("/usr/bin/kiri");
+        let appimage = OsStr::new("/home/alice/Kiri-0.3.2-x86_64.AppImage");
+        let (prog, args) = super::onboarding::host_access_command_args(true, Some(appimage), false, kiri, &["--restart"], "alice");
+        assert_eq!(prog, PathBuf::from(appimage));
+        assert_eq!(args, vec![OsString::from("host-access"), OsString::from("--restart"), OsString::from("alice")]);
+
+        let (prog, args) = super::onboarding::host_access_command_args(true, Some(appimage), true, kiri, &[], "alice");
+        assert_eq!(prog, PathBuf::from(appimage));
+        assert_eq!(args, vec![OsString::from("--appimage-extract-and-run"), OsString::from("host-access"), OsString::from("alice")]);
+
+        let (prog, args) = super::onboarding::host_access_command_args(false, Some(appimage), false, kiri, &[], "alice");
+        assert_eq!(prog, PathBuf::from(kiri));
+        assert_eq!(args, vec![OsString::from("host-access"), OsString::from("alice")]);
+    }
+
+    #[test]
+    fn restart_mismatch_warns_when_etc_systemd_overrides_package() {
+        let msg = super::update::restart_mismatch_message(Some("0.0.0"), "0.3.4", true);
+        assert!(msg.contains("/etc/systemd/system/kiri.service"), "got: {msg}");
+        let plain = super::update::restart_mismatch_message(Some("0.3.2"), "0.3.4", false);
+        assert!(plain.contains("is the kiri package upgraded?"), "got: {plain}");
     }
 }

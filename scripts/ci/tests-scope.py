@@ -5,11 +5,13 @@
 
 prints, on stdout:
 
-    linux=true|false           unit: the workspace's unit tests on Linux
-    windows=true|false         windows-build: the build and unit tests on Windows
-    mac=true|false             mac-build: the build and unit tests on a Mac
-    scripts=true|false         scripts: the suites', scripts' and regression gates' checks
-    suites_changed=true|false  the suites changed (runs e2e-linux on same-repo PRs, or with run-tests)
+    linux=true|false              unit: the workspace's unit tests on Linux
+    windows=true|false            windows-build: the build and unit tests on Windows
+    mac=true|false                mac-build: the build and unit tests on a Mac
+    scripts=true|false            scripts: the suites', scripts' and regression gates' checks
+    suites_changed=true|false     the suites changed (runs e2e-linux on same-repo PRs, or with run-tests)
+    linux_host_changed=true|false daemon, agent or linux-host suite changed (runs linux-host on same-repo PRs, or with run-tests)
+    kernel=true|false             guest/kernel changed (runs kernel-build for arm64 and x86_64)
 
 and, on stderr and in $GITHUB_STEP_SUMMARY when it is set, every changed file
 with the jobs it starts and why.
@@ -85,7 +87,7 @@ PATHS = [
     (("*.md", "docs/*", "LICENSE", "NOTICE", ".gitignore", "brand/*", ".github/ISSUE_TEMPLATE/*"), NONE, "words and pictures"),
     (("crates/kiri/src/ui/index.html", "crates/kiri/src/ui/lang/*", "crates/kiri/src/ui/*.js", "crates/kiri/src/ui/xterm/*",
       "crates/kiri-win/src/*.html", "tests/ui/*"), NONE, "the window's page: the UI tests workflow"),
-    (("guest/kernel/*",), NONE, "Kiri's kernel: a runner runs its own kernel and can't start Kiri's VM"),
+    (("guest/kernel/*",), NONE, "Kiri's kernel: kernel-build compiles arm64 and x86_64"),
     (("tests/*", "bench/*"), NONE, "the suites: the label run-tests runs them"),
     ((".github/workflows/codeql.yml", ".github/workflows/perf.yml", ".github/workflows/ui-tests.yml", "scripts/perf*", "scripts/ui-*",
       "scripts/i18n-check.py", "scripts/dmg-*", "scripts/release-gate-mac.py",
@@ -101,7 +103,7 @@ PATHS = [
 
 def scripts_job(path):
     """The `scripts` job: the suites, scripts, and files regressions.tsv names."""
-    if path.startswith(("tests/", "scripts/")) and path.endswith((".sh", ".py")):
+    if path.startswith(("tests/", "scripts/", "guest/kernel/")) and path.endswith((".sh", ".py")):
         return True
     if path.endswith(".rs") and path.startswith(("crates/", "xtask/")):
         return True
@@ -112,6 +114,19 @@ def scripts_job(path):
 
 def suite_file(path):
     return path.startswith("tests/") and not path.startswith("tests/ui/")
+
+
+def kernel_file(path):
+    return path.startswith("guest/kernel/")
+
+
+def linux_host_change(change):
+    path = change.path
+    if path == "tests/linux-host.sh" or path.startswith("tests/lib/"):
+        return True
+    if path.startswith(("crates/kiri/src/daemon/", "crates/kiri-init/")):
+        return "linux" in change.systems
+    return False
 
 
 def names(ctx):
@@ -1017,11 +1032,13 @@ def outputs(changes):
     res = {s: s in systems for s in SYSTEMS}
     res["scripts"] = any(scripts_job(c.path) for c in changes)
     res["suites_changed"] = any(suite_file(c.path) for c in changes)
+    res["linux_host_changed"] = any(linux_host_change(c) for c in changes)
+    res["kernel"] = any(kernel_file(c.path) for c in changes)
     return res
 
 
 def report(changes, notes, res):
-    lines = ["Jobs: " + ", ".join(f"{k} {'yes' if res[k] else 'no'}" for k in (*SYSTEMS, "scripts")), ""]
+    lines = ["Jobs: " + ", ".join(f"{k} {'yes' if res[k] else 'no'}" for k in (*SYSTEMS, "scripts", "kernel")), ""]
     for c in changes:
         lines.append(f"{c.path} ({c.status}) -> {names(c.systems)}")
         lines += [f"    {r}" for r in c.reasons]
@@ -1034,7 +1051,11 @@ def report(changes, notes, res):
 def summary(changes, notes, res):
     job = {"linux": "unit", "windows": "windows-build", "mac": "mac-build"}
     out = ["### Which jobs this pull request starts", ""]
-    out.append(" · ".join(f"{job[s]}: **{'yes' if res[s] else 'no'}**" for s in SYSTEMS) + f" · scripts: **{'yes' if res['scripts'] else 'no'}**")
+    out.append(
+        " · ".join(f"{job[s]}: **{'yes' if res[s] else 'no'}**" for s in SYSTEMS)
+        + f" · scripts: **{'yes' if res['scripts'] else 'no'}**"
+        + f" · kernel-build: **{'yes' if res['kernel'] else 'no'}**"
+    )
     out += ["", "| file | starts | why |", "|---|---|---|"]
     for c in changes:
         why = "<br>".join(r.replace("|", "\\|") for r in c.reasons)
@@ -1057,7 +1078,15 @@ def main(argv):
     except Exception as e:  # never skip a job because this script failed
         import traceback
         traceback.print_exc()
-        res = {"linux": True, "windows": True, "mac": True, "scripts": True, "suites_changed": False}
+        res = {
+            "linux": True,
+            "windows": True,
+            "mac": True,
+            "scripts": True,
+            "suites_changed": False,
+            "linux_host_changed": False,
+            "kernel": True,
+        }
         text = md = f"tests-scope.py failed ({e!r}): every job runs\n"
     print(text, file=sys.stderr)
     if os.environ.get("GITHUB_STEP_SUMMARY"):

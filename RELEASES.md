@@ -34,7 +34,7 @@ maker's own build machines.
      built on GitHub's own Windows runners by
      `.github/workflows/release-windows.yml` in this repository and signed
      there through SignPath (see "Where it runs")
-   - Linux: `scripts/ci/linux-build.sh` (all `.deb` and `.rpm` packages),
+   - Linux: `scripts/ci/linux-build.sh` (all `.deb`, `.rpm`, and AppImage + `.zsync` assets),
      then `packaging/linux/test-host.sh`, which installs them on Ubuntu and
      Fedora and runs containers through them. A build that doesn't install
      and run isn't released.

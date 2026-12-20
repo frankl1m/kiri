@@ -5010,6 +5010,7 @@ Used by:
 - kiri-zstd 0.0.0
 - xtask 0.0.0
 - anyhow 1.0.104 (https://github.com/dtolnay/anyhow)
+- arraydeque 0.5.1 (https://github.com/andylokandy/arraydeque)
 - async-trait 0.1.92 (https://github.com/dtolnay/async-trait)
 - dispatch2 0.3.1 (https://github.com/madsmtm/objc2)
 - field-offset 0.3.6 (https://github.com/Diggsey/rust-field-offset)
@@ -5028,6 +5029,7 @@ Used by:
 - proc-macro2 1.0.107 (https://github.com/dtolnay/proc-macro2)
 - quote 1.0.47 (https://github.com/dtolnay/quote)
 - rcgen 0.14.10 (https://github.com/rustls/rcgen)
+- saphyr-parser 0.4.1 (https://github.com/saphyr-rs/saphyr)
 - semver 1.0.28 (https://github.com/dtolnay/semver)
 - serde 1.0.229 (https://github.com/serde-rs/serde)
 - serde_core 1.0.229 (https://github.com/serde-rs/serde)

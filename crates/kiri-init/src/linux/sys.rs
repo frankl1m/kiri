@@ -633,6 +633,14 @@ pub fn write_file(p: &str, contents: &str) -> io::Result<()> {
     std::fs::write(p, contents).map_err(|e| io::Error::new(e.kind(), format!("write {p}: {e}")))
 }
 
+/// Raises a numeric sysctl file to at least `min`, ignoring missing entries.
+pub fn raise_sysctl_min(path: &std::path::Path, min: u64) {
+    let Ok(raw) = std::fs::read_to_string(path) else { return };
+    if raw.trim().parse::<u64>().is_ok_and(|cur| cur < min) {
+        let _ = std::fs::write(path, min.to_string());
+    }
+}
+
 /// Brings the loopback interface up in the current network namespace.
 pub fn loopback_up() -> io::Result<()> {
     // SAFETY: plain socket creation; the fd is owned immediately.
@@ -1121,6 +1129,21 @@ pub fn resize_pty(fd: RawFd, rows: u16, cols: u16) {
 #[cfg(test)]
 mod tests {
     use std::io;
+
+    #[test]
+    fn raise_sysctl_min_raises_only_below_threshold() {
+        let path = std::env::temp_dir().join(format!("kiri-net-sysctl-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        super::raise_sysctl_min(&path, 262_144);
+        assert!(!path.exists());
+        std::fs::write(&path, "65536\n").unwrap();
+        super::raise_sysctl_min(&path, 262_144);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "262144");
+        std::fs::write(&path, "524288\n").unwrap();
+        super::raise_sysctl_min(&path, 262_144);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "524288\n");
+        let _ = std::fs::remove_file(&path);
+    }
 
     /// 131 layers by digest make options longer than a
     /// page: the overlay still stacks them all, the lowest one included.

@@ -1,0 +1,30 @@
+# Header: Opening an existing file with O_TRUNC on a macOS bind mount of an
+# exFAT volume emptied it and then failed with ESTALE (#1185). Apple's
+# Virtualization.framework virtiofs server negotiates FUSE_ATOMIC_O_TRUNC,
+# truncates the file on FUSE_OPEN(O_TRUNC), and then answers ENOENT on
+# exFAT; 0009 turns that into EOPENSTALE and the retries fail the same way.
+# On caller_owner connections, don't take FUSE_ATOMIC_O_TRUNC: fuse_send_open
+# then strips O_TRUNC and the VFS truncates through the opened handle
+# (handle_truncate -> FUSE_SETATTR size 0 with FATTR_FH), which the server
+# handles on every filesystem tested (exFAT, APFS, HFS+). It costs one SETATTR
+# per truncating open, as for any FUSE server without atomic O_TRUNC.
+--- a/fs/fuse/inode.c
++++ b/fs/fuse/inode.c
+@@ -1354,7 +1354,16 @@
+ 				if (!(flags & FUSE_POSIX_LOCKS))
+ 					fc->no_flock = 1;
+ 			}
+-			if (flags & FUSE_ATOMIC_O_TRUNC)
++			/*
++			 * Not on caller_owner (macOS bind mount) connections:
++			 * Apple's virtiofs server truncates on FUSE_OPEN(O_TRUNC)
++			 * and then fails the open with ENOENT on exFAT, after
++			 * the data is gone. Without atomic_o_trunc the open is
++			 * sent without O_TRUNC and the VFS truncates through
++			 * the new handle (SETATTR size 0 with FATTR_FH), which
++			 * that server handles.
++			 */
++			if ((flags & FUSE_ATOMIC_O_TRUNC) && !fc->caller_owner)
+ 				fc->atomic_o_trunc = 1;
+ 			if (arg->minor >= 9) {
+ 				/* LOOKUP has dependency on proto version */

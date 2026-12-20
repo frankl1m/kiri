@@ -1,0 +1,133 @@
+# Header: Patch 0009 records an explicit chown on a macOS bind mount only on
+# the file's struct fuse_inode (#382): Apple's virtiofs server accepts the
+# chown and doesn't store it. FUSE frees an inode as soon as nothing
+# references it, and nothing did: 0006 drops a file's dentry when the Mac
+# reports a change to it, which the container's own writes cause too, and
+# memory pressure reclaims dentries. The next lookup got a new node from the
+# server, so a new inode owned by the caller: a chown was lost a moment
+# later (#1105), and a file chowned and chmod 600 became readable by every
+# user. The server's inode numbers name its nodes, not the Mac's files
+# (they change with each new node), so the owner can't be found again by
+# number.
+#
+# A chowned inode now holds one reference of its own, and so keeps its
+# server node: a later lookup of the same file finds the same inode, with
+# its recorded owner. The reference is dropped when the file's last name is
+# removed in the VM (unlink, rmdir, rename over it), and for every such
+# inode before a virtiofs unmount. Only on caller_owner (virtiofs) mounts.
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -240,6 +240,8 @@
+ 	/* Explicit uid/gid set via chown on caller_owner mounts */
+ 	FUSE_I_CHOWN_UID,
+ 	FUSE_I_CHOWN_GID,
++	/* Holds a reference so the recorded uid/gid stay (#1105) */
++	FUSE_I_CHOWN_PINNED,
+ };
+ 
+ struct fuse_conn;
+@@ -1367,6 +1369,10 @@
+ 	*gid = READ_ONCE(fi->chown_gid);
+ 	return true;
+ }
++
++void fuse_chown_pin(struct inode *inode);
++void fuse_chown_unpin(struct inode *inode);
++void fuse_chown_unpin_all(struct super_block *sb);
+ 
+ void fuse_flush_writepages(struct inode *inode);
+ 
+--- a/fs/fuse/inode.c
++++ b/fs/fuse/inode.c
+@@ -155,6 +155,61 @@
+ 	kfree(sl);
+ }
+ 
++/*
++ * Apple's virtiofs server doesn't store a chown, so 0009 records it on the
++ * fuse_inode. FUSE frees an inode as soon as nothing references it: when
++ * 0006 drops the file's dentry for a change the Mac reports (the
++ * container's own writes come back as such changes) or when memory runs
++ * low. The next lookup got a new node from the server, so a new inode,
++ * owned by the caller again (#1105). The server's inode numbers name its
++ * nodes, not the Mac's files, so the owner can't be found again by number.
++ * Instead, a chowned inode keeps one reference of its own, and with it the
++ * server's node: a later lookup of the same file finds this inode again.
++ * The reference goes when the file's last name is removed in the VM, or
++ * at unmount.
++ */
++void fuse_chown_pin(struct inode *inode)
++{
++	if (!inode->i_nlink)
++		return;
++	if (!test_and_set_bit(FUSE_I_CHOWN_PINNED, &get_fuse_inode(inode)->state))
++		ihold(inode);
++}
++
++/* The caller holds a reference of its own. */
++void fuse_chown_unpin(struct inode *inode)
++{
++	if (test_and_clear_bit(FUSE_I_CHOWN_PINNED, &get_fuse_inode(inode)->state))
++		iput(inode);
++}
++
++/* Before unmount, which may not find an inode still in use. */
++void fuse_chown_unpin_all(struct super_block *sb)
++{
++	struct inode *inode, *toput = NULL;
++
++	spin_lock(&sb->s_inode_list_lock);
++	list_for_each_entry(inode, &sb->s_inodes, i_sb_list) {
++		spin_lock(&inode->i_lock);
++		if ((inode->i_state & (I_NEW | I_FREEING | I_WILL_FREE)) ||
++		    !test_and_clear_bit(FUSE_I_CHOWN_PINNED,
++					&get_fuse_inode(inode)->state)) {
++			spin_unlock(&inode->i_lock);
++			continue;
++		}
++		spin_unlock(&inode->i_lock);
++		/* The pin's reference keeps this inode on the list meanwhile. */
++		spin_unlock(&sb->s_inode_list_lock);
++		iput(toput);
++		toput = inode;
++		cond_resched();
++		spin_lock(&sb->s_inode_list_lock);
++	}
++	spin_unlock(&sb->s_inode_list_lock);
++	iput(toput);
++}
++EXPORT_SYMBOL_GPL(fuse_chown_unpin_all);
++
+ static void fuse_evict_inode(struct inode *inode)
+ {
+ 	struct fuse_inode *fi = get_fuse_inode(inode);
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
+@@ -1030,6 +1030,8 @@
+ 	spin_unlock(&fi->lock);
+ 	fuse_invalidate_entry_cache(entry);
+ 	fuse_update_ctime(inode);
++	if (!inode->i_nlink)
++		fuse_chown_unpin(inode);
+ }
+ 
+ static int fuse_unlink(struct inode *dir, struct dentry *entry)
+@@ -2350,6 +2352,8 @@
+ out:
+ 	if (fault_blocked)
+ 		filemap_invalidate_unlock(mapping);
++	if (set_uid || set_gid)
++		fuse_chown_pin(inode);
+ 
+ 	return 0;
+ 
+--- a/fs/fuse/virtio_fs.c
++++ b/fs/fuse/virtio_fs.c
+@@ -1643,6 +1643,7 @@
+ 
+ 	/* If mount failed, we can still be called without any fc */
+ 	if (sb->s_root) {
++		fuse_chown_unpin_all(sb);
+ 		last = fuse_mount_remove(fm);
+ 		if (last)
+ 			virtio_fs_conn_destroy(fm);

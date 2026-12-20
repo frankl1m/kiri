@@ -1,0 +1,260 @@
+From: Kiri <kiri@local>
+Subject: [PATCH 17/17] fuse: notify inotify watchers when a host rename replaces a file (#1073)
+
+When an editor on macOS saves a file via write-temp + rename (atomic
+"safe write" in JetBrains IDEs, Vim, VS Code, etc.), the file at the
+watched path gets a new host inode/nodeid while the old inode is
+unlinked on the host without any guest VFS unlink or rename call.
+
+On Linux, inotify watchers on the old inode expect IN_ATTRIB and
+IN_DELETE_SELF so they know to re-arm their watch on the replacement
+path. Raise both events (once per inode, deduplicated via
+FUSE_I_REPLACED) whenever FUSE discovers that a cached dentry was
+replaced or removed on a caller_owner (macOS virtiofs) mount:
+- in fuse_dentry_revalidate() on nodeid mismatch, stale inode, or -ENOENT
+- in fuse_direntplus_link() when READDIRPLUS sees a replaced/stale dentry
+
+Also unpin any FUSE_I_CHOWN_PINNED reference on replaced/deleted inodes
+(both in fuse_notify_replaced() and kiri_drop_dentry()), clear
+FUSE_I_REPLACED on successful same-inode revalidation, deduplicate
+FS_DELETE_SELF in kiri_deleted(), and invalidate the parent directory's
+cached readdir snapshot and attributes on host C/D events in
+/proc/kiri-fsnotify.
+
+---
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -251,6 +251,8 @@
+ 	FUSE_I_CHOWN_GID,
+ 	/* Holds a reference so the recorded uid/gid stay (#1105) */
+ 	FUSE_I_CHOWN_PINNED,
++	/* Host replaced or removed this file; DELETE_SELF already raised (#1073) */
++	FUSE_I_REPLACED,
+ };
+ 
+ struct fuse_conn;
+@@ -1387,6 +1389,7 @@
+ void fuse_chown_pin(struct inode *inode);
+ void fuse_chown_unpin(struct inode *inode);
+ void fuse_chown_unpin_all(struct super_block *sb);
++void fuse_notify_replaced(struct inode *inode, struct dentry *entry);
+ 
+ void fuse_flush_writepages(struct inode *inode);
+ 
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
+@@ -10,6 +10,7 @@
+ 
+ #include <linux/pagemap.h>
+ #include <linux/file.h>
++#include <linux/fsnotify.h>
+ #include <linux/fs_context.h>
+ #include <linux/moduleparam.h>
+ #include <linux/sched.h>
+@@ -197,6 +198,31 @@
+  * the lookup once more.  If the lookup results in the same inode,
+  * then refresh the attributes, timeouts and mark the dentry valid.
+  */
++void fuse_notify_replaced(struct inode *inode, struct dentry *entry)
++{
++	struct fuse_inode *fi;
++	bool gone;
++
++	if (!inode || !get_fuse_conn(inode)->caller_owner)
++		return;
++	fi = get_fuse_inode(inode);
++	gone = S_ISDIR(inode->i_mode) || inode->i_nlink <= 1;
++	if (gone && test_and_set_bit(FUSE_I_REPLACED, &fi->state))
++		return;
++	ihold(inode);
++	if (gone)
++		fuse_chown_unpin(inode);
++	if (fsnotify_sb_has_watchers(inode->i_sb)) {
++		if (entry)
++			fsnotify_dentry(entry, FS_ATTRIB);
++		else
++			fsnotify_inode(inode, FS_ATTRIB);
++		if (gone)
++			fsnotify_inode(inode, FS_DELETE_SELF);
++	}
++	iput(inode);
++}
++
+ static int fuse_dentry_revalidate(struct inode *dir, const struct qstr *name,
+ 				  struct dentry *entry, unsigned int flags)
+ {
+@@ -250,6 +276,8 @@
+ 			    (bool) IS_AUTOMOUNT(inode) != (bool) (outarg.attr.flags & FUSE_ATTR_SUBMOUNT)) {
+ 				fuse_queue_forget(fm->fc, forget,
+ 						  outarg.nodeid, 1);
++				if (outarg.nodeid != get_node_id(inode))
++					fuse_notify_replaced(inode, entry);
+ 				goto invalid;
+ 			}
+ 			spin_lock(&fi->lock);
+@@ -260,8 +288,13 @@
+ 		if (ret == -ENOMEM || ret == -EINTR)
+ 			goto out;
+ 		if (ret || fuse_invalid_attr(&outarg.attr) ||
+-		    fuse_stale_inode(inode, outarg.generation, &outarg.attr))
++		    fuse_stale_inode(inode, outarg.generation, &outarg.attr)) {
++			if (ret == -ENOENT ||
++			    (!ret && fuse_stale_inode(inode, outarg.generation, &outarg.attr)))
++				fuse_notify_replaced(inode, entry);
+ 			goto invalid;
++		}
++		clear_bit(FUSE_I_REPLACED, &fi->state);
+ 
+ 		forget_all_cached_acls(inode);
+ 		fuse_change_attributes(inode, &outarg.attr, NULL,
+--- a/fs/fuse/readdir.c
++++ b/fs/fuse/readdir.c
+@@ -208,11 +208,15 @@
+ 	}
+ 	if (!d_in_lookup(dentry)) {
+ 		struct fuse_inode *fi;
++		struct inode *old_inode;
+ 		inode = d_inode(dentry);
++		old_inode = inode;
+ 		if (inode && get_node_id(inode) != o->nodeid)
+ 			inode = NULL;
+ 		if (!inode ||
+ 		    fuse_stale_inode(inode, o->generation, &o->attr)) {
++			if (old_inode)
++				fuse_notify_replaced(old_inode, dentry);
+ 			if (inode)
+ 				fuse_make_bad(inode);
+ 			d_invalidate(dentry);
+@@ -225,6 +229,7 @@
+ 		}
+ 
+ 		fi = get_fuse_inode(inode);
++		clear_bit(FUSE_I_REPLACED, &fi->state);
+ 		spin_lock(&fi->lock);
+ 		fi->nlookup++;
+ 		spin_unlock(&fi->lock);
+--- a/fs/notify/kiri_inject.c
++++ b/fs/notify/kiri_inject.c
+@@ -58,11 +58,18 @@
+ static void kiri_drop_dentry(struct dentry *dentry, bool drop, bool inval_data)
+ {
+ 	struct inode *inode = NULL;
++	bool dropped = false;
+ 
+ 	spin_lock(&dentry->d_lock);
+ 	if (!d_mountpoint(dentry)) {
+-		if (d_really_is_negative(dentry) || (drop && !d_is_dir(dentry))) {
++		if (d_really_is_negative(dentry)) {
+ 			__d_drop(dentry);
++			dropped = true;
++		} else if (drop && !d_is_dir(dentry)) {
++			inode = d_inode(dentry);
++			ihold(inode);
++			__d_drop(dentry);
++			dropped = true;
+ 		} else {
+ 			inode = d_inode(dentry);
+ 			ihold(inode);
+@@ -70,10 +77,16 @@
+ 	}
+ 	spin_unlock(&dentry->d_lock);
+ 	if (inode) {
+-		fuse_invalidate_entry_cache(dentry);
+-		fuse_invalidate_attr(inode);
+-		if (inval_data && S_ISREG(inode->i_mode))
+-			invalidate_inode_pages2(inode->i_mapping);
++		if (drop && (S_ISDIR(inode->i_mode) || inode->i_nlink <= 1))
++			fuse_chown_unpin(inode);
++		if (!dropped) {
++			fuse_invalidate_entry_cache(dentry);
++			fuse_invalidate_attr(inode);
++			if (S_ISDIR(inode->i_mode))
++				fuse_invalidate_dir_cache(inode);
++			if (inval_data && S_ISREG(inode->i_mode))
++				invalidate_inode_pages2(inode->i_mapping);
++		}
+ 		iput(inode);
+ 	}
+ }
+@@ -81,7 +94,7 @@
+ /* Walk `rel` below `root` in the guest dcache only (no filesystem lookups or
+  * revalidations to the Mac) and drop or expire the final dentry if cached. */
+ static void kiri_drop_cached(struct dentry *root, const char *rel,
+-			     bool drop, bool inval_data)
++			     bool drop, bool inval_data, bool inval_parent)
+ {
+ 	struct dentry *cur = dget(root);
+ 	const char *p = rel;
+@@ -92,6 +105,15 @@
+ 		struct qstr name = QSTR_INIT(p, len);
+ 		struct dentry *next;
+ 
++		if (!slash && inval_parent) {
++			struct inode *pdir = d_inode(cur);
++
++			if (pdir && S_ISDIR(pdir->i_mode)) {
++				fuse_invalidate_dir_cache(pdir);
++				fuse_invalidate_attr(pdir);
++			}
++		}
++
+ 		next = try_lookup_noperm(&name, cur);
+ 		dput(cur);
+ 		if (IS_ERR_OR_NULL(next))
+@@ -122,6 +144,8 @@
+ 
+ 	if (IS_ERR(child))
+ 		return PTR_ERR(child);
++	fuse_invalidate_dir_cache(dir);
++	fuse_invalidate_attr(dir);
+ 	if (child)
+ 		kiri_drop_dentry(child, true, false);
+ 	if (child && d_really_is_positive(child)) {
+@@ -132,7 +156,13 @@
+ 			mask |= FS_ISDIR;
+ 		ihold(inode);
+ 		fsnotify_name(mask, inode, FSNOTIFY_EVENT_INODE, dir, name, 0);
+-		fsnotify_inode(inode, FS_DELETE_SELF);
++		if (S_ISDIR(inode->i_mode) || inode->i_nlink <= 1) {
++			if (!test_and_set_bit(FUSE_I_REPLACED,
++					      &get_fuse_inode(inode)->state))
++				fsnotify_inode(inode, FS_DELETE_SELF);
++		} else {
++			fsnotify_inode(inode, FS_ATTRIB);
++		}
+ 		iput(inode);
+ 	} else {
+ 		fsnotify_name(FS_DELETE, dir, FSNOTIFY_EVENT_INODE, dir, name, 0);
+@@ -168,6 +198,12 @@
+ 		err = kiri_deleted(&parent, &name);
+ 		goto out;
+ 	}
++	if (op == 'C') {
++		struct inode *pdir = d_inode(parent.dentry);
++
++		fuse_invalidate_dir_cache(pdir);
++		fuse_invalidate_attr(pdir);
++	}
+ 	if (op == 'M' || op == 'A' || op == 'C') {
+ 		struct dentry *cached = try_lookup_noperm(&name, parent.dentry);
+ 
+@@ -255,14 +291,16 @@
+ 		if (!fsnotify_sb_has_watchers(share.dentry->d_sb)) {
+ 			switch (line[0]) {
+ 			case 'D':
+-				kiri_drop_cached(share.dentry, rel, true, false);
++				kiri_drop_cached(share.dentry, rel, true, false, true);
+ 				break;
+ 			case 'M':
+-				kiri_drop_cached(share.dentry, rel, false, true);
++				kiri_drop_cached(share.dentry, rel, false, true, false);
+ 				break;
+ 			case 'A':
++				kiri_drop_cached(share.dentry, rel, false, false, false);
++				break;
+ 			case 'C':
+-				kiri_drop_cached(share.dentry, rel, false, false);
++				kiri_drop_cached(share.dentry, rel, false, false, true);
+ 				break;
+ 			default:
+ 				err = -EINVAL;

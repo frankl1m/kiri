@@ -59,6 +59,7 @@ mod network;
 pub(crate) mod nfs;
 mod ops;
 pub mod peer;
+pub(crate) mod pool;
 pub(crate) mod ports;
 mod pulls;
 pub(crate) mod rofs;
@@ -298,9 +299,6 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     {
         diag::warn!("could not repair /etc/localtime", error = e);
     }
-    if let Some(ref msg) = rofs::check_daemon_storage(None) {
-        diag::error!("storage filesystem is read-only", detail = msg);
-    }
     // On a Linux host the daemon runs as root; `KIRI_SOCKET_GROUP=kiri`
     // lets that group's users in, as the docker group does for dockerd.
     // Without an explicit group, root on Linux uses ordinary 0660 Unix
@@ -353,34 +351,54 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     };
 
     kiri_image::store::set_error_log(|message| diag::error!("image store", detail = message));
-    let root = match kiri_image::Store::default_root() {
-        Ok(root) => root,
-        Err(e) => match kiri_image::storage::unavailable(&e) {
-            Some(missing) => {
+    let observed_root = std::sync::Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+    let (root, store) = match store_before_serving(enrich_rofs, observed_root.clone()) {
+        Ok(store) => store,
+        Err(e) => {
+            if let Some(missing) = kiri_image::storage::unavailable(&e) {
                 return unavailable(
                     &listener,
                     socket,
                     set,
                     missing.to_owned(),
+                    false,
                     #[cfg(target_os = "linux")]
                     &gate,
                 );
             }
-            None => return Err(e),
-        },
-    };
-    let store = kiri_image::Store::open(&root).map_err(|e| enrich_rofs(e, Some(&root)))?;
-    // With the native builder switched on, the store's checks are on from
-    // the start, and what a crash, a kill or a full disk left half-written
-    // goes before anything can use it (`Store::check` says exactly what it
-    // deletes). Switched off, start-up is what it was before the builder.
-    if nativebuild::enabled(None) {
-        store.use_native_checks();
-        let checked = Instant::now();
-        match store.check() {
-            Ok(repairs) => diag::info!("image store checked", ms = checked.elapsed().as_millis(), repairs = repairs.len()),
-            Err(e) => diag::warn!("image store not checked", error = e),
+            // A data folder on a drive that is gone, asleep or waiting for
+            // macOS consent does not fail its open(2): it waits in the kernel,
+            // and the daemon hung there before it could log or answer (#1369).
+            // Serve what Settings -> Storage needs to offer Retry or Reset
+            // without touching the potentially blocked filesystem on this thread.
+            if e.kind() == io::ErrorKind::TimedOut {
+                let folder = observed_root
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                    .or_else(|| std::env::var_os("KIRI_DATA_DIR").map(PathBuf::from))
+                    .or_else(|| kiri_image::Store::os_default_root().ok())
+                    .unwrap_or_default();
+                diag::error!(
+                    "Kiri's data folder did not answer: the engine waits for it, or for Settings -> Storage",
+                    folder = folder.display(),
+                    error = e
+                );
+                return unavailable(
+                    &listener,
+                    socket,
+                    set,
+                    folder,
+                    true,
+                    #[cfg(target_os = "linux")]
+                    &gate,
+                );
+            }
+            return Err(e);
         }
+    };
+    if let Some(ref msg) = rofs::check_daemon_storage(Some(&root)) {
+        diag::error!("storage filesystem is read-only", detail = msg);
     }
     // Before any container starts (the boot restarts some): on a Linux host
     // with AppArmor, Kiri's profile is loaded now, once, and the build image
@@ -797,6 +815,101 @@ fn serve_each_inner(
     }
 }
 
+/// How long the image store may take to open and answer a read-only index
+/// probe at start-up before the daemon serves the unavailable page instead.
+/// Generous for a real store on a slow drive; an open(2) stuck in the kernel
+/// never finishes by itself (#1369).
+pub(super) const STORE_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Non-mutating read probe of the store's `images.json`: exercises the exact
+/// `File::open` / `read` path that hangs under a blocked volume or macOS TCC
+/// wait (#1369) without acquiring `INDEX_LOCK` or rewriting a corrupt index.
+fn probe_store_index(root: &std::path::Path) -> io::Result<()> {
+    match std::fs::read(root.join("images.json")) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Opens the image store and runs its start-up check, returning it with its
+/// root.
+///
+/// The fast, non-mutating part (resolving the root, opening the store, and
+/// reading `images.json`) runs on a worker thread bounded by
+/// [`STORE_OPEN_TIMEOUT`] so an `open(2)` stuck in the kernel on an external
+/// drive or macOS consent wait drops to the unavailable page instead of
+/// hanging silently (#1369). `Store::check()` runs only after that probe
+/// succeeds, unbounded, so a detached check can never mutate the store while
+/// Retry or Reset is offered.
+fn store_before_serving(
+    enrich_rofs: impl Fn(io::Error, Option<&std::path::Path>) -> io::Error + Send + 'static,
+    observed_root: std::sync::Arc<std::sync::Mutex<Option<PathBuf>>>,
+) -> io::Result<(PathBuf, kiri_image::Store)> {
+    let (root, store) = wait_bounded(STORE_OPEN_TIMEOUT, move || {
+        // Record the candidate data folder before `Store::default_root()` stats
+        // any custom-storage marker on an external volume, so a timeout during
+        // marker lookup still reports the exact chosen path (#1369).
+        if let Some(env_dir) = std::env::var_os("KIRI_DATA_DIR") {
+            *observed_root.lock().unwrap_or_else(|p| p.into_inner()) = Some(PathBuf::from(env_dir));
+        } else if let Ok(Some(choice)) = kiri_image::storage::read() {
+            *observed_root.lock().unwrap_or_else(|p| p.into_inner()) = Some(choice.path);
+        } else if let Ok(default) = kiri_image::Store::os_default_root() {
+            *observed_root.lock().unwrap_or_else(|p| p.into_inner()) = Some(default);
+        }
+        let root = kiri_image::Store::default_root()?;
+        *observed_root.lock().unwrap_or_else(|p| p.into_inner()) = Some(root.clone());
+        let store = kiri_image::Store::open(&root).map_err(|e| enrich_rofs(e, Some(&root)))?;
+        // A hung open(2)/read(2) on an external volume blocks this worker until
+        // `wait_bounded` times out (#1369), and a filesystem-returned ETIMEDOUT
+        // routes to the same timed-out recovery page; other immediate errors
+        // (such as permission denial) stay non-fatal warnings like `Store::check`.
+        if let Err(e) = probe_store_index(&root) {
+            if e.kind() == io::ErrorKind::TimedOut {
+                return Err(e);
+            }
+            diag::warn!(
+                "image store index probe failed",
+                folder = root.display(),
+                error = enrich_rofs(e, Some(&root))
+            );
+        }
+        Ok((root, store))
+    })?;
+    // With the native builder switched on, the store's checks are on from
+    // the start, and what a crash, a kill or a full disk left half-written
+    // goes before anything can use it (`Store::check` says exactly what it
+    // deletes). Switched off, start-up is what it was before the builder.
+    if nativebuild::enabled(None) {
+        store.use_native_checks();
+        let checked = Instant::now();
+        match store.check() {
+            Ok(repairs) => diag::info!("image store checked", ms = checked.elapsed().as_millis(), repairs = repairs.len()),
+            Err(e) => diag::warn!("image store not checked", error = e),
+        }
+    }
+    Ok((root, store))
+}
+
+/// Runs `wait` on a dedicated thread and returns `io::ErrorKind::TimedOut` if
+/// `timeout` elapses before it finishes, or `io::ErrorKind::Other` if the
+/// worker panics (#1369).
+pub(super) fn wait_bounded<T: Send + 'static>(timeout: Duration, wait: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name("kiri-startup".into()).spawn(move || {
+        let _ = tx.send(wait());
+    })?;
+    match rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(io::Error::new(io::ErrorKind::TimedOut, format!("no answer in {} s", timeout.as_secs())))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(io::Error::other("image store startup probe failed"))
+        }
+    }
+}
+
 /// The data folder chosen in Settings → Storage isn't there (its drive
 /// isn't connected): no empty store is made in its place, and the daemon
 /// stays up rather than exiting (launchd and systemd would only start it
@@ -807,6 +920,7 @@ fn unavailable(
     socket: PathBuf,
     set: libc::sigset_t,
     missing: PathBuf,
+    timed_out: bool,
     #[cfg(target_os = "linux")] gate: &Option<std::sync::Arc<access::Gate>>,
 ) -> io::Result<()> {
     diag::error!("Kiri's data folder isn't available: the engine waits for it, or for Settings → Storage", folder = missing.display());
@@ -823,7 +937,11 @@ fn unavailable(
         #[cfg(target_os = "linux")]
         gate,
         std::sync::Arc::new(move |conn| {
-            let _ = storage::serve_unavailable(conn, &missing);
+            let _ = if timed_out {
+                storage::serve_timed_out(conn, &missing)
+            } else {
+                storage::serve_unavailable(conn, &missing)
+            };
         }),
     );
     Ok(())
@@ -1277,6 +1395,34 @@ mod tests {
     use std::ffi::OsStr;
     use std::io::{Read, Write};
     use std::os::unix::fs::MetadataExt;
+
+    /// The bounded start-up wait passes a quick answer through, preserves its
+    /// error, distinguishes a worker panic from a timeout, and gives up on a
+    /// call stuck in the kernel (#1369). Also verifies `probe_store_index` is
+    /// strictly non-mutating even when `images.json` is missing or corrupt.
+    #[test]
+    fn wait_bounded_gives_up_on_a_stuck_call() {
+        assert_eq!(wait_bounded(Duration::from_secs(5), || Ok(7)).unwrap(), 7);
+        let failed: io::Result<()> = wait_bounded(Duration::from_secs(5), || Err(io::Error::other("nope")));
+        assert_eq!(failed.unwrap_err().to_string(), "nope");
+        let stuck = wait_bounded(Duration::from_millis(10), || {
+            std::thread::sleep(Duration::from_millis(100));
+            Ok(())
+        });
+        assert_eq!(stuck.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let panicked: io::Result<()> = wait_bounded(Duration::from_secs(5), || panic!("boom"));
+        assert_eq!(panicked.unwrap_err().kind(), io::ErrorKind::Other);
+
+        let dir = std::env::temp_dir().join(format!("kiri-probe-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(probe_store_index(&dir).is_ok(), "missing images.json is fine");
+        let idx = dir.join("images.json");
+        std::fs::write(&idx, b"{not valid json").unwrap();
+        assert!(probe_store_index(&dir).is_ok(), "corrupt images.json must not fail or be rewritten by probe");
+        assert_eq!(std::fs::read(&idx).unwrap(), b"{not valid json");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn root_linux_default_socket_and_overrides() {

@@ -29,7 +29,7 @@ objc2-virtualization = { version = "0.3.2", default-features = false, features =
     "VZStorageDeviceConfiguration", "VZVirtioBlockDeviceConfiguration",
     "VZStorageDeviceAttachment", "VZDiskImageStorageDeviceAttachment",
     "VZNetworkDeviceConfiguration", "VZVirtioNetworkDeviceConfiguration",
-    "VZNetworkDeviceAttachment", "VZNATNetworkDeviceAttachment", "VZMACAddress",
+    "VZNetworkDeviceAttachment", "VZNATNetworkDeviceAttachment", "VZFileHandleNetworkDeviceAttachment", "VZMACAddress",
     "VZDirectorySharingDeviceConfiguration", "VZVirtioFileSystemDeviceConfiguration",
     "VZDirectoryShare", "VZSingleDirectoryShare", "VZMultipleDirectoryShare", "VZSharedDirectory", "VZLinuxRosettaDirectoryShare",
 ] }

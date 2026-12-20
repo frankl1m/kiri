@@ -130,6 +130,7 @@ pub fn first_launch() {
         }
         if !is_homebrew_service_active() {
             let _ = name_agent();
+            let _ = convert_old_off_agent();
         }
         if !dev() {
             let _ = crate::daemon::socket_path().map(|s| docker_socket_fallback(&s));
@@ -174,7 +175,7 @@ fn first_step(name: &str) -> io::Result<()> {
     match name {
         "context" => crate::daemon::socket_path().map_err(step("finding the engine's socket")).and_then(|s| context(&s).map_err(step("adding the kiri docker context"))),
         "commands" => bundle_contents().map_or(Ok(()), |c| bundled_cli(&c).map_err(step("setting up the kiri and docker commands"))),
-        "login" => agent().map(drop).map_err(step("starting the engine at login")),
+        "login" => agent_with_default(false).map(drop).map_err(step("starting the engine at login")),
         _ => Err(io::Error::new(io::ErrorKind::InvalidInput, format!("no setup step {name}"))),
     }
 }
@@ -259,7 +260,12 @@ pub fn run(args: &[String]) -> io::Result<()> {
         if is_homebrew_service_active() && !plist.is_file() {
             println!("kiri daemon is managed by brew services ({HOMEBREW_AGENT})");
         } else {
-            println!("kiri daemon starts at login ({})", plist.display());
+            let off = std::fs::read_to_string(&plist).ok().and_then(|x| plist_run_at_load(&x)) == Some(false);
+            if off {
+                println!("kiri daemon is installed but does not start at sign-in ({})", plist.display());
+            } else {
+                println!("kiri daemon starts at login ({})", plist.display());
+            }
         }
     }
     match builder() {
@@ -1002,6 +1008,7 @@ fn is_kiri_forge_target(target: &Path, state_dir: Option<&Path>) -> bool {
 }
 
 const FORGE_CLI_NAMES: &[&str] = &["kiri-forge", "kfg"];
+const CRED_HELPER_NAMES: &[&str] = &["docker-credential-osxkeychain"];
 
 fn ensure_forge_cli_link_one(ours: &Path, name: &str, app_kiri: &Path, state_dir: Option<&Path>) {
     let forge_link = ours.join(name);
@@ -1030,6 +1037,12 @@ fn ensure_forge_cli_link(ours: &Path, app_kiri: &Path, state_dir: Option<&Path>)
     }
 }
 
+fn ensure_cred_helper_link(ours: &Path, app_kiri: &Path, state_dir: Option<&Path>) {
+    for &name in CRED_HELPER_NAMES {
+        ensure_forge_cli_link_one(ours, name, app_kiri, state_dir);
+    }
+}
+
 /// Links `kiri` and the app's `docker` into `~/.kiri/bin`, puts that
 /// directory on PATH, links Kiri's Compose and buildx plugins into
 /// `~/.docker/cli-plugins` only where no plugin of that name is already found,
@@ -1048,6 +1061,7 @@ fn bundled_cli(contents: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(&app_kiri, &kiri)?;
     let state = home().ok().map(|h| h.join(crate::flavor::STATE.get()));
     ensure_forge_cli_link(&ours, &app_kiri, state.as_deref());
+    ensure_cred_helper_link(&ours, &app_kiri, state.as_deref());
     let brew_linked = !dev() && homebrew_links_this_app(&app_kiri);
     // Kiri Dev's commands are run by path: ~/.kiri-dev/bin/kiri.
     // When Homebrew's cask `binary` stanza already links `kiri` on PATH to
@@ -1251,10 +1265,21 @@ fn clean_kiri_plugin_dirs_in_config(config_path: &Path, our_plugins: Option<&Pat
     Ok(remaining)
 }
 
+/// True only when `path` is a symbolic link whose target is confirmed missing
+/// (`NotFound`). Permission errors, symlink loops (`ELOOP`), regular files,
+/// directories, and live symlinks all return false so Kiri never replaces an
+/// ambiguous or live external plugin.
+fn is_confirmed_dangling_symlink(path: &Path, meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink() && matches!(path.try_exists(), Ok(false))
+}
+
 /// Removes any Kiri entry left in `cliPluginsExtraDirs` by an earlier setup,
 /// then links each plugin Kiri ships into `docker_dir/cli-plugins` only when
-/// the Docker CLI would find no plugin of that name. An existing non-Kiri
-/// plugin is left untouched and reported in one plain line.
+/// the Docker CLI would find no live plugin of that name. A confirmed dangling
+/// symlink (e.g. left behind after uninstalling OrbStack or Docker Desktop) is
+/// replaced or removed to yield to a live external plugin, while any live
+/// external plugin, regular file, or ambiguous entry is left untouched and
+/// reported in one plain line.
 fn setup_cli_plugins_in(
     docker_dir: &Path,
     plugins_src: &Path,
@@ -1273,20 +1298,22 @@ fn setup_cli_plugins_in(
         }
         let dst = user_plugins_dir.join(name);
 
-        let existing_kiri_target = match std::fs::symlink_metadata(&dst) {
+        let (existing_kiri_target, existing_dangling) = match std::fs::symlink_metadata(&dst) {
             Ok(meta) => {
                 if meta.file_type().is_symlink()
                     && let Ok(target) = std::fs::read_link(&dst)
                     && is_kiri_plugin_target(&dst, &target, Some(plugins_src), extra_kiri_dirs)
                 {
-                    Some(target)
+                    (Some(target), false)
+                } else if is_confirmed_dangling_symlink(&dst, &meta) {
+                    (None, true)
                 } else {
                     let origin = plugin_origin(&dst);
                     writeln!(out, "{name}: keeping existing plugin ({})", origin.display())?;
                     continue;
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (None, false),
             Err(e) => return Err(e),
         };
 
@@ -1307,7 +1334,7 @@ fn setup_cli_plugins_in(
                 true
             });
         if let Some(existing) = found_elsewhere {
-            if existing_kiri_target.is_some() {
+            if existing_kiri_target.is_some() || existing_dangling {
                 std::fs::remove_file(&dst)?;
             }
             let origin = plugin_origin(&existing);
@@ -1726,11 +1753,22 @@ fn uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
+/// KeepAlive for a LaunchAgent that starts at sign-in: restarted after a crash,
+/// never after a clean exit. launchd.plist(5): `SuccessfulExit` implies
+/// RunAtLoad true, so this must not be used while RunAtLoad is false.
+const KEEP_ALIVE_ON: &str = "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>";
+/// KeepAlive for a LaunchAgent that must not start at sign-in (Off): restarted
+/// after a crash only, and RunAtLoad false is honoured.
+const KEEP_ALIVE_OFF: &str = "<key>KeepAlive</key><dict><key>Crashed</key><true/></dict>";
+
 /// A LaunchAgent for `kiri daemon`: started at login when `run_at_load` is
-/// true, restarted if it crashes, never restarted after a clean exit.
+/// true, restarted if it crashes, never restarted after a clean exit. When
+/// `run_at_load` is false the job is not started at load (KeepAlive then only
+/// covers crashes, as `SuccessfulExit` would force RunAtLoad on).
 pub(crate) fn agent_plist_xml(exe: &Path, log: &Path, run_at_load: bool) -> String {
     let esc = |p: &Path| p.to_string_lossy().replace('&', "&amp;").replace('<', "&lt;");
     let run = if run_at_load { "true" } else { "false" };
+    let keep = if run_at_load { KEEP_ALIVE_ON } else { KEEP_ALIVE_OFF };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1740,7 +1778,7 @@ pub(crate) fn agent_plist_xml(exe: &Path, log: &Path, run_at_load: bool) -> Stri
   <key>AssociatedBundleIdentifiers</key><array><string>{APP_ID}</string></array>
   <key>ProgramArguments</key><array><string>{}</string><string>daemon</string></array>
   <key>RunAtLoad</key><{run}/>
-  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  {keep}
   <key>ProcessType</key><string>Interactive</string>
   <key>StandardOutPath</key><string>{}</string>
   <key>StandardErrorPath</key><string>{}</string>
@@ -1753,6 +1791,16 @@ pub(crate) fn agent_plist_xml(exe: &Path, log: &Path, run_at_load: bool) -> Stri
     )
 }
 
+/// The LaunchAgent plist to write for `exe`: it keeps `RunAtLoad` from the
+/// plist already on disk (`existing`), so setting the login step up again does
+/// not undo a person's choice, and uses `default_run_at_load` when there is no
+/// readable plist yet (`false` on first launch so closing before the welcome
+/// choice never enables sign-in startup, `true` for explicit `kiri setup`).
+pub(crate) fn agent_plist_for(exe: &Path, log: &Path, existing: Option<&str>, default_run_at_load: bool) -> String {
+    let run_at_load = existing.and_then(plist_run_at_load).unwrap_or(default_run_at_load);
+    agent_plist_xml(exe, log, run_at_load)
+}
+
 /// Reads `<key>RunAtLoad</key>` from a LaunchAgent plist.
 pub(crate) fn plist_run_at_load(xml: &str) -> Option<bool> {
     let rest = xml.split_once("<key>RunAtLoad</key>")?.1.trim_start();
@@ -1763,6 +1811,31 @@ pub(crate) fn plist_run_at_load(xml: &str) -> Option<bool> {
     } else {
         None
     }
+}
+
+/// Flips RunAtLoad in Kiri's own LaunchAgent plist and rewrites its KeepAlive
+/// dict to match (`SuccessfulExit false` when on, `Crashed true` when off), so
+/// an Off is honoured at load, including for plists older versions wrote with
+/// `SuccessfulExit false` beside RunAtLoad false. A KeepAlive that is neither
+/// of those dicts is left alone.
+pub(crate) fn set_agent_plist_run_at_load(xml: &str, on: bool) -> Option<String> {
+    let flipped = set_plist_run_at_load(xml, on)?;
+    let key = "<key>KeepAlive</key>";
+    let Some(k) = flipped.find(key) else { return Some(flipped) };
+    let start = k + key.len();
+    let rest = &flipped[start..];
+    let dict_at = start + (rest.len() - rest.trim_start().len());
+    if !flipped[dict_at..].starts_with("<dict>") {
+        return Some(flipped);
+    }
+    let Some(len) = flipped[dict_at..].find("</dict>") else { return Some(flipped) };
+    let end = dict_at + len + "</dict>".len();
+    let body = &flipped[dict_at..end];
+    if !body.contains("<key>SuccessfulExit</key>") && !body.contains("<key>Crashed</key>") {
+        return Some(flipped);
+    }
+    let keep = if on { KEEP_ALIVE_ON } else { KEEP_ALIVE_OFF };
+    Some(format!("{}{}{}", &flipped[..k], keep, &flipped[end..]))
 }
 
 /// Flips `<key>RunAtLoad</key>` in a LaunchAgent plist between `<true/>` and `<false/>`.
@@ -1861,7 +1934,7 @@ pub fn start_at_login() -> bool {
 /// Updates `RunAtLoad` in `path` (or writes a valid LaunchAgent plist when missing).
 pub(crate) fn set_start_at_login_at(path: &Path, exe: &Path, log: &Path, on: bool) -> io::Result<()> {
     if let Ok(xml) = std::fs::read_to_string(path)
-        && let Some(updated) = set_plist_run_at_load(&xml, on)
+        && let Some(updated) = set_agent_plist_run_at_load(&xml, on)
     {
         return std::fs::write(path, updated);
     }
@@ -1928,8 +2001,10 @@ fn kickstart_or_bootstrap(job: &str, plist_path: &Path) -> io::Result<bool> {
     if !plist_path.is_file() {
         return Ok(false);
     }
-    // Not loaded: bootstrap it, then kickstart it (when RunAtLoad is false,
-    // bootstrap loads the job without starting it).
+    // Not loaded: bootstrap it, then kickstart it. Bootstrap starts the job
+    // when RunAtLoad is true; with RunAtLoad false (and a KeepAlive that does
+    // not imply it, see KEEP_ALIVE_OFF) it only loads it, so the kickstart is
+    // what starts it.
     let loaded = Command::new("/bin/launchctl")
         .args(["bootstrap", &format!("gui/{}", uid())])
         .arg(plist_path)
@@ -1950,7 +2025,15 @@ fn kickstart_or_bootstrap(job: &str, plist_path: &Path) -> io::Result<bool> {
 
 /// A LaunchAgent for `kiri daemon`: started at login, restarted if it
 /// crashes, never restarted after a clean exit.
+fn agent_plist_from_disk(exe: &Path, log: &Path, path: &Path, default_run_at_load: bool) -> String {
+    agent_plist_for(exe, log, std::fs::read_to_string(path).ok().as_deref(), default_run_at_load)
+}
+
 fn agent() -> io::Result<PathBuf> {
+    agent_with_default(true)
+}
+
+fn agent_with_default(default_run_at_load: bool) -> io::Result<PathBuf> {
     let h = home()?;
     let exe = persisted_exe()?;
     if let AgentSelection::Homebrew(brew_plist) = select_login_agent(&h, &exe, dev(), launchctl_job_loaded) {
@@ -1969,8 +2052,9 @@ fn agent() -> io::Result<PathBuf> {
         return Ok(brew_plist);
     }
     let log = h.join(crate::flavor::STATE.get()).join("daemon.log");
-    let plist = agent_plist_xml(&exe, &log, true);
     let path = agent_plist()?;
+    // Keep a person's choice: an existing plist's RunAtLoad survives this rewrite.
+    let plist = agent_plist_from_disk(&exe, &log, &path, default_run_at_load);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -1993,7 +2077,23 @@ fn agent() -> io::Result<PathBuf> {
     if !ok {
         return Err(io::Error::other(format!("launchctl could not load {}", path.display())));
     }
+    // With RunAtLoad false (Off) bootstrap only loads the job, so start it:
+    // a running engine stopped by the bootout above must come back. Without
+    // -k, kickstart leaves a job that RunAtLoad already started alone.
+    kickstart_agent("/bin/launchctl", &format!("gui/{}/{AGENT}", uid()))?;
     Ok(path)
+}
+
+fn kickstart_agent(launchctl: &str, job: &str) -> io::Result<()> {
+    let status = Command::new(launchctl)
+        .args(["kickstart", job])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!("launchctl could not start {job}: {status}")));
+    }
+    Ok(())
 }
 
 /// Starts the engine through the LaunchAgent, loading it first if launchd
@@ -2047,6 +2147,32 @@ fn agent_runs_this() -> io::Result<bool> {
     let exe = std::env::current_exe().map(|e| e.canonicalize().unwrap_or(e))?;
     let xml = std::fs::read_to_string(agent_plist()?)?;
     Ok(plist_runs_exe(&xml, &exe))
+}
+
+/// An Off plist an older Kiri wrote has RunAtLoad false beside KeepAlive
+/// `SuccessfulExit false`, which launchd reads as RunAtLoad true. Returns the
+/// plist with the KeepAlive that honours the Off, or None when there is
+/// nothing to change (On, no readable RunAtLoad, or already converted).
+pub(crate) fn converted_old_off_plist(xml: &str) -> Option<String> {
+    if plist_run_at_load(xml) != Some(false) {
+        return None;
+    }
+    set_agent_plist_run_at_load(xml, false).filter(|new| new != xml)
+}
+
+/// Rewrites an old-style Off plist on disk (see `converted_old_off_plist`).
+/// launchd reads it at the next sign-in, so the running daemon is left alone.
+fn convert_old_off_agent() -> io::Result<()> {
+    let path = agent_plist()?;
+    let xml = match std::fs::read_to_string(&path) {
+        Ok(x) => x,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    match converted_old_off_plist(&xml) {
+        Some(new) => std::fs::write(&path, new),
+        None => Ok(()),
+    }
 }
 
 /// Adds the app's name to a LaunchAgent written by an older Kiri. launchd
@@ -2122,7 +2248,7 @@ fn uninstall() -> io::Result<()> {
     let _ = std::fs::remove_file(bin_dir()?.join("docker"));
     let _ = std::fs::remove_file(bin_dir()?.join("kiri"));
     let state = home().ok().map(|h| h.join(crate::flavor::STATE.get()));
-    for &name in FORGE_CLI_NAMES {
+    for &name in FORGE_CLI_NAMES.iter().chain(CRED_HELPER_NAMES.iter()) {
         let forge_link = bin_dir()?.join(name);
         if let Ok(meta) = std::fs::symlink_metadata(&forge_link)
             && meta.file_type().is_symlink()
@@ -2475,6 +2601,154 @@ mod tests {
     }
 
     #[test]
+    fn kickstart_reports_failure_after_bootstrap() {
+        let job = "gui/501/dev.kiri.daemon";
+        super::kickstart_agent("/usr/bin/true", job).unwrap();
+        assert!(super::kickstart_agent("/usr/bin/false", job).unwrap_err().to_string().contains(job));
+        assert_eq!(super::kickstart_agent("/does/not/exist", job).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+
+    /// #1055: setting the login step up again (Try again, `kiri setup`, a moved
+    /// app) rewrote the plist with RunAtLoad true, undoing a person's Off.
+    #[test]
+    fn rewriting_the_launch_agent_keeps_run_at_load_off() {
+        let exe = std::path::Path::new("/Applications/Kiri.app/Contents/MacOS/kiri");
+        let log = std::path::Path::new("/tmp/kiri-daemon.log");
+        let off = super::agent_plist_xml(exe, log, false);
+        let moved = std::path::Path::new("/Users/x/Kiri.app/Contents/MacOS/kiri");
+        let again = super::agent_plist_for(moved, log, Some(&off), true);
+        assert_eq!(super::plist_run_at_load(&again), Some(false), "{again}");
+        assert!(again.contains("/Users/x/Kiri.app/Contents/MacOS/kiri"), "the new path is written: {again}");
+        let on = super::agent_plist_xml(exe, log, true);
+        assert_eq!(super::plist_run_at_load(&super::agent_plist_for(exe, log, Some(&on), false)), Some(true));
+        // First launch (default_run_at_load = false) leaves sign-in Off until chosen.
+        assert_eq!(super::plist_run_at_load(&super::agent_plist_for(exe, log, None, false)), Some(false));
+        assert_eq!(super::plist_run_at_load(&super::agent_plist_for(exe, log, Some("garbage"), false)), Some(false));
+        // Explicit `kiri setup` (default_run_at_load = true) starts at sign-in when no plist exists.
+        assert_eq!(super::plist_run_at_load(&super::agent_plist_for(exe, log, None, true)), Some(true));
+        assert_eq!(super::plist_run_at_load(&super::agent_plist_for(exe, log, Some("garbage"), true)), Some(true));
+    }
+
+    /// #1055: launchd.plist(5) says KeepAlive `SuccessfulExit` implies RunAtLoad
+    /// true, so an Off plist must not carry it or it still starts at sign-in.
+    fn keep_alive(xml: &str) -> String {
+        let at = xml.find("<key>KeepAlive</key>").expect("KeepAlive");
+        let rest = &xml[at..];
+        rest[..rest.find("</dict>").expect("dict end") + 7].to_string()
+    }
+
+    const OLD_OFF_PLIST: &str = "<plist><dict>\n  <key>RunAtLoad</key><false/>\n  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n  <key>ProcessType</key><string>Interactive</string>\n</dict></plist>\n";
+
+    #[test]
+    fn off_launch_agent_plist_has_no_successful_exit_keep_alive() {
+        let exe = std::path::Path::new("/Applications/Kiri.app/Contents/MacOS/kiri");
+        let log = std::path::Path::new("/tmp/kiri-daemon.log");
+        let off = super::agent_plist_xml(exe, log, false);
+        assert_eq!(super::plist_run_at_load(&off), Some(false));
+        assert!(!off.contains("SuccessfulExit"), "{off}");
+        assert_eq!(keep_alive(&off), "<key>KeepAlive</key><dict><key>Crashed</key><true/></dict>");
+        let on = super::agent_plist_xml(exe, log, true);
+        assert_eq!(keep_alive(&on), "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>");
+        assert!(!on.contains("Crashed"), "{on}");
+        assert_eq!(super::plist_run_at_load(&on), Some(true));
+    }
+
+    #[test]
+    fn flipping_an_old_style_launch_agent_plist_to_off_converts_keep_alive() {
+        let off = super::set_agent_plist_run_at_load(OLD_OFF_PLIST, false).unwrap();
+        assert_eq!(super::plist_run_at_load(&off), Some(false), "{off}");
+        assert!(!off.contains("SuccessfulExit"), "{off}");
+        assert_eq!(keep_alive(&off), "<key>KeepAlive</key><dict><key>Crashed</key><true/></dict>");
+        assert!(off.contains("<key>ProcessType</key><string>Interactive</string>"), "{off}");
+        // On again, and a second Off, are stable.
+        let on = super::set_agent_plist_run_at_load(&off, true).unwrap();
+        assert_eq!(super::plist_run_at_load(&on), Some(true), "{on}");
+        assert_eq!(keep_alive(&on), "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>");
+        assert_eq!(super::set_agent_plist_run_at_load(&off, false).unwrap(), off);
+    }
+
+    #[test]
+    fn launch_agent_plist_on_off_on_round_trips() {
+        let exe = std::path::Path::new("/Applications/Kiri.app/Contents/MacOS/kiri");
+        let log = std::path::Path::new("/tmp/kiri-daemon.log");
+        let on = super::agent_plist_xml(exe, log, true);
+        let off = super::set_agent_plist_run_at_load(&on, false).unwrap();
+        assert_eq!(off, super::agent_plist_xml(exe, log, false));
+        assert_eq!(super::set_agent_plist_run_at_load(&off, true).unwrap(), on);
+    }
+
+    #[test]
+    fn rewriting_the_launch_agent_converts_an_old_off_plist() {
+        let exe = std::path::Path::new("/Applications/Kiri.app/Contents/MacOS/kiri");
+        let log = std::path::Path::new("/tmp/kiri-daemon.log");
+        let again = super::agent_plist_for(exe, log, Some(OLD_OFF_PLIST), true);
+        assert_eq!(super::plist_run_at_load(&again), Some(false), "{again}");
+        assert!(!again.contains("SuccessfulExit"), "{again}");
+        assert!(again.contains("<key>Crashed</key><true/>"), "{again}");
+        let off = super::agent_plist_xml(exe, log, false);
+        let kept = super::agent_plist_for(exe, log, Some(&off), true);
+        assert_eq!(kept, off);
+    }
+
+    #[test]
+    fn set_start_at_login_at_keeps_keep_alive_in_step_on_disk() {
+        let d = scratch("plist-keepalive");
+        let exe = std::path::Path::new("/Applications/Kiri.app/Contents/MacOS/kiri");
+        let log = d.join(".kiri/daemon.log");
+        let off_ka = "<key>KeepAlive</key><dict><key>Crashed</key><true/></dict>";
+        let on_ka = "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>";
+        for (name, old) in [("fresh", None), ("old-style", Some(OLD_OFF_PLIST))] {
+            let path = d.join(name).join("dev.kiri.daemon.plist");
+            if let Some(x) = old {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, x).unwrap();
+            }
+            for (on, ka) in [(false, off_ka), (true, on_ka), (false, off_ka)] {
+                super::set_start_at_login_at(&path, exe, &log, on).unwrap();
+                let saved = std::fs::read_to_string(&path).unwrap();
+                assert_eq!(super::plist_run_at_load(&saved), Some(on), "{name}: {saved}");
+                assert_eq!(keep_alive(&saved), ka, "{name} on={on}: {saved}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn first_launch_converts_only_an_old_style_off_plist() {
+        let exe = std::path::Path::new("/Applications/Kiri.app/Contents/MacOS/kiri");
+        let log = std::path::Path::new("/tmp/kiri-daemon.log");
+        let new = super::converted_old_off_plist(OLD_OFF_PLIST).expect("converted");
+        assert_eq!(super::plist_run_at_load(&new), Some(false), "{new}");
+        assert_eq!(keep_alive(&new), "<key>KeepAlive</key><dict><key>Crashed</key><true/></dict>");
+        assert!(!new.contains("SuccessfulExit"), "{new}");
+        let on = super::agent_plist_xml(exe, log, true);
+        assert_eq!(super::converted_old_off_plist(&on), None);
+        let off = super::agent_plist_xml(exe, log, false);
+        assert_eq!(super::converted_old_off_plist(&off), None);
+        assert_eq!(super::converted_old_off_plist(&new), None);
+        assert_eq!(super::converted_old_off_plist("garbage"), None);
+    }
+
+    #[test]
+    fn agent_builds_its_plist_from_the_one_on_disk() {
+        let d = scratch("agent-plist-disk");
+        let exe = std::path::Path::new("/Applications/Kiri.app/Contents/MacOS/kiri");
+        let log = std::path::Path::new("/tmp/kiri-daemon.log");
+        let path = d.join("dev.kiri.daemon.plist");
+        // No file on first launch: Off until chosen in welcome.
+        let fresh_first = super::agent_plist_from_disk(exe, log, &path, false);
+        assert_eq!(super::plist_run_at_load(&fresh_first), Some(false));
+        // No file under explicit `kiri setup`: On.
+        let fresh_cli = super::agent_plist_from_disk(exe, log, &path, true);
+        assert_eq!(super::plist_run_at_load(&fresh_cli), Some(true));
+        // Old-style Off on disk: stays Off, with the KeepAlive that honours it.
+        std::fs::write(&path, OLD_OFF_PLIST).unwrap();
+        let kept = super::agent_plist_from_disk(exe, log, &path, true);
+        assert_eq!(kept, super::agent_plist_xml(exe, log, false));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn launch_agent_plist_run_at_load_generates_parses_and_toggles() {
         let d = scratch("plist");
         let exe = std::path::Path::new("/Applications/Kiri.app/Contents/MacOS/kiri");
@@ -2489,11 +2763,11 @@ mod tests {
         assert_eq!(super::plist_run_at_load(&xml_off), Some(false));
         assert!(xml_off.contains("<key>RunAtLoad</key><false/>"));
 
-        let flipped_off = super::set_plist_run_at_load(&xml_on, false).unwrap();
+        let flipped_off = super::set_agent_plist_run_at_load(&xml_on, false).unwrap();
         assert_eq!(flipped_off, xml_off);
         assert_eq!(super::plist_run_at_load(&flipped_off), Some(false));
 
-        let flipped_on = super::set_plist_run_at_load(&flipped_off, true).unwrap();
+        let flipped_on = super::set_agent_plist_run_at_load(&flipped_off, true).unwrap();
         assert_eq!(flipped_on, xml_on);
         assert_eq!(super::plist_run_at_load(&flipped_on), Some(true));
 
@@ -2635,6 +2909,29 @@ mod tests {
         super::ensure_forge_cli_link(&ours, &app_kiri, Some(&state));
         assert_eq!(std::fs::read_link(&link).unwrap(), ext);
         assert_eq!(std::fs::read_link(&kfg_link).unwrap(), ext_kfg);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ensure_cred_helper_link_installs_multicall_and_preserves_external() {
+        let d = scratch("cred-helper-link");
+        let ours = d.join("bin");
+        let state = d.join(".kiri");
+        let app_kiri = d.join("Applications/Kiri.app/Contents/MacOS/kiri");
+        std::fs::create_dir_all(&ours).unwrap();
+        std::fs::create_dir_all(app_kiri.parent().unwrap()).unwrap();
+        std::fs::write(&app_kiri, "").unwrap();
+
+        super::ensure_cred_helper_link(&ours, &app_kiri, Some(&state));
+        let link = ours.join("docker-credential-osxkeychain");
+        assert_eq!(std::fs::read_link(&link).unwrap(), app_kiri);
+
+        // External standalone credential helper symlink (e.g. Homebrew) is preserved.
+        let ext = std::path::PathBuf::from("/opt/homebrew/bin/docker-credential-osxkeychain");
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&ext, &link).unwrap();
+        super::ensure_cred_helper_link(&ours, &app_kiri, Some(&state));
+        assert_eq!(std::fs::read_link(&link).unwrap(), ext);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -2840,41 +3137,83 @@ mod tests {
         let _ = std::fs::remove_dir_all(&h);
     }
 
-    // #1042: a dangling link pointing into a removed Kiri install is replaced,
-    // while someone else's link (even dangling) or regular file is never replaced.
+    // #1042, #1475: confirmed dangling plugin symlinks (whether Kiri's or left
+    // behind by a removed engine like OrbStack) are replaced with Kiri's link
+    // (or removed to yield to a live external plugin), while live external
+    // links, regular files, and symlink loops are never replaced.
     #[test]
-    fn replaces_dangling_kiri_link_but_never_someone_elses() {
-        let h = scratch("1042-dangling");
+    fn replaces_dangling_plugin_links_but_preserves_live_files_and_loops() {
+        let h = scratch("1475-dangling");
         let docker_dir = h.join(".docker");
         let cli_plugins = docker_dir.join("cli-plugins");
         let kiri_plugins = h.join("Applications/Kiri.app/Contents/Resources/bin/cli-plugins");
         make_fake_plugins(&kiri_plugins);
         std::fs::create_dir_all(&cli_plugins).unwrap();
 
-        // Dangling Kiri.app and Kiri Lite links -> both replaced with current Kiri.
-        std::os::unix::fs::symlink("/Volumes/Gone/Kiri.app/Contents/Resources/bin/cli-plugins/docker-compose", cli_plugins.join("docker-compose")).unwrap();
-        std::os::unix::fs::symlink("/Users/u/Library/Application Support/Kiri/cli/cli-plugins/docker-buildx", cli_plugins.join("docker-buildx")).unwrap();
+        // (a) Dangling Kiri.app and Kiri Lite links -> both replaced with current Kiri.
+        std::os::unix::fs::symlink(h.join("Gone/Kiri.app/Contents/Resources/bin/cli-plugins/docker-compose"), cli_plugins.join("docker-compose")).unwrap();
+        std::os::unix::fs::symlink(h.join("Library/Application Support/Kiri/cli/cli-plugins/docker-buildx"), cli_plugins.join("docker-buildx")).unwrap();
         let mut out = Vec::new();
         super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[], &mut out).unwrap();
         assert_eq!(std::fs::read_link(cli_plugins.join("docker-compose")).unwrap(), kiri_plugins.join("docker-compose"));
         assert_eq!(std::fs::read_link(cli_plugins.join("docker-buildx")).unwrap(), kiri_plugins.join("docker-buildx"));
         assert!(out.is_empty(), "{:?}", String::from_utf8_lossy(&out));
 
-        // Someone else's dangling link + someone else's regular file -> never replaced.
+        // (b) Foreign dangling symlinks (absolute OrbStack target + relative dangling
+        //     target) -> both replaced with Kiri's links when no live external exists.
         std::fs::remove_file(cli_plugins.join("docker-compose")).unwrap();
         std::fs::remove_file(cli_plugins.join("docker-buildx")).unwrap();
-        let foreign_dangling = std::path::PathBuf::from("/Applications/OrbStack.app/Contents/MacOS/xbin/docker-compose");
-        std::os::unix::fs::symlink(&foreign_dangling, cli_plugins.join("docker-compose")).unwrap();
+        let orb_missing = h.join("Applications/OrbStack.app/Contents/MacOS/xbin/docker-compose");
+        std::os::unix::fs::symlink(&orb_missing, cli_plugins.join("docker-compose")).unwrap();
+        std::os::unix::fs::symlink("../missing-engine/docker-buildx", cli_plugins.join("docker-buildx")).unwrap();
+        let mut out_dangling = Vec::new();
+        super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[], &mut out_dangling).unwrap();
+        assert_eq!(std::fs::read_link(cli_plugins.join("docker-compose")).unwrap(), kiri_plugins.join("docker-compose"));
+        assert_eq!(std::fs::read_link(cli_plugins.join("docker-buildx")).unwrap(), kiri_plugins.join("docker-buildx"));
+        assert!(out_dangling.is_empty(), "{:?}", String::from_utf8_lossy(&out_dangling));
+        // Repeat setup is idempotent.
+        let mut out_repeat = Vec::new();
+        super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[], &mut out_repeat).unwrap();
+        assert!(out_repeat.is_empty());
+
+        // (c) Dangling foreign link yields to a live system plugin (removes the broken
+        //     user link instead of shadowing the live system plugin).
+        let sys_dir = h.join("opt/homebrew/lib/docker/cli-plugins");
+        std::fs::create_dir_all(&sys_dir).unwrap();
+        std::fs::write(sys_dir.join("docker-compose"), b"brew-compose").unwrap();
+        std::fs::remove_file(cli_plugins.join("docker-compose")).unwrap();
+        std::os::unix::fs::symlink(&orb_missing, cli_plugins.join("docker-compose")).unwrap();
+        let mut out_sys = Vec::new();
+        super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[sys_dir.as_path()], &mut out_sys).unwrap();
+        assert!(std::fs::symlink_metadata(cli_plugins.join("docker-compose")).is_err(), "dangling link must be removed when live system plugin exists");
+        assert!(String::from_utf8(out_sys).unwrap().contains("docker-compose"));
+
+        // (d) Live foreign link, regular file, and symlink loop -> never replaced.
+        let live_foreign = h.join("other/docker-compose");
+        std::fs::create_dir_all(live_foreign.parent().unwrap()).unwrap();
+        std::fs::write(&live_foreign, b"live-foreign-compose").unwrap();
+        std::os::unix::fs::symlink(&live_foreign, cli_plugins.join("docker-compose")).unwrap();
+        std::fs::remove_file(cli_plugins.join("docker-buildx")).unwrap();
         std::fs::write(cli_plugins.join("docker-buildx"), b"custom-buildx").unwrap();
 
         let mut out2 = Vec::new();
         super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[], &mut out2).unwrap();
-        assert_eq!(std::fs::read_link(cli_plugins.join("docker-compose")).unwrap(), foreign_dangling);
+        assert_eq!(std::fs::read_link(cli_plugins.join("docker-compose")).unwrap(), live_foreign);
         assert_eq!(std::fs::read(cli_plugins.join("docker-buildx")).unwrap(), b"custom-buildx");
         let printed2 = String::from_utf8(out2).unwrap();
         assert_eq!(printed2.lines().count(), 2, "{printed2:?}");
-        assert!(printed2.contains("docker-compose") && printed2.contains("OrbStack.app"), "{printed2:?}");
-        assert!(printed2.contains("docker-buildx") && printed2.contains(&cli_plugins.join("docker-buildx").display().to_string()), "{printed2:?}");
+        assert!(printed2.contains("docker-compose"), "{printed2:?}");
+        assert!(printed2.contains("docker-buildx"), "{printed2:?}");
+
+        // Symlink loop (try_exists -> Err(ELOOP)) must be preserved, not treated as NotFound.
+        let loop_b = h.join("loop-b");
+        std::fs::remove_file(cli_plugins.join("docker-compose")).unwrap();
+        std::os::unix::fs::symlink(&loop_b, cli_plugins.join("docker-compose")).unwrap();
+        std::os::unix::fs::symlink(cli_plugins.join("docker-compose"), &loop_b).unwrap();
+        let mut out_loop = Vec::new();
+        super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[], &mut out_loop).unwrap();
+        assert_eq!(std::fs::read_link(cli_plugins.join("docker-compose")).unwrap(), loop_b);
+        assert!(String::from_utf8(out_loop).unwrap().contains("docker-compose"));
 
         let _ = std::fs::remove_dir_all(&h);
     }

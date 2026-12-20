@@ -372,7 +372,7 @@ fn accept(hub: &Arc<Hub>, first: Pipe, mode: Mode) {
             log(&format!("{name} connect: {e}"));
         } else {
             let hub = hub.clone();
-            thread::spawn(move || serve(&hub, pipe));
+            crate::win::spawn_logged("kiri-pipe-conn", move || serve(&hub, pipe));
         }
         // Every instance in use: wait for a client to go.
         let mut warned = false;
@@ -697,7 +697,7 @@ fn strip_win32_prefix(path: &str) -> &str {
     path
 }
 
-/// Matches `path` only when it lies inside one of `roots` (Program Files) with
+/// Matches `path` only when it lies inside one of `roots` (`engine_dirs`) with
 /// no `..` components and its file name is in `OTHER_ENGINES`.
 fn engine_at_path(path: &str, roots: &[String]) -> Option<&'static str> {
     let norm = strip_win32_prefix(path).replace('/', "\\");
@@ -790,8 +790,10 @@ unsafe fn wide_to_string(ptr: *const u16) -> Option<String> {
     }
 }
 
-/// Trusted Program Files install directories from the Windows shell API.
-fn program_files_dirs() -> &'static [String] {
+/// Where other engines are installed machine-wide, from the Windows shell API
+/// (Program Files). Kept strictly to admin-writable roots so unverified
+/// user-writable paths never match system services or bypass Authenticode.
+fn engine_dirs() -> &'static [String] {
     static DIRS: OnceLock<Vec<String>> = OnceLock::new();
     DIRS.get_or_init(|| {
         use windows_sys::Win32::System::Com::CoTaskMemFree;
@@ -815,6 +817,73 @@ fn program_files_dirs() -> &'static [String] {
         }
         dirs
     })
+}
+
+/// Where a per-user Docker Desktop install lives (`%LOCALAPPDATA%\Programs\DockerDesktop`).
+/// Because this folder is writable without elevation, processes here are only
+/// accepted when validly Authenticode-signed by Docker Inc.
+fn user_docker_desktop_dir() -> &'static [String] {
+    static DIRS: OnceLock<Vec<String>> = OnceLock::new();
+    DIRS.get_or_init(|| {
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
+        use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath};
+        let mut dirs = Vec::new();
+        let mut ptr: windows_sys::core::PWSTR = std::ptr::null_mut();
+        // SAFETY: known folder GUID; `ptr` is freed with `CoTaskMemFree`.
+        let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, 0, &mut ptr) };
+        if hr == 0 && !ptr.is_null() {
+            // SAFETY: `SHGetKnownFolderPath` returned a NUL-terminated path.
+            if let Some(s) = unsafe { wide_to_string(ptr) }
+                && !s.is_empty()
+            {
+                dirs.push(s + r"\Programs\DockerDesktop");
+            }
+            // SAFETY: allocated by `SHGetKnownFolderPath`.
+            unsafe { CoTaskMemFree(ptr.cast()) };
+        }
+        dirs
+    })
+}
+
+/// Whether an Authenticode signer display name belongs to Docker Inc.
+fn is_docker_signer_name(name: &str) -> bool {
+    let trimmed = name.trim().trim_end_matches('.');
+    trimmed.eq_ignore_ascii_case("Docker Inc")
+}
+
+/// Verifies that `path` carries a Windows-trusted Authenticode signature from
+/// Docker Inc, without blocking on network revocation checks.
+fn signed_by_docker(path: &str) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    let p = std::path::Path::new(path);
+    // Open with `FILE_SHARE_READ` (1) only so the file cannot be written,
+    // deleted, or renamed between trust verification and signer extraction.
+    let Ok(file) = std::fs::OpenOptions::new().read(true).share_mode(1).open(p) else {
+        return false;
+    };
+    if !matches!(crate::update::win_verify_trust(p, Some(&file), false), Ok(true)) {
+        return false;
+    }
+    crate::update::authenticode_signer_name(p).is_ok_and(|name| is_docker_signer_name(&name))
+}
+
+fn signed_by_docker_cached(pid: u32, created: Option<u64>, path: &str) -> bool {
+    static CACHE: std::sync::LazyLock<Mutex<HashMap<(u32, u64), bool>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+    if let Some(t) = created {
+        let cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(&ok) = cache.get(&(pid, t)) {
+            return ok;
+        }
+    }
+    let ok = signed_by_docker(path);
+    if let Some(t) = created {
+        let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert((pid, t), ok);
+    }
+    ok
 }
 
 fn current_user_sid_cached() -> Option<&'static str> {
@@ -992,13 +1061,32 @@ fn inspect_process(pid: u32) -> ProcessInfo {
         }
         let created = handle_created_at(h);
         let info = match handle_image_path(h) {
-            Ok(path) => match engine_at_path(&path, program_files_dirs()) {
-                Some(engine) => resolve_engine_token(engine, created, check_process_token(h), || {
-                    let targets = HashSet::from([pid]);
-                    service_engine_for_pids(Some(&targets), None).is_some() || is_wts_system_session0(pid)
-                }),
-                None => ProcessInfo::Known { engine: None, created },
-            },
+            Ok(path) => {
+                let (matched, needs_docker_sig) = match engine_at_path(&path, engine_dirs()) {
+                    Some(engine) => (Some(engine), false),
+                    None => (engine_at_path(&path, user_docker_desktop_dir()), true),
+                };
+                match matched {
+                    Some(engine) => {
+                        let resolved = resolve_engine_token(engine, created, check_process_token(h), || {
+                            if needs_docker_sig {
+                                return false;
+                            }
+                            let targets = HashSet::from([pid]);
+                            service_engine_for_pids(Some(&targets), None).is_some() || is_wts_system_session0(pid)
+                        });
+                        if needs_docker_sig
+                            && matches!(resolved, ProcessInfo::Known { engine: Some(_), .. })
+                            && !signed_by_docker_cached(pid, created, &path)
+                        {
+                            ProcessInfo::Known { engine: None, created }
+                        } else {
+                            resolved
+                        }
+                    }
+                    None => ProcessInfo::Known { engine: None, created },
+                }
+            }
             Err(err) if err == ERROR_ACCESS_DENIED => ProcessInfo::Denied,
             Err(_) => ProcessInfo::Gone,
         };
@@ -1113,7 +1201,7 @@ fn service_engine_for_pids(target_pids: Option<&HashSet<u32>>, seen_services: Op
                     if let (Some(account), Some(bin)) = (wide_to_string(cfg.lpServiceStartName), wide_to_string(cfg.lpBinaryPathName))
                         && is_system_service_account(&account)
                         && let Some(exe) = service_binary_path(&bin)
-                        && let Some(engine) = engine_at_path(exe, program_files_dirs())
+                        && let Some(engine) = engine_at_path(exe, engine_dirs())
                     {
                         found = Some(engine);
                     }
@@ -1845,7 +1933,10 @@ impl Bridge {
             }
             if kind == DIAL {
                 let b = self.clone();
-                thread::spawn(move || dialled(&b, id, &String::from_utf8_lossy(&data)));
+                if !crate::win::spawn_logged("kiri-dial", move || dialled(&b, id, &String::from_utf8_lossy(&data))) {
+                    // An empty answer is a refusal; `send` could block this thread.
+                    self.send_ctl(DIAL, id);
+                }
                 continue;
             }
             if kind == NOTE {
@@ -2325,7 +2416,8 @@ fn serve_shared(hub: &Hub, pipe: Arc<Pipe>) {
     let port_op = Arc::new(AtomicBool::new(false));
     let stopped_req = Arc::new(AtomicBool::new(false));
     let stop_seq = Arc::new(AtomicU64::new(0));
-    let (p, b, w, r, po, sr, ss) = (
+    let writer_done = Arc::new(AtomicBool::new(false));
+    let (p, b, w, r, po, sr, ss, wd) = (
         pipe.clone(),
         bridge.clone(),
         window.clone(),
@@ -2333,9 +2425,16 @@ fn serve_shared(hub: &Hub, pipe: Arc<Pipe>) {
         port_op.clone(),
         stopped_req.clone(),
         stop_seq.clone(),
+        writer_done.clone(),
     );
     let Ok(writer) = crate::win::spawn_thread("kiri-pipe-tx", move || {
-        to_client(&p, &rx, &queued, &b, w.as_deref().map(|w| (id, w)), &r, &po, &sr, &ss)
+        let ok = to_client(&p, &rx, &queued, &b, w.as_deref().map(|w| (id, w)), &r, &po, &sr, &ss);
+        wd.store(true, Ordering::SeqCst);
+        if let Some(ref w) = w {
+            w.close();
+        }
+        p.cancel();
+        ok
     }) else {
         if let Some(c) = bridge.conns.lock().unwrap_or_else(PoisonError::into_inner).remove(&id) {
             c.close_window();
@@ -2350,13 +2449,17 @@ fn serve_shared(hub: &Hub, pipe: Arc<Pipe>) {
     let mut buf = vec![0u8; 64 * 1024];
     let mut first_chunk = true;
     let end = loop {
+        if writer_done.load(Ordering::SeqCst) {
+            break CLOSE;
+        }
         let from_prefetch = prefetched.take();
         let chunk: &[u8] = match from_prefetch.as_deref() {
             Some(data) => data,
-            None => match pipe.read(&mut buf) {
+            None => match pipe.read_within(&mut buf, Some(Duration::from_millis(100))) {
                 Ok(0) => break EOF,
                 Ok(n) => &buf[..n],
-                // The client closed the pipe.
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
+                // The client closed the pipe, or `writer` finished and cancelled it.
                 Err(_) => break CLOSE,
             },
         };
@@ -2468,11 +2571,16 @@ fn dialled(bridge: &Arc<Bridge>, id: u32, name: &str) {
     }
     let done = Arc::new(AtomicBool::new(false));
     let (p, b, w, d) = (pipe.clone(), bridge.clone(), window.clone(), done.clone());
-    let writer = thread::spawn(move || {
+    let writer = crate::win::spawn_thread("kiri-dial-write", move || {
         to_pipe(&p, &rx, &queued, (&b, id, &w));
         d.store(true, Ordering::SeqCst);
         p.cancel();
     });
+    let Ok(writer) = writer else {
+        bridge.conns.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+        let _ = bridge.send(CLOSE, id, &[]);
+        return;
+    };
     let mut buf = vec![0u8; 64 * 1024];
     let end = loop {
         if done.load(Ordering::SeqCst) {
@@ -2600,7 +2708,12 @@ fn to_client(
                     crate::ports::after_container_op();
                 }
                 pipe.flush();
-                return !pipe.is_aborted() && pipe.write(&[]).is_ok();
+                let ok = !pipe.is_aborted() && pipe.write(&[]).is_ok();
+                if let Some((_, w)) = credit {
+                    w.close();
+                }
+                pipe.cancel();
+                return ok;
             }
             // Closed before a word: the bridge could not reach the engine
             // (and says why), the daemon closed it unanswered (no reason),
@@ -3562,6 +3675,22 @@ mod tests {
         assert_eq!(super::engine_at_path(r"\\?\UNC\server\share\Program Files\Docker\dockerd.exe", &roots), None);
         assert_eq!(super::engine_at_path(r"C:\Program Files\Docker\docker.exe", &roots), None);
 
+        // A Docker Desktop installed for this user only, and nothing beside it.
+        // `engine_dirs()` stays strictly Program Files; per-user installs live in
+        // `user_docker_desktop_dir()` and require a valid Docker Authenticode signature.
+        let own = vec![r"C:\Users\me\AppData\Local\Programs\DockerDesktop".to_owned()];
+        assert_eq!(super::engine_at_path(r"C:\Users\me\AppData\Local\Programs\DockerDesktop\resources\com.docker.backend.exe", &own), Some("com.docker.backend.exe"));
+        assert_eq!(super::engine_at_path(r"C:\Users\me\AppData\Local\Programs\Other\Docker Desktop.exe", &own), None);
+        assert!(!super::engine_dirs().iter().any(|d| d.ends_with(r"\AppData\Local\Programs\DockerDesktop")));
+        assert!(super::user_docker_desktop_dir().iter().any(|d| d.ends_with(r"\AppData\Local\Programs\DockerDesktop")));
+        assert!(super::is_docker_signer_name("Docker Inc"));
+        assert!(super::is_docker_signer_name("Docker Inc."));
+        assert!(super::is_docker_signer_name("docker inc"));
+        assert!(!super::is_docker_signer_name("Evil Docker Inc"));
+        assert!(!super::is_docker_signer_name(""));
+        let self_exe = std::env::current_exe().unwrap();
+        assert!(!super::signed_by_docker(&self_exe.to_string_lossy()), "unsigned test binary must not pass Docker Authenticode check");
+
         // Token trust: current user, SYSTEM, or elevated Administrators at >= Medium IL.
         let me = Some("S-1-5-21-1-2-3-1000");
         let other = "S-1-5-21-1-2-3-1001";
@@ -3592,7 +3721,7 @@ mod tests {
         assert!(!super::is_system_service_account(r".\otheruser"));
 
         // Live Windows queries succeed in this process.
-        assert!(!super::program_files_dirs().is_empty());
+        assert!(!super::engine_dirs().is_empty());
         assert!(super::current_user_sid_cached().is_some());
     }
 
@@ -4369,5 +4498,60 @@ mod tests {
         assert!(!gate.is_stopped() && !marker.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (#1325): when the engine closes its side (`EOF`) while a
+    /// byte-mode client (such as Node.js `net.connect`) keeps its sending side
+    /// open, `serve_shared` must end the pipe so the client receives EOF instead
+    /// of hanging forever.
+    #[test]
+    fn eof_from_bridge_closes_pipe_when_client_keeps_write_open() {
+        let (output, mut out) = std::io::pipe().unwrap();
+        let (mut input, to_bridge) = std::io::pipe().unwrap();
+        let killed = Arc::new(AtomicBool::new(false));
+        let held = out.try_clone().unwrap();
+        thread::spawn(move || {
+            let mut say = |kind, id, data: &[u8]| {
+                let _ = out.write_all(&header(kind, id, data.len()));
+                let _ = out.write_all(data);
+            };
+            say(ACK, 0, &[1]);
+            while let Ok(Some((kind, id, _))) = read_frame(&mut input) {
+                if kind == DATA {
+                    say(DATA, id, b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK");
+                    say(EOF, id, &[]);
+                }
+            }
+        });
+        let b = Bridge::over(Box::new(to_bridge), output, Box::new(Stub { killed, output: Some(held) }));
+        let (hub, _) = hub(move |_| b.clone());
+        // Run 25 back-to-back fast-EOF exchanges to exercise both the normal
+        // `CancelIoEx` path and the microsecond race where `to_client` finishes
+        // before `serve_shared` re-enters `read_within`.
+        for i in 0..25u32 {
+            let name = format!(r"\\.\pipe\kiri-test-1325-eof-{}-{i}", std::process::id());
+            let server = Pipe::create(&name, true).unwrap();
+            let h = hub.clone();
+            let srv = thread::spawn(move || {
+                server.connect().unwrap();
+                super::serve(&h, server);
+            });
+            // Open in default byte mode (no PIPE_READMODE_MESSAGE) and keep the
+            // write side open, matching Node.js `net.connect` / Testcontainers.
+            let mut client = std::fs::OpenOptions::new().read(true).write(true).open(&name).unwrap();
+            client.write_all(b"GET /_ping HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n").unwrap();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            thread::spawn(move || {
+                let mut reply = Vec::new();
+                let res = client.read_to_end(&mut reply).map(|_| reply);
+                let _ = done_tx.send(res);
+            });
+            let reply = done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|e| panic!("iter {i}: client hung waiting for EOF after bridge sent EOF (#1325): {e}"))
+                .expect("client read failed");
+            assert_eq!(String::from_utf8_lossy(&reply), "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK");
+            srv.join().unwrap();
+        }
     }
 }

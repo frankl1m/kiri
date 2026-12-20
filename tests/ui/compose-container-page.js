@@ -83,8 +83,8 @@ t("a loose container's page is as before: Containers › name, Remove", () => {
   eq(crumb(), ["link Containers", "solo"], "the breadcrumb");
   eq(acts().includes("Remove"), true, "Remove");
   click($c(".dacts [data-more]"));
-  eq(menu(), ["Open in Terminal", "Ports…", "Pause", "Remove (danger)"], "⋯");
-  eq([...document.querySelectorAll(".menu button")].map((b) => b.classList.contains("tm-sep")), [false, true, false, true], "⋯ separators");
+  eq(menu(), ["Open in Terminal", "Ports…", "Rename…", "Pause", "Remove (danger)"], "⋯");
+  eq([...document.querySelectorAll(".menu button")].map((b) => b.classList.contains("tm-sep")), [false, true, false, false, true], "⋯ separators");
   closeMenu();
   click(document.querySelector("#title [data-back]"));
   eq([ui.view, ui.detail, !!$c('tr[data-key="solo"]')], ["containers", null, true], "back to Containers");

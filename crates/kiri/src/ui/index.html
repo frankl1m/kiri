@@ -189,7 +189,7 @@ h2 .beta { vertical-align: 3px; }
 body.rail nav button { position: relative; }
 body.rail nav .sh-globes { position: absolute; top: 1px; inset-inline-end: 1px; transform: scale(.7); transform-origin: top right; }
 body.rail .vm { padding: 12px 0; place-items: center; cursor: pointer; }
-body.rail .vm dl, body.rail .vm-head span, body.rail #vm-toggle, body.rail .vm-sub { display: none; }
+body.rail .vm dl, body.rail .vm-head span, body.rail .vm-fold, body.rail #vm-toggle, body.rail .vm-sub { display: none; }
 /* Folded, the VM is a small dot whose live ring beats with the share dots. */
 body.rail .vm .dot { width: 6px; height: 6px; position: relative; box-shadow: none; }
 body.rail[data-vm=running] .vm .dot::after { content: ""; position: absolute; inset: 0; border-radius: 50%; background: var(--moss); --ring: 2.8; animation: var(--beat); pointer-events: none; }
@@ -240,7 +240,7 @@ body.rail .forgeout .ic { width: 26px; height: 26px; } body.rail .forgeout .ic s
 
 .vm { margin-top: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px; display: grid; gap: 10px;
       grid-template-columns: minmax(0, 1fr); min-width: 0; }
-.vm-head { display: flex; align-items: center; gap: 7px; font-weight: 600; }
+.vm-head { display: flex; align-items: center; gap: 6px; font-weight: 600; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); flex: none; }
 [data-vm=running] .dot { background: var(--moss); box-shadow: 0 0 0 3px color-mix(in srgb, var(--moss) 25%, transparent); }
 [data-vm=booting] .dot, [data-vm=waking] .dot, [data-vm=stopping] .dot, [data-vm=restarting] .dot { background: var(--sun); animation: pulse .8s infinite alternate; }
@@ -250,11 +250,17 @@ body.rail .forgeout .ic { width: 26px; height: 26px; } body.rail .forgeout .ic s
 /* The card never grows past the sidebar, and its words stay whole: when name and state don't fit
    side by side (Polish's "Maszyna wirtualna Linux", Kazakh's "Жұмыс істеп тұр"), the state moves
    to its own line, on the right; a name longer than its line wraps too. No word is cut. */
-.vm-head { min-width: 0; flex-wrap: wrap; row-gap: 2px; }
+.vm-head { min-width: 0; flex-wrap: wrap; row-gap: 2px; cursor: pointer; }
 /* The dot and the name are one piece, first on the line: a long name wraps beside its dot. */
 .vm-id { display: flex; align-items: baseline; gap: 7px; flex: 0 1 auto; min-width: 0; }  /* the dot on the name's first line */
 #vm-name { min-width: 0; overflow-wrap: break-word; }
 #vm-state { flex: 0 0 auto; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vm-fold { flex: none; width: 16px; height: 16px; padding: 0; border: 0; border-radius: 4px; background: none; color: var(--muted); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+.vm-fold:hover { color: var(--text); background: var(--hover); }
+.vm-fold svg { width: 12px; height: 12px; transition: transform .15s ease; }
+body:not(.rail) .vm.folded { padding: 9px 12px; gap: 0; }
+body:not(.rail) .vm.folded dl, body:not(.rail) .vm.folded .vm-sub, body:not(.rail) .vm.folded #vm-toggle { display: none; }
+body:not(.rail) .vm.folded .vm-fold svg { transform: rotate(180deg); }
 /* Both columns size to their words: a label wraps between words, a reading between its parts
    ("812 MB" / "/ 8 GB"), and neither is ever split inside a number or a unit. */
 .vm dl { display: grid; grid-template-columns: auto auto; justify-content: space-between; gap: 3px 10px; font-size: var(--fs); }
@@ -430,8 +436,8 @@ tr[data-pick] { scroll-margin: 34px 0 4px; }
 .pp .faint { color: var(--faint); }
 .pp-badge { display: inline-flex; align-items: center; margin-inline-start: 6px; padding: 0 6px; height: 16px; border-radius: 99px; font: 600 var(--fs-small)/1 var(--ui-font); vertical-align: 1px;
             color: var(--blue-light); background: color-mix(in srgb, var(--blue) 14%, transparent); }
-.have { display: inline-flex; align-items: center; gap: 5px; color: var(--moss); font-size: var(--fs-small); font-weight: 500; white-space: nowrap; }
-.have::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--moss); }
+.pp .have { display: inline-flex; align-items: center; gap: 5px; color: var(--moss); font-size: var(--fs-small); font-weight: 500; white-space: nowrap; }
+.pp .have::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--moss); }
 .pp-hint { margin: 6px 8px 2px; padding: 8px 10px; border-radius: 8px; color: var(--muted); font-size: var(--fs-small); background: var(--raised); white-space: normal; }
 .pp-hint code, .pp-none code, .pmsg code { font: var(--fs-small) var(--mono-font); color: var(--text); }
 .pp-none { padding: 24px 16px 18px; text-align: center; color: var(--muted); }
@@ -528,6 +534,9 @@ td.r, th.r { text-align: var(--end); }
 .tag.copyable:hover { color: var(--text); border-color: var(--faint); }
 .tag { display: inline-block; max-width: min(160px, 100%); box-sizing: border-box; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; padding: 1px 7px; border-radius: 99px; background: var(--raised); border: 1px solid var(--line); font-size: var(--fs-small); color: var(--muted); }
 .tag.none { color: var(--sun-text); border-color: color-mix(in srgb, var(--sun) 35%, var(--line)); background: color-mix(in srgb, var(--sun) 8%, var(--raised)); }
+.tag.beta { margin-inline-start: 6px; border-radius: 4px; font-weight: 500; color: var(--sun-text); border-color: color-mix(in srgb, var(--sun) 45%, var(--line)); background: color-mix(in srgb, var(--sun) 10%, var(--raised)); }
+.pref .d .link { display: inline; padding: 0; border: 0; background: none; color: var(--blue-light); font: inherit; cursor: pointer; text-decoration: none; }
+.pref .d .link:hover { text-decoration: underline; }
 /* Images' Used by: how many containers, then a small box per state (Phosphor's
    cube, as Containers in the sidebar) with its count, no words: lit green
    running, a grey outline stopped, red failed; a state with none is left out.
@@ -567,6 +576,14 @@ tr.pulling td { color: var(--muted); }
 .pill.failed::before { background: var(--red); }
 .pill.killed { color: var(--sun-text); }
 .pill.killed::before { background: var(--sun); }
+/* A health check's state (#1312): yellow while it starts, red once it fails. */
+.pill.h-starting::before { background: var(--sun); }
+.pill.h-unhealthy::before { background: var(--red); }
+/* Its word goes under the uptime, as the image does under the name: a narrow State column has no room beside it. */
+.health { color: var(--muted); font-size: var(--fs-small); }
+.health.h-starting { color: var(--sun-text); }
+.health.h-unhealthy, .card .pill.h-unhealthy { color: var(--red-text); }
+.col-state .health { display: block; margin-inline-start: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 a.port { color: var(--blue-light); text-decoration: none; cursor: pointer; }
 a.port:hover { text-decoration: underline; }
 .nowrap { white-space: nowrap; }
@@ -629,6 +646,15 @@ table.sized .name[data-detail] > div:last-child { max-width: none; }
 .pxf { display: grid; grid-template-columns: 120px 1fr; align-items: center; gap: 12px; font-size: var(--fs); color: var(--muted); }
 .pxf .field { width: 100%; }
 .res-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+/* Settings -> Network -> Container addresses: the pool, and a line under it
+   that checks it as it's typed (red, amber or green dot). */
+.pref .pool { grid-row: 1 / span 2; grid-column: 2; width: 170px; }
+input.field.bad { border-color: var(--red); box-shadow: 0 0 0 3px color-mix(in srgb, var(--red) 20%, transparent); }
+.pool-hint { grid-column: 1 / -1; display: flex; align-items: flex-start; gap: 7px; font-size: var(--fs-small); color: var(--muted); }
+.pool-hint::before { content: ""; width: 7px; height: 7px; margin-top: calc(.7em - 3.5px); border-radius: 50%; flex: none; background: var(--moss); }
+.pool-hint.warn { color: var(--sun-text); } .pool-hint.warn::before { background: var(--sun); }
+.pool-hint.err { color: var(--red-text); } .pool-hint.err::before { background: var(--red); }
+.pool-hint .linkish { font-size: var(--fs-small); }
 /* Compose projects: a header row, its containers indented under it. */
 tr.group { cursor: pointer; }
 tr.group td { background: color-mix(in srgb, var(--raised) 55%, transparent); }
@@ -748,6 +774,15 @@ tr.warnrow .name > div:last-child { min-width: 0; } tr.warnrow :is(.wtitle, .sub
 .card .meta .vol { display: inline-flex; align-items: center; gap: 3px; color: var(--faint); font-size: var(--fs-small); margin-inline-start: auto; }
 .card .meta .vol svg { width: 11px; height: 11px; fill: currentColor; }
 .card .tag { position: absolute; top: -8px; right: 8px; font-size: var(--fs-small); line-height: 1.2; font-weight: 700; letter-spacing: .03em; padding: 1px 6px; border-radius: 99px; background: var(--raised); }
+/* While Apply runs: the card's last row is where its service is, with a bar. */
+.card .aprog { grid-column: 1 / -1; margin-top: 5px; min-width: 0; font-size: var(--fs-small); line-height: 1.2; color: var(--muted); }
+.card .aprog .tag, .card .aprog .apw { position: static; display: block; padding: 0; border-radius: 0; background: none; font-weight: 500; letter-spacing: 0; color: inherit; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card .aprog i { display: block; height: 3px; margin-top: 5px; border-radius: 2px; background: color-mix(in srgb, var(--text) 10%, transparent); overflow: hidden; }
+.card .aprog b { display: block; height: 100%; background: var(--blue); transition: width .4s ease; }
+.card .aprog.ok { color: var(--moss-text); } .card .aprog.ok b { background: var(--moss); }
+.card.wait { opacity: .6; }
+.cmp-apn { font-size: var(--fs-small); color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) { .card .aprog b { transition: none; } }
 .card.add { border-color: var(--moss); } .card.add .tag { color: var(--moss); }
 .card.chg { border-color: var(--blue); } .card.chg .tag { color: var(--blue-light); }
 .card.rm { border-style: dashed; border-color: var(--red); opacity: .55; } .card.rm .tag { color: var(--red-text); }
@@ -765,6 +800,15 @@ tr.warnrow .name > div:last-child { min-width: 0; } tr.warnrow :is(.wtitle, .sub
 .cnet { display: inline-block; max-width: 28ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 /* Compose file */
 .cmp-file { display: grid; grid-template-columns: 176px minmax(0, 1.25fr) minmax(0, 1fr); gap: 12px; height: 470px; }
+/* Compose project variables: the compose file's own editor; long name lists stay folded. */
+.cmp-vars { display: flex; flex-direction: column; gap: 10px; max-width: 980px; }
+.cmp-vars .ed { flex: none; height: 320px; }
+.cmp-vars .vars-used { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); padding: 8px 12px; }
+.cmp-vars .vars-used summary { cursor: pointer; color: var(--muted); }
+.cmp-vars .vars-used ul { list-style: none; margin: 8px 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 2px 16px; max-height: 200px; overflow: auto; }
+.cmp-vars .vars-used li { display: flex; gap: 8px; min-width: 0; font: var(--fs-mono) var(--mono-font); }
+.cmp-vars .vars-used li .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cmp-vars .vars-used li .state { margin-inline-start: auto; flex: none; color: var(--faint); }
 .cmp-edcol { display: flex; flex-direction: column; min-height: 0; }
 .outline { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); overflow: auto; padding: 6px; display: flex; flex-direction: column; gap: 1px; }
 .outline .oh { font: 600 var(--fs-small) var(--ui-font); letter-spacing: .06em; text-transform: uppercase; color: var(--faint); padding: 4px 6px 6px; }
@@ -1111,8 +1155,8 @@ tr[data-rowopen] .sel, .sel { cursor: text; -webkit-user-select: text; user-sele
 .empty { display: grid; place-items: center; text-align: center; height: 100%; min-height: 300px; }
 .empty .art { width: 64px; height: 64px; margin: 0 auto 14px; color: var(--faint); }
 .empty h3 { font-size: var(--fs-head); margin-bottom: 6px; }
-.empty p { color: var(--muted); max-width: 340px; margin: 0 auto 16px; }
-.empty code { white-space: nowrap; font: var(--fs-mono) var(--mono-font); background: var(--raised); border: 1px solid var(--line); padding: 2px 7px; border-radius: 6px; color: var(--text); }
+.empty p { color: var(--muted); max-width: 340px; margin: 0 auto 16px; line-height: 1.75; }
+.empty code { white-space: nowrap; font: var(--fs-mono) var(--mono-font); background: var(--raised); border: 1px solid var(--line); padding: 1px 7px; border-radius: 6px; color: var(--text); }
 
 /* Row actions: always visible in their own column, never over the data. */
 td.actions { width: 1%; white-space: nowrap; text-align: var(--end); }
@@ -1193,9 +1237,6 @@ tr.row:hover td.actions .acts-row { background: linear-gradient(var(--fwd), tran
 .updpill.new { background: color-mix(in srgb, var(--blue-light) 18%, transparent); color: color-mix(in srgb, var(--blue-light) 70%, var(--text)); }
 .updpill.test { background: color-mix(in srgb, #E0B420 16%, transparent); color: color-mix(in srgb, #E0B420 75%, var(--text)); }
 .updbar { width: 180px; height: 5px; border-radius: 9px; background: var(--raised); overflow: hidden; } .updbar span { display: block; height: 100%; background: var(--blue-light); }
-.updnotes { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px 6px; max-width: 640px; }
-.updnotes > b { display: block; font-weight: 600; margin-bottom: 4px; }
-.updnotes .wn-group { padding: 10px 0; }
 .linkbtn { background: none; border: 0; padding: 0; color: var(--blue-light); font: inherit; cursor: pointer; }
 .pref { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 20px; align-items: center; padding-bottom: 18px; border-bottom: 1px solid var(--line); }
 .pref .t { font-weight: 600; }
@@ -1214,6 +1255,10 @@ tr.row:hover td.actions .acts-row { background: linear-gradient(var(--fwd), tran
 .ssc .ssz { white-space: pre; height: 0; visibility: hidden; }
 .ssb .lchev { width: 12px; height: 12px; flex: none; color: var(--muted); }
 .pref .ssb { grid-row: 1 / span 2; grid-column: 2; width: 240px; }
+.pref .ssb.ss-num { width: 104px; font-family: var(--mono-font); font-variant-numeric: tabular-nums; }
+.sspop.ss-num { min-width: 164px; font-family: var(--mono-font); font-variant-numeric: tabular-nums; }
+.ssrow.has-def { grid-template-columns: auto minmax(0, 1fr) 12px; }
+.ssrow .ss-def { justify-self: end; max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-family: var(--ui-font); font-size: var(--fs-small); color: var(--muted); }
 .logbar .ssb, .port-row .ssb { height: 30px; }
 .port-row .ssb { background: var(--bg); font-family: ui-monospace, "SF Mono", Menlo, monospace; }
 .bl-bar .ssb { height: 28px; }
@@ -1326,6 +1371,23 @@ button.st-chip { cursor: pointer; } button.st-chip:hover { border-color: color-m
 /* Korean wraps between words, as English does, not inside one. */
 :root:lang(ko) { word-break: keep-all; }
 .seg button[aria-pressed=true] { background: var(--blue); color: #fff; }
+/* Binary Off/On settings toggle: square sliding rail with high-contrast outline
+   around the two existing Off/On buttons so every toggle shares one look. */
+.seg.sqrail { position: relative; display: inline-grid; grid-template-columns: 1fr 1fr; align-items: center; justify-self: end; min-width: 84px; height: 28px; padding: 2px; border-radius: 4px;
+              border: 1.5px solid color-mix(in srgb, var(--text) 38%, var(--line)); background: color-mix(in srgb, var(--text) 6%, var(--panel)); box-sizing: border-box;
+              transition: border-color .14s ease; }
+.seg.sqrail:hover:not([data-disabled="true"]) { border-color: color-mix(in srgb, var(--text) 58%, var(--line)); }
+.seg.sqrail:focus-within { box-shadow: 0 0 0 .2rem color-mix(in srgb, var(--blue) 28%, transparent); }
+.seg.sqrail .thumb { position: absolute; top: 2px; inset-inline-start: 2px; width: calc(50% - 2px); height: calc(100% - 4px); border-radius: 2.5px; pointer-events: none; box-sizing: border-box;
+                     background: color-mix(in srgb, var(--text) 16%, var(--panel)); border: 1px solid color-mix(in srgb, var(--text) 38%, var(--line));
+                     transition: transform .15s ease, background-color .15s ease, border-color .15s ease; }
+.seg.sqrail[data-on="true"] .thumb { transform: translateX(calc(100% * var(--dir))); background: var(--blue); border-color: color-mix(in srgb, var(--blue) 75%, #fff); }
+.seg.sqrail button { position: relative; z-index: 1; height: 100%; padding: 0 10px; border: 0; background: transparent; color: var(--muted); white-space: nowrap;
+                     font: 600 var(--fs-small)/1 var(--ui-font); cursor: pointer; }
+.seg.sqrail button:focus-visible { outline: none; }
+.seg.sqrail[data-on="false"] button[aria-pressed="true"] { background: transparent; color: var(--text); }
+.seg.sqrail[data-on="true"] button[aria-pressed="true"] { background: transparent; color: #fff; }
+.seg.sqrail[data-disabled="true"] { opacity: .55; }
 .preview { border: 1px solid var(--line); border-radius: 10px; padding: 16px; display: grid; gap: 8px; background: var(--panel); }
 .preview .p-title { font-size: var(--fs-head); font-weight: 600; }
 .preview .p-mono { font: var(--fs-mono) var(--mono-font); color: var(--muted); }
@@ -1443,6 +1505,7 @@ button.st-chip { cursor: pointer; } button.st-chip:hover { border-color: color-m
 .dialog.alert > :not(.ico) { grid-column: 2; }
 .dialog.alert > .ico { grid-row: 1 / span 2; width: 28px; height: 28px; margin-top: -2px; fill: var(--ink); --ink: var(--blue-light); }
 .dialog.alert h3 { line-height: 20px; }
+.dialog.alert > h3, .dialog.alert > p { overflow-wrap: anywhere; }
 .dialog.alert > .row-end { margin-top: 12px; }
 .dialog.alert > .ico.error, .dialog.alert > .ico.remove { --ink: var(--red-text); }
 .dialog.alert > .ico.warn { --ink: var(--sun-text); transform: scale(.9); }
@@ -1454,6 +1517,9 @@ button.st-chip { cursor: pointer; } button.st-chip:hover { border-color: color-m
 @media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .dialog.alert > .ico.info { --ink: var(--blue); } }
 :root[data-theme="light"] .dialog.alert > .ico.info { --ink: var(--blue); }
 /* Removing: a red tint, not a block of red. */
+.scrim.ports-scrim { grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
+#ports-form { max-height: calc(100% - 32px); grid-template-rows: auto auto auto minmax(0, 1fr) auto; overflow: hidden; }
+.port-list { display: grid; gap: 10px; align-content: start; overflow-y: auto; min-height: 0; padding: 2px; margin: -2px; }
 .port-row { display: grid; grid-template-columns: 1fr 18px 1fr 74px 30px; gap: 8px; align-items: center; }
 .port-row input, .port-row select { height: 30px; padding: 0 9px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font: var(--fs) ui-monospace, "SF Mono", Menlo, monospace; min-width: 0; }
 .port-row .arrow { color: var(--faint); text-align: center; }
@@ -2096,6 +2162,7 @@ body.sway .is-art .load { animation: sway 1.2s ease-in-out; }
 .kaddr { color: var(--text); user-select: text; -webkit-user-select: text; }
 .pref .kdelete, .pref .pact { grid-row: 1 / span 2; grid-column: 2; }
 .pane .seg button:disabled { opacity: .5; cursor: default; }
+.pane .seg.sqrail button:disabled { opacity: 1; cursor: default; }
 
 /* --- Share: what's shared on the internet, live (Kiri Dev on the Mac; Kiri on Windows) ---- */
 nav button.shareonly { display: none; }
@@ -2908,7 +2975,7 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
   </nav>
 
   <section class="vm">
-    <div class="vm-head"><div class="vm-id"><i class="dot"></i><span id="vm-name">Linux VM</span></div><span id="vm-state">Off</span></div>
+    <div class="vm-head"><div class="vm-id"><i class="dot"></i><span id="vm-name">Linux VM</span></div><span id="vm-state">Off</span><button type="button" class="vm-fold" id="vm-fold" aria-expanded="true" aria-label="Collapse" title="Collapse"><svg viewBox="0 0 256 256" aria-hidden="true"><path fill="currentColor" d="M213.66,101.66l-80,80a8,8,0,0,1-11.32,0l-80-80A8,8,0,0,1,53.66,90.34L128,164.69l74.34-74.35a8,8,0,0,1,11.32,11.32Z"/></svg></button></div>
     <div class="vm-sub" id="vm-sub" hidden></div>
     <dl class="num">
       <dt data-i18n="Running">Running</dt><dd id="vm-running">—</dd>
@@ -3155,6 +3222,26 @@ const VM = LINUX ? "Engine" : "Linux VM";
 /* Whether Share is in this build: the status event says (Kiri Dev on the Mac, every Kiri on Windows). */
 const shareOn = () => !!(ui.status?.share ?? ui.status?.dev);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+/* An HTML string that html`` splices as it is (see raw). */
+const RAW = Symbol("raw");
+/* Marks an HTML fragment for html``: it is spliced as it is, not escaped. Only
+   pass markup built in this page (icons, buttons, rows), never a name, a log
+   line, an error or any other text that came from outside. */
+const raw = (s) => ({ [RAW]: String(s ?? "") });
+/* A tagged template for HTML: every ${} is escaped unless it is raw(...).
+   Prefer it over a plain template for anything assigned to innerHTML,
+   setHTML or morph: a forgotten esc() then shows as text instead of injecting
+   markup. */
+function html(strings, ...vals) {
+  let out = strings[0];
+  for (let i = 0; i < vals.length; i++) out += htmlVal(vals[i]) + strings[i + 1];
+  return out;
+}
+function htmlVal(v) {
+  if (v == null) return "";
+  if (typeof v === "object" && RAW in v) return v[RAW];
+  return esc(v);
+}
 
 const ui = { acting: new Map(), gacting: new Map(), running: new Set(), launched: new Map(), runWatch: new Map(), need: null, probed: new Map(), probing: new Set(), why: new Map(), startErr: {}, fixed: null, openTab: null, listening: new Map(), starting: new Map(), scans: new Map(), scanf: { sev: "", fix: false, own: false }, view: "containers", vm: "stopped", containers: [], images: [], volumes: [], volSizes: {}, volSizesLoading: false, volSizesAt: 0, volSizesKey: "", volSizesInFlight: 0, networks: [], sort: { images: { key: "pulled", desc: true } }, filter: "", suffix: "kiri.localhost", collapsed: new Set(), res: null, resDraft: {}, storage: null, stErr: "", stReclaiming: false, stReclaimed: null, stPruning: false, stPruned: null, bset: null, bsetDraft: null, vmnet: null, shellPath: null, shellPathBusy: false, proxy: null, pxDraft: {}, rports: null, rpDraft: {}, rpAt: 0, regcfg: null, regBase: null, regDraft: { insecure: [], mirrors: [] }, regAdd: { insecure: "", mirrors: "" }, dockersock: null, sockTaking: false, ctxSwitching: false,
   imp: { sources: null, source: null, inv: null, picked: { images: new Set(), volumes: new Set(), containers: new Set() }, steps: {}, running: false, summary: "" },
@@ -3185,6 +3272,14 @@ function ago(unix) {
   const days = Math.floor(s / 86400);
   return days === 1 ? tr("yesterday") : tr("{n} days ago", { n: days });
 }
+/* Compact elapsed time for table columns ("10s", "3min", "5hr", "4d"), with full ago() in tooltips. */
+function shortAgo(unix) {
+  const s = Math.max(0, Math.floor(Date.now() / 1000 - unix));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}min`;
+  if (s < 86400) return `${Math.floor(s / 3600)}hr`;
+  return `${Math.floor(s / 86400)}d`;
+}
 /* Docker's status in short units, as the Created column has them: "Exited (0) 5 min ago",
    "Up 2 h". The full text stays in the cell's tooltip. */
 function shortStatus(text) {
@@ -3214,6 +3309,10 @@ function exitWord(code) {
 }
 // Ended by the VM stopping, or by a stop or kill (an app often exits 143 on SIGTERM); 137 still reads Killed.
 const stoppedNotFailed = (c) => c.KiriVmStopped || (c.KiriStoppedByUser && exitCode(c) !== 137);
+/* A running container's health check, as the engine puts it in Status: `Up 2 minutes (health: starting)`. */
+const health = (c) => (c.State === "running" && c.KiriStartedAt && /\((?:health: )?(starting|healthy|unhealthy)\)$/.exec(c.Status || "")?.[1]) || "";
+const healthClass = (c) => (health(c) ? ` h-${health(c)}` : "");
+const healthWord = (c) => ({ starting: tr("starting"), healthy: tr("healthy"), unhealthy: tr("unhealthy") })[health(c)] || "";
 function statusText(c) {
   if (c.State === "exited" && c.KiriOOMKilled) return tr("Out of memory");
   if (c.State === "running" && c.KiriStartedAt) return tr("Up {time}", { time: since(c.KiriStartedAt) });
@@ -3223,7 +3322,7 @@ function statusText(c) {
 }
 /* The hover text: when it stopped, and Docker's own words for a failure. */
 function statusTitle(c) {
-  if (c.State !== "exited") return statusText(c);
+  if (c.State !== "exited") return [statusText(c), healthWord(c)].filter(Boolean).join(" · ");
   const when = c.KiriFinishedAt ? tr("{time} ago", { time: since(c.KiriFinishedAt) }) : shortStatus(c.Status).replace(/^Exited \(-?\d+\) /, "");
   const code = exitCode(c);
   if (c.KiriOOMKilled) return ui.mem?.ceiling ? tr("Stopped {when}: its memory ran out (the VM has {mem})", { when, mem: memText(ui.mem.ceiling) }) : tr("Stopped {when}: its memory ran out", { when });
@@ -3242,7 +3341,7 @@ function exitClass(c) {
    stopped: the Containers tabs and Images' Used by. */
 const ctrState = (c) => (c.State === "running" || c.State === "paused" ? "running" : c.State === "dead" || exitClass(c) === " failed" ? "failed" : "stopped");
 /* The status pill, marked so the ticker below can redraw its text alone. */
-const statusPill = (c) => `<span class="pill ${esc(c.State)}${exitClass(c)}" data-live="${esc(c.Id)}" title="${esc(statusTitle(c))}">${esc(statusText(c))}</span>`;
+const statusPill = (c) => `<span class="pill ${esc(c.State)}${exitClass(c)}${healthClass(c)}" data-live="${esc(c.Id)}" title="${esc(statusTitle(c))}">${esc(statusText(c))}</span>${health(c) ? `<span class="health${healthClass(c)}" title="${esc(healthWord(c))}">${esc(healthWord(c))}</span>` : ""}`;
 /* Every second, the live pills' text: nothing else is redrawn. */
 setInterval(() => {
   let refit = false;
@@ -3349,7 +3448,7 @@ const alertIco = (kind) => `<svg class="ico ${kind}" viewBox="0 0 256 256" aria-
 const copyBtn = (value, what) => `<button class="copy" data-copy="${esc(value)}" title="${tr("Copy {what}", { what: tr(what) })}" aria-label="${tr("Copy {what}", { what: tr(what) })}"><svg viewBox="0 0 256 256" aria-hidden="true"><path d="${PH.copy}"/></svg></button>`;
 
 /* Settings: the fonts and text size, applied to the whole window. */
-const prefs = { font: "System", mono: "System Mono", scale: 1, tab: "appearance", theme: "dark", accent: "blue" };
+const prefs = { font: "System", mono: "System Mono", scale: 1, tab: "appearance", theme: "dark", accent: "blue", composeVars: false };
 /* Accents; Kiri's own blue first. */
 const ACCENTS = [["blue", "Blue", "#0D6EFD"], ["purple", "Purple", "#8C6EF5"], ["orange", "Orange", "#F58228"], ["teal", "Teal", "#14B4A5"], ["pink", "Pink", "#EC408C"], ["green", "Green", "#28AA5A"]];
 /* i18n */ void [tr("Blue"), tr("Purple"), tr("Orange"), tr("Teal"), tr("Pink"), tr("Green")];
@@ -3365,9 +3464,10 @@ function themeBtn() {
 const fontLists = { families: [], mono: [] };
 const optsMemo = {}, settingsShown = { html: "", el: null, tab: "" };
 let about = null;
-const SIZES = [0.9, 1, 1.1, 1.25];
+const SIZES = [0.9, 0.95, 1, 1.05, 1.1, 1.15, 1.2, 1.25];
+const FONT_FS = { min: 10, max: 16, def: 12 };
 /* Logs are small unless you choose otherwise: they're long and wide. */
-const LOG_SIZES = [[11, "Small"], [13, "Medium"], [15, "Large"]];
+const LOG_FS = { min: 11, max: 18, def: 11 };
 /* i18n */ void [tr("Small"), tr("Medium"), tr("Large")];
 const quote = (f) => `"${String(f).replace(/["\\]/g, "")}"`;
 function applyPrefs() {
@@ -3377,9 +3477,21 @@ function applyPrefs() {
   r.setProperty("--ui-base", base);
   r.setProperty("--ui-font", `${base}, ${cjkFonts()}sans-serif`);
   r.setProperty("--mono-font", prefs.mono === "System Mono" ? 'ui-monospace, "SF Mono", Menlo, monospace' : `${quote(prefs.mono)}, ui-monospace, Menlo, monospace`);
+  const fpx = Number(prefs.fontSize);
+  if (Number.isFinite(fpx) && Math.round(fpx) !== FONT_FS.def) {
+    const px = Math.max(FONT_FS.min, Math.min(FONT_FS.max, Math.round(fpx)));
+    r.setProperty("--fs", `${px}px`);
+    r.setProperty("--fs-small", `${Math.max(9, px - 1)}px`);
+    r.setProperty("--fs-mono", `${px - 0.5}px`);
+    r.setProperty("--fs-head", `${px + 2}px`);
+    r.setProperty("--fs-title", `${px + 6}px`);
+  } else {
+    for (const k of ["--fs", "--fs-small", "--fs-mono", "--fs-head", "--fs-title"]) r.removeProperty(k);
+  }
   document.body.style.zoom = String(prefs.scale || 1);
   // Only a size you chose; otherwise each log keeps its own small default.
   if (prefs.logSize) r.setProperty("--log-size", `${prefs.logSize}px`); else r.removeProperty("--log-size");
+  applyVmFold();
   const accent = (ACCENTS.find(([id]) => id === prefs.accent) || ACCENTS[0])[2];
   r.setProperty("--blue", accent);
   r.setProperty("--blue-hover", `color-mix(in srgb, ${accent} 88%, black)`);
@@ -3536,7 +3648,7 @@ function relang() {
   k8sSide();
   drawOnb();
 }
-function setPref(name, value) { prefs[name] = value; if (name === "lang") relang(); applyPrefs(); send("setpref", { name, value }); render(); }
+function setPref(name, value) { prefs[name] = value; if (name === "lang") relang(); if (name === "pluginsEnabled") window.KIRI_PLUGINS?.syncEnabled?.(); applyPrefs(); send("setpref", { name, value }); render(); }
 /* Settings → Appearance → Language: a button showing the choice, which opens
    a short searchable list under it (langPop), as the first start's language
    step has (langstep.js: the search, its other names, the keys). The hidden
@@ -3666,7 +3778,7 @@ function ssSync(s) {
 }
 function ssWrap(s) {
   const b = document.createElement("button");
-  b.type = "button"; b.className = "ssb"; b.ssOf = s; s.ssb = b;
+  b.type = "button"; b.className = s.classList.contains("ss-num") ? "ssb ss-num" : "ssb"; b.ssOf = s; s.ssb = b;
   b.setAttribute("role", "combobox"); b.setAttribute("aria-haspopup", "listbox"); b.setAttribute("aria-expanded", "false");
   b.innerHTML = `<span class="ssc"><span class="ssv"></span><span class="ssz" aria-hidden="true"></span></span>${LANG_CHEV}`;
   b.addEventListener("click", () => ssOpen(b));
@@ -3705,13 +3817,13 @@ ssScan();
 function ssOpen(b) {
   if (ss.open) { const was = ss.open.b; ss.open.close(true); if (was === b) return; }
   let s = b.ssOf;
-  const font = s.hasAttribute("data-ssfont"), id = `ss${++ss.n}`;
+  const font = s.hasAttribute("data-ssfont"), num = s.classList.contains("ss-num"), id = `ss${++ss.n}`;
   let opts = [...s.options];
-  const read = () => opts.map((o) => ({ v: o.value, t: o.textContent, k: langFold(o.textContent), off: o.disabled }));
+  const read = () => opts.map((o) => ({ v: o.value, t: o.textContent, k: langFold(o.textContent), off: o.disabled, def: o.hasAttribute("data-def") }));
   let items = read();
   const find = items.length > SS_FIND;
   const pop = document.createElement("div");
-  pop.className = "sspop";
+  pop.className = num ? "sspop ss-num" : "sspop";
   pop.innerHTML = (find ? `<label class="lfind">${LANG_FIND_ICON}<input type="text" spellcheck="false" autocomplete="off" role="combobox" aria-expanded="true" aria-autocomplete="list" aria-controls="${id}" aria-label="${esc(tr("Search"))}" placeholder="${esc(tr("Search"))}"></label>` : "")
     + `<div class="sslist" id="${id}" role="listbox" tabindex="-1"><div class="ssin"></div></div><div class="ssnone" role="status" aria-live="polite"></div>`;
   const q = pop.querySelector("input"), list = pop.querySelector(".sslist"), inner = list.firstChild, none = pop.lastChild, focus = q || list;
@@ -3726,7 +3838,7 @@ function ssOpen(b) {
     let html = "";
     for (let i = from; i < to; i++) {
       const it = items[shown[i]];
-      html += `<div class="ssrow" role="option" id="${id}-${i}" data-i="${i}" aria-posinset="${i + 1}" aria-setsize="${shown.length}" aria-selected="${it.v === cur}"${it.off ? ' aria-disabled="true"' : ""} style="top:${i * SS_H}px"><bdi${it.ff ? ` style="font-family:${esc(it.ff)}"` : ""}>${esc(it.t)}</bdi>${LANG_CHECK}</div>`;
+      html += `<div class="ssrow${it.def ? " has-def" : ""}" role="option" id="${id}-${i}" data-i="${i}" aria-posinset="${i + 1}" aria-setsize="${shown.length}" aria-selected="${it.v === cur}"${it.off ? ' aria-disabled="true"' : ""} style="top:${i * SS_H}px"><bdi${it.ff ? ` style="font-family:${esc(it.ff)}"` : ""}>${esc(it.t)}</bdi>${it.def ? `<span class="ss-def">${esc(tr("Default"))}</span>` : ""}${LANG_CHECK}</div>`;
     }
     if (html !== drawn) { inner.innerHTML = html; drawn = html; }
     mark();
@@ -3780,7 +3892,7 @@ function ssOpen(b) {
     const up = want > below && above > below, room = up ? above : below;
     if (want > room) list.style.maxHeight = `${Math.max(SS_H * 2, (list.getBoundingClientRect().height - (want - room)) / k)}px`;
     const w = pop.getBoundingClientRect().width, h = pop.getBoundingClientRect().height;
-    pop.style.left = `${Math.max(edge, Math.min(rtl() ? r.right - w : r.left, innerWidth - w - edge)) / k}px`;
+    pop.style.left = `${Math.max(edge, Math.min((rtl() !== num) ? r.right - w : r.left, innerWidth - w - edge)) / k}px`;
     pop.style.top = `${(up ? r.top - gap - h : r.bottom + gap) / k}px`;
     pop.classList.toggle("up", up);
   };
@@ -4252,6 +4364,50 @@ function probePrompt() {
   send("exec", { id: d.id, path: d.term.probed });
 }
 
+/* Tab: no shell waits behind the prompt, so the container is asked what the word before the caret can become:
+   a command on PATH for a command's own name, a file anywhere else. A word with $ or ~, or inside quotes, is left as typed. */
+function completeTerm(input) {
+  const d = ui.detail, at = input.selectionStart;
+  if (!d || at !== input.selectionEnd) return;
+  const raw = input.value.slice(0, at).match(/(?:\\.|[^\s\\;|&<>()])*$/)[0], before = input.value.slice(0, at - raw.length);
+  const name = /(^|[;|&(])\s*$/.test(before) && !raw.includes("/");
+  // A quote still open once the closed ones are gone: the word began before its last space.
+  const open = /['"`]/.test(before.replace(/\\./g, "").replace(/'[^']*'|"[^"]*"|`[^`]*`/g, ""));
+  if (open || /['"`$~]/.test(raw.replace(/\\./g, "")) || (name && !raw)) return;
+  const word = raw.replace(/\\(.)/g, "$1");
+  // Not `wrapped`: an answer that comes late must not bring back the folder it was asked in.
+  const path = (d.term.cwd ? `cd -- ${shq(d.term.cwd)} 2>/dev/null\n` : "") + `p=${shq(word)}\n` + (name
+    ? `(IFS=:; for d in $PATH; do for f in "$d/$p"*; do if [ -f "$f" ] && [ -x "$f" ]; then printf '%s \\n' "\${f##*/}"; fi; done; done)`
+    : `for f in "$p"*; do if [ -d "$f" ]; then printf '%s/\\n' "$f"; elif [ -e "$f" ] || [ -L "$f" ]; then printf '%s \\n' "$f"; fi; done`) + "\n:";
+  const pending = d.term.completing || (d.term.completing = []);
+  pending.push({ path, word, raw, at, value: input.value });
+  send("exec", { id: d.id, path });
+}
+function finishComplete(c, output) {
+  const input = termEl.querySelector("#term-in");
+  // Typed on since: the answer is for a line that is gone.
+  if (input.value !== c.value || input.selectionStart !== c.at || input.selectionEnd !== c.at) return;
+  const found = [...new Set(output.split("\n"))].filter((f) => f.length > c.word.length && f.startsWith(c.word));
+  if (!found.length) return;
+  // Each line ends in what follows the name: a space, or a folder's slash.
+  const names = found.map((f) => f.replace(/ $/, "")), end = found.length === 1 && found[0].endsWith(" ") ? " " : "";
+  let common = names[0];
+  for (const f of names) while (!f.startsWith(common)) common = common.slice(0, -1);
+  common = common.replace(/[\uD800-\uDBFF]$/, ""); // Never half an emoji.
+  if (common.length + end.length > c.word.length) {
+    const text = common.replace(/[\s\\'"`$&|;<>()*?[\]{}!#~]/g, "\\$&") + end;
+    input.setRangeText(text, c.at - c.raw.length, c.at, "end");
+    return;
+  }
+  const block = document.createElement("div");
+  block.innerHTML = `<div class="cmd"><span class="ps1"></span><span class="typed"></span></div><div class="body"></div>`;
+  block.querySelector(".ps1").textContent = ps1(ui.detail.term, ui.detail.info);
+  block.querySelector(".typed").textContent = c.value;
+  block.querySelector(".body").textContent = names.slice(0, 200).join("\n") + (found.length > 200 ? "\n…" : "");
+  termEl.querySelector("#term-out").append(block);
+  scrollTermToPrompt();
+}
+
 function runCommand(cmd) {
   const d = ui.detail, out = $("term-out") ?? termEl.querySelector("#term-out");
   termHistories.set(d.id, d.term.history);
@@ -4286,8 +4442,15 @@ function streamExec(e) {
 }
 
 function finishExec(e) {
-  // Split off what the shell reported (user, host, directory) and keep it for the prompt.
   let output = e.output.replace(/\r\n/g, "\n");
+  const pending = ui.detail.term.completing;
+  const idx = Array.isArray(pending) ? pending.findIndex((c) => c.path === e.cmd) : -1;
+  if (idx >= 0) {
+    const [c] = pending.splice(idx, 1);
+    if (e.code === 0) finishComplete(c, output);
+    return;
+  }
+  // Split off what the shell reported (user, host, directory) and keep it for the prompt.
   const at = output.lastIndexOf(PS1_MARK);
   if (at >= 0) {
     const [user, host, cwd] = output.slice(at + 1).split("\x1f");
@@ -4328,6 +4491,7 @@ termEl.querySelector("#term-in").addEventListener("input", scrollTermToPrompt);
 termEl.querySelector("#term-in").addEventListener("keydown", (ev) => {
   if (ev.key === "Tab" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
     ev.preventDefault();
+    if (!ev.shiftKey && !ev.repeat) completeTerm(ev.target);
     return;
   }
   if (ev.key === "Escape" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
@@ -4507,8 +4671,8 @@ function filesView(d) {
     }).join("")}</tbody></table>`;
   const pv = f.preview;
   const preview = f.selected ? `<div class="preview-pane"><div class="filebar"><span class="mono clip" style="flex:1">${esc(f.selected)}</span>${btn(tr("Save to Downloads"), `data-save="${esc(f.selected)}"`)}</div>
-    <div class="console">${!pv ? `<span class="quiet">${tr("Loading…")}</span>` : pv.error ? `<span class="err">${esc(pv.error)}</span>` : pv.binary ? `<span class="quiet">${tr("This file is binary or larger than 256 KB.")} ${WIN ? tr("Use Save to Downloads to open it.") : tr("Use Show in Finder to open it.")}</span>` : esc(pv.text)}</div></div>` : "";
-  return `<div class="filebar"><div class="crumbs">${crumbs}</div><span style="flex:1"></span>${WIN ? "" : btn(tr("Show in Finder"), `data-reveal="${esc(f.selected || f.path)}"`)}</div>
+    <div class="console">${!pv ? `<span class="quiet">${tr("Loading…")}</span>` : pv.error ? `<span class="err">${esc(pv.error)}</span>` : pv.binary ? `<span class="quiet">${tr("This file is binary or larger than 256 KB.")} ${WIN || LINUX ? tr("Use Save to Downloads to open it.") : tr("Use Show in Finder to open it.")}</span>` : esc(pv.text)}</div></div>` : "";
+  return `<div class="filebar"><div class="crumbs">${crumbs}</div><span style="flex:1"></span>${WIN || LINUX ? "" : btn(tr("Show in Finder"), `data-reveal="${esc(f.selected || f.path)}"`)}</div>
     <div class="fileview${f.selected ? " with-preview" : ""}"><div>${table}</div>${preview}</div>`;
 }
 
@@ -4739,6 +4903,7 @@ function welcome() {
   const scrim = document.createElement("div");
   scrim.className = "scrim";
   const draw = () => {
+    const startAtLogin = prefs.startAtLogin ?? false;
     scrim.innerHTML = `<div class="dialog" role="dialog" aria-labelledby="welcome-title" style="width:min(520px,calc(100% - 32px))">
       <h3 id="welcome-title">${tr("How should you reach your containers?")}</h3>
       <div class="choices">
@@ -4752,6 +4917,8 @@ function welcome() {
       ${pick === "local" && !WIN ? `<div class="admin-note"><span class="ico"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="2"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg></span>
         <span><b>${tr("macOS will ask for an administrator password next.")}</b> ${tr("To make names like {name} work, Kiri adds one small settings file to your Mac ({path}), and changing system settings always needs an administrator. Kiri uses the password only for that, once. It never sees the password: macOS handles it.", { name: '<span class="mono">myapp.kiri.local</span>', path: '<span class="mono">/etc/resolver/kiri.local</span>' })}</span></div>` : ""}
       <p>${tr("You can change this later in Settings → Domains.")}</p>
+      <div class="pref" style="margin-bottom:14px"><span class="t">${tr("Start Kiri at sign-in")}</span><span class="d">${tr("Start Kiri in the background when you sign in.")}</span>
+        <div class="seg" role="group" aria-label="${tr("Start Kiri at sign-in")}"><button data-startlogin="0" aria-pressed="${!startAtLogin}">${tr("Off")}</button><button data-startlogin="1" aria-pressed="${startAtLogin}">${tr("On")}</button></div></div>
       <div class="row-end"><span></span><button class="btn primary" id="welcome-go">${tr("Continue")}</button></div>
     </div>`;
   };
@@ -4760,6 +4927,9 @@ function welcome() {
   scrim.addEventListener("click", (ev) => {
     const c = ev.target.closest("[data-pick]");
     if (c) { pick = c.dataset.pick; draw(); return; }
+    // The same Off/On as Settings → Appearance; setPref saves it and this redraws with the new choice.
+    const sl = ev.target.closest("[data-startlogin]");
+    if (sl) { setPref("startAtLogin", sl.dataset.startlogin === "1"); draw(); return; }
     if (ev.target.id === "welcome-go") {
       if (pick === "local") send("domains", { value: true });
       scrim.remove();
@@ -4836,7 +5006,7 @@ function renderImportStrip() {
   const seen = prefs.importSeen?.[src?.id] ?? -1;
   if (!src || ui.imp.inv.error || !n.total || n.total <= seen || ui.view === "settings") { el.hidden = true; return; }
   const parts = IMPORT_KINDS.filter(([k]) => n[k]).map(([k]) => k === "images" ? trn(n[k], "{n} image", "{n} images") : k === "volumes" ? trn(n[k], "{n} volume", "{n} volumes") : trn(n[k], "{n} container", "{n} containers"));
-  const list = parts.length > 1 ? tr("{list} and {last}", { list: parts.slice(0, -1).join(tr(", ")), last: parts.at(-1) }) : parts[0];
+  const list = parts.length > 1 ? tr("{list} and {last}", { list: parts.slice(0, -1).join(tr(", ")), last: parts[parts.length - 1] }) : parts[0];
   el.innerHTML = `${IMPORT_ART("")}
     <span class="is-text">${tr("<b>{name} has {list}</b> that aren't in Kiri yet.", { name: esc(src.label), list })}</span>
     <button class="btn sm primary" data-impreview>${tr("Review")}</button>
@@ -5186,14 +5356,20 @@ function builderSettingsPrefs() {
     ${s.overridden ? `<p class="muted">${tr("KIRI_BUILD_CACHE_GB or KIRI_BUILDER_IDLE_SECS is set for the daemon, and it takes precedence over these.")}</p>` : ""}`;
 }
 
+const offOn = (attr, on, label, { disabled = false, extra = "" } = {}) => {
+  const dis = disabled ? " disabled" : "";
+  const pre = extra ? `${extra} ` : "";
+  return `<div class="seg sqrail" role="group" aria-label="${label}" data-on="${on ? "true" : "false"}"${disabled ? ' data-disabled="true"' : ""}><span class="thumb" aria-hidden="true"></span><button ${pre}${attr}="0" aria-pressed="${!on}"${dis}>${tr("Off")}</button><button ${pre}${attr}="1" aria-pressed="${!!on}"${dis}>${tr("On")}</button></div>`;
+};
+
 /* Settings → Builds: Forge, Kiri's own build engine, for `kiri build`, on by
    default (`kiri builder use buildkit` switches back); BuildKit stays for
    what it can't do yet. */
 function nativePref() {
-  const n = ui.nb, on = !!n?.native, off = !n || n.error ? " disabled" : "";
+  const n = ui.nb, on = !!n?.native;
   const l = tr("Build with Forge");
   return `<div class="pref"><span class="t">${l}</span><span class="d">${tr("{cmd} makes images with Forge, Kiri's own build engine, instead of BuildKit. BuildKit stays available and takes any build Forge can't do yet.", { cmd: `<span class="mono">kiri build</span>` })}</span>
-      <div class="seg" role="group" aria-label="${l}"><button data-nb="0" aria-pressed="${!on}"${off}>${tr("Off")}</button><button data-nb="1" aria-pressed="${on}"${off}>${tr("On")}</button></div></div>${forgeRow()}`;
+      ${offOn("data-nb", on, l, { disabled: !n || !!n.error })}</div>${forgeRow()}`;
 }
 
 /* Settings → Builds: Docker's builder or Kiri's for plain `docker build`, at once. */
@@ -5271,16 +5447,20 @@ function dockerSockRows() {
 function vmNetRow() {
   const v = ui.vmnet;
   if (!v || v.supported === false) return "";
-  const nat = v.shared_nat !== false, on = v.awake || engineShown().on;
-  if (v.awake && v.running_shared_nat === nat) ui.vmNetSaved = false;
-  const pending = on && ((v.awake && v.running_shared_nat != null && v.running_shared_nat !== nat) || (!v.awake && ui.vmNetSaved));
-  const desc = nat
-    ? tr("macOS NAT: fastest. Switch to Host relay if Cloudflare WARP or a corporate firewall blocks container HTTPS. Applies on VM restart.")
-    : tr("Host relay: connections leave from Kiri on macOS instead of Virtualization.framework NAT. Applies on VM restart.");
-  const envNote = v.env ? ` ${tr("KIRI_SHARED_NAT is set in the environment and takes precedence.")}` : "";
+  const nat = v.shared_nat !== false, us = !!v.userspace_nat, runUs = !!v.running_userspace_nat;
+  const on = v.awake || engineShown().on;
+  if (v.awake && runUs === us && (us || v.running_shared_nat === nat)) ui.vmNetSaved = false;
+  const pending = on && ((v.awake && (runUs !== us || (!us && v.running_shared_nat != null && v.running_shared_nat !== nat))) || (!v.awake && ui.vmNetSaved));
+  const desc = us
+    ? tr("Userspace NAT is enabled ({source}). Turn it off to choose macOS NAT or Host relay.", { source: `<span class="mono">${v.userspace_env ? "KIRI_USERSPACE_NAT" : "kiri vm set --userspace-nat off"}</span>` })
+    : nat
+      ? tr("macOS NAT: fastest. Switch to Host relay if Cloudflare WARP or a corporate firewall blocks container HTTPS. Applies on VM restart.")
+      : tr("Host relay: connections leave from Kiri on macOS instead of Virtualization.framework NAT. Applies on VM restart.");
+  const envNote = !us && v.env ? ` ${tr("KIRI_SHARED_NAT is set in the environment and takes precedence.")}` : "";
+  const locked = !!(v.env || us);
   return `<div class="pref"><span class="t">${tr("Outbound VM traffic")}</span>
     <span class="d">${desc}${envNote}</span>
-    <div class="pact">${pending ? `<button class="btn" data-restartvm>${tr("Restart VM to apply")}</button>` : ""}<div class="seg" role="group" aria-label="${tr("Outbound VM traffic")}"><button data-vmnat="1" aria-pressed="${nat}"${v.env ? " disabled" : ""}>${tr("macOS NAT")}</button><button data-vmnat="0" aria-pressed="${!nat}"${v.env ? " disabled" : ""}>${tr("Host relay")}</button></div></div></div>`;
+    <div class="pact">${pending ? `<button class="btn" data-restartvm>${tr("Restart VM to apply")}</button>` : ""}<div class="seg" role="group" aria-label="${tr("Outbound VM traffic")}"><button data-vmnat="1" aria-pressed="${!us && nat}"${locked ? " disabled" : ""}>${tr("macOS NAT")}</button><button data-vmnat="0" aria-pressed="${!us && !nat}"${locked ? " disabled" : ""}>${tr("Host relay")}</button></div></div></div>`;
 }
 
 function networkPane() {
@@ -5299,9 +5479,58 @@ function networkPane() {
     ${d.mode === "system" && eff.pac ? `<p class="muted">${tr("{os} uses an automatic proxy configuration (PAC) file, which Kiri can't follow. Choose Custom and enter the proxy.", { os: OS })}</p>` : ""}
     ${d.mode === "custom" ? `<div class="pxgrid">${field("http", tr("HTTP proxy"), "proxy.example.com:3128")}${field("https", tr("HTTPS proxy"), "proxy.example.com:3128")}${field("no_proxy", tr("Bypass for"), "*.internal, registry.corp")}</div>` : ""}
     <div class="pref"><span class="t">${tr("Pass to containers")}</span><span class="d">${tr("New containers get {http}, {https} and {no}.", { http: `<span class="mono">HTTP_PROXY</span>`, https: `<span class="mono">HTTPS_PROXY</span>`, no: `<span class="mono">NO_PROXY</span>` })}${WIN ? "" : ` ${LINUX ? tr("A proxy on this computer is reached as {host}.", { host: `<span class="mono">host.docker.internal</span>` }) : tr("A proxy on this Mac is reached as {host}.", { host: `<span class="mono">host.docker.internal</span>` })}`}</span>
-      <div class="seg" role="group" aria-label="${tr("Pass to containers")}"><button data-pxc="0" aria-pressed="${!d.containers}">${tr("Off")}</button><button data-pxc="1" aria-pressed="${!!d.containers}">${tr("On")}</button></div></div>
-    <div class="res-foot"><span class="muted">${WIN ? tr("Container traffic leaves through WSL's network.") : LINUX ? tr("VPNs need no setting: container traffic leaves through Linux.") : tr("VPNs need no setting: container traffic leaves through macOS.")}</span><span style="flex:1"></span><button class="btn primary" data-savepx>${tr("Save")}</button></div>
+      ${offOn("data-pxc", !!d.containers, tr("Pass to containers"))}</div>
+    ${p.pool ? `<div class="pref"><span class="t">${tr("Container addresses")}</span><span class="d">${tr("IP range for new container networks. Change it if your office network or VPN uses the same range.")}</span>
+      <input class="field pool" id="px-pool" value="${esc(d.pool || "")}" aria-label="${tr("Container addresses")}" spellcheck="false" autocomplete="off">
+      <div class="pool-hint" id="pool-hint"></div></div>` : ""}
+    <div class="res-foot"><span class="muted">${WIN ? tr("Container traffic routes through WSL's network, so VPNs need no extra setup.") : tr("Container traffic routes through {os}, so VPNs need no extra setup.", { os: OS })}</span><span style="flex:1"></span><button class="btn primary" data-savepx>${tr("Save")}</button></div>
   </div>`;
+}
+
+/* Container addresses: a pool is a private range from /8 to /24, and it
+   shouldn't overlap this computer's own networks and VPNs (the engine sends
+   them). The engine checks it again on Save. */
+const ipNum = (s) => s.split(".").reduce((a, b) => a * 256 + +b, 0);
+const numIp = (n) => `${(n >>> 24) & 255}.${(n >>> 16) & 255}.${(n >>> 8) & 255}.${n & 255}`;
+const poolCidr = (p) => `${numIp(p.base)}/${p.bits}`;
+function parseCidrParts(s, minBits, maxBits) {
+  const m = String(s).trim().match(/^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\/([1-9]\d?)$/);
+  if (!m || m.slice(1, 5).some((o) => +o > 255) || +m[5] < minBits || +m[5] > maxBits) return null;
+  const bits = +m[5], size = 2 ** (32 - bits);
+  return { base: Math.floor(ipNum(m.slice(1, 5).join(".")) / size) * size, size, bits };
+}
+const poolParse = (s) => parseCidrParts(s, 8, 24);
+const netParse = (s) => parseCidrParts(s, 1, 32);
+const poolOverlap = (a, b) => a.base < b.base + b.size && b.base < a.base + a.size;
+const poolInside = (a, b) => a.base >= b.base && a.base + a.size <= b.base + b.size;
+function poolCheck(value, info) {
+  const p = poolParse(value);
+  if (!p) return { cls: "err", text: tr("Enter a CIDR range from /8 to /24, such as {example}.", { example: "10.200.0.0/16" }) };
+  if (!["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"].some((r) => poolInside(p, netParse(r))))
+    return { cls: "err", text: tr("Must be a private range ({a}, {b}, or {c}).", { a: "10.0.0.0/8", b: "172.16.0.0/12", c: "192.168.0.0/16" }) };
+  const hit = (info.host || []).find((h) => netParse(h.net) && poolOverlap(p, netParse(h.net)));
+  if (hit) return { cls: "warn", text: tr("Overlaps {name} ({net}). New networks will skip those addresses.", { name: esc(hit.name), net: esc(hit.net) }) };
+  const n = p.bits <= 15 ? p.size / 65536 : p.size / 256, of = p.bits <= 15 ? "/16" : "/24";
+  return { cls: "ok", text: `${tr("No conflicts with your local networks.")} ${trn(n, "Up to {n} {size} network.", "Up to {n} {size} networks.", { size: of })}` };
+}
+/* Draws the line under the field and blocks Save on a red one. Networks
+   keep their addresses; the default bridge moves at the next start. */
+function poolDraw() {
+  const info = ui.proxy?.pool, el = $("pool-hint"), field = $("px-pool");
+  if (!info || !el || !field) return;
+  const v = field.value.trim(), c = poolCheck(v, info), p = poolParse(v), norm = p ? poolCidr(p) : v;
+  let text = c.text;
+  if (c.cls !== "err") {
+    const bridge = info.bridge && netParse(info.bridge);
+    if (norm !== info.pool) text += " " + tr("Existing networks keep their addresses.");
+    if (bridge && !poolInside(bridge, p)) text += " " + tr("The default network moves on next restart.");
+  }
+  if (norm !== info.default) text += ` <button class="linkish" data-poolreset>${tr("Reset to {pool}", { pool: esc(info.default) })}</button>`;
+  el.className = "pool-hint " + c.cls;
+  el.innerHTML = `<span>${text}</span>`;
+  field.classList.toggle("bad", c.cls === "err");
+  const save = document.querySelector("#content [data-savepx]");
+  if (save) save.disabled = c.cls === "err";
 }
 
 /* Settings → Domains: the ports the name routers listen on. Moving them
@@ -5335,7 +5564,7 @@ const rangeFill = (v, min, max) => {
   const f = max > min ? (v - min) / (max - min) : 0;
   return `calc(13px + (100% - 26px) * ${f.toFixed(4)})`;
 };
-const resChanged = () => ui.res && (ui.resDraft.cpus !== ui.res.cpus || ui.resDraft.memory_mib !== ui.res.memory_mib || (ui.res.disk_gb != null && ui.resDraft.disk_gb !== ui.res.disk_gb) || (ui.res.swap_mib != null && ui.resDraft.swap_mib !== ui.res.swap_mib));
+const resChanged = () => ui.res && (ui.resDraft.cpus !== ui.res.cpus || ui.resDraft.memory_mib !== ui.res.memory_mib || (ui.res.disk_gb != null && ui.resDraft.disk_gb !== ui.res.disk_gb) || (ui.res.swap_mib != null && ui.resDraft.swap_mib !== ui.res.swap_mib) || (ui.res.nested_virtualization != null && !ui.res.nested_virtualization_readonly && !!ui.resDraft.nested_virtualization !== !!ui.res.nested_virtualization));
 /* Settings › Resources: the engine's on/off, the same switch as the card. */
 function enginePane() {
   const { shown } = engineShown(), off = shown === "stopped";
@@ -5363,7 +5592,25 @@ function resourcesPane() {
   const hasSwap = r.swap_mib != null;
   const maxSwap = r.max_swap_mib ?? 16384;
   const swapVal = hasSwap ? Math.min(d.swap_mib ?? r.swap_mib, maxSwap) : 0;
-  const diff = r.running_cpus !== r.cpus || Math.abs(r.running_memory_mib - r.memory_mib) > 64 || (hasDisk && r.running_disk_gb != null && r.running_disk_gb !== r.disk_gb) || (hasSwap && r.running_swap_mib != null && r.running_swap_mib !== r.swap_mib);
+  const hasNested = r.nested_virtualization != null;
+  const nestedReadonly = !!r.nested_virtualization_readonly;
+  const nestedSupported = r.nested_virtualization_supported !== false;
+  const nestedOn = nestedReadonly ? !!r.nested_virtualization : !!(d.nested_virtualization ?? r.nested_virtualization);
+  const nestedDisabled = nestedReadonly || !nestedSupported || !!r.nested_virtualization_env;
+  const nestedDesc = nestedReadonly
+    ? (nestedSupported
+      ? (WIN
+        ? tr("{dev} is available in WSL2 for containers started with {flag}.", { dev: '<span class="mono">/dev/kvm</span>', flag: '<span class="mono">--device /dev/kvm</span>' })
+        : tr("{dev} is available natively on this host for containers started with {flag}.", { dev: '<span class="mono">/dev/kvm</span>', flag: '<span class="mono">--device /dev/kvm</span>' }))
+      : (WIN
+        ? tr("Enable {opt} in {file} and restart WSL to expose {dev}.", { opt: '<span class="mono">nestedVirtualization=true</span>', file: '<span class="mono">.wslconfig</span>', dev: '<span class="mono">/dev/kvm</span>' })
+        : tr("Unavailable on this host ({dev} not found).", { dev: '<span class="mono">/dev/kvm</span>' })))
+    : !nestedSupported
+      ? tr("Unavailable on this Mac ({reason}).", { reason: esc(r.nested_virtualization_reason || "requires Apple M3 or newer and macOS 15 or newer") })
+      : r.nested_virtualization_env
+        ? tr("Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.", { var: '<span class="mono">KIRI_NESTED_VIRTUALIZATION</span>', dev: '<span class="mono">/dev/kvm</span>', flag: '<span class="mono">--device /dev/kvm</span>' })
+        : tr("Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.", { dev: '<span class="mono">/dev/kvm</span>', flag: '<span class="mono">--device /dev/kvm</span>' });
+  const diff = r.running_cpus !== r.cpus || Math.abs(r.running_memory_mib - r.memory_mib) > 64 || (hasDisk && r.running_disk_gb != null && r.running_disk_gb !== r.disk_gb) || (hasSwap && r.running_swap_mib != null && r.running_swap_mib !== r.swap_mib) || (hasNested && !nestedReadonly && nestedSupported && r.running_nested_virtualization != null && !!r.running_nested_virtualization !== !!r.nested_virtualization);
   if (r.awake && !diff) ui.resSaved = false;
   const pending = (r.awake || engineShown().on) && (diff || (!r.awake && ui.resSaved));
   return `<div class="pane"><h3>${tr("Resources")}</h3>
@@ -5375,6 +5622,8 @@ function resourcesPane() {
       <div class="range"><input type="range" id="res-swap" min="0" max="${maxSwap}" step="512" value="${swapVal}" aria-label="${tr("Swap")}" style="--fill:${rangeFill(swapVal, 0, maxSwap)}"><span class="num" id="res-swap-v">${swapText(swapVal)}</span></div></div>` : ""}
     ${hasDisk ? `<div class="pref"><span class="t">${tr("Disk image size")}</span><span class="d">${tr("The most the VM disk may grow to. Space is used on {os} only as data is written, and unused space can be reclaimed in {storage}. Applies on restart.", { os: OS, storage: `<button class="linkbtn" data-stgoto>${tr("Settings → Storage")}</button>` })}</span>
       <div class="range"><input type="range" id="res-disk" min="${minDisk}" max="${maxDisk}" step="${diskStep}" value="${diskVal}" aria-label="${tr("Disk image size")}" style="--fill:${rangeFill(diskVal, minDisk, maxDisk)}"><span class="num" id="res-disk-v">${diskGb(diskVal)}</span></div></div>` : ""}
+    ${hasNested ? `<div class="pref"><span class="t">${tr("Nested virtualization")}</span><span class="d">${nestedDesc}</span>
+      ${offOn("data-resnested", nestedOn, tr("Nested virtualization"), { disabled: nestedDisabled })}</div>` : ""}
     ${r.overridden ? `<p class="muted">${hasDisk ? tr("KIRI_CPUS, KIRI_MEMORY_MIB or KIRI_DISK_GB is set for the daemon, and it takes precedence over these.") : tr("KIRI_CPUS or KIRI_MEMORY_MIB is set for the daemon, and it takes precedence over these.")}</p>` : ""}
     <div class="res-foot"><span class="muted">${r.awake ? (hasDisk ? tr("Running now with {cpus}, up to {mem}, and a {disk} disk.", { cpus: cpuText(r.running_cpus), mem: gb(r.running_memory_mib), disk: diskGb(r.running_disk_gb ?? r.disk_gb) }) : tr("Running now with {cpus} and up to {mem}.", { cpus: cpuText(r.running_cpus), mem: gb(r.running_memory_mib) })) : LINUX ? tr("The engine is off; it starts with these next time.") : tr("The VM is asleep; it starts with these next time.")}</span>
       <span style="flex:1"></span>
@@ -5390,11 +5639,11 @@ function wslPane() {
   if (!WIN && !Array.isArray(list) && !hasWatch) return "";
   const watchOn = !!(prefs.watchBindMounts ?? ui.res?.watch_bind_mounts);
   const watchRow = `<div class="pref"><span class="t">${tr("Windows bind-mount file events")}</span><span class="d">${tr("Forward file changes on Windows drives (like {path}) into containers for live reload. Uses no CPU when idle.", { path: '<span class="mono">C:\\</span>' })}</span>
-    <div class="seg" role="group" aria-label="${tr("Windows bind-mount file events")}"><button data-watchbinds="0" aria-pressed="${!watchOn}">${tr("Off")}</button><button data-watchbinds="1" aria-pressed="${watchOn}">${tr("On")}</button></div></div>`;
+    ${offOn("data-watchbinds", watchOn, tr("Windows bind-mount file events"))}</div>`;
   const distros = Array.isArray(list)
     ? (list.length
       ? list.map((w) => `<div class="pref"><span class="t">${esc(w.name)}${w.engine ? ` <span class="tag k8s">${tr("Engine")}</span>` : ""}</span><span class="d">${w.engine ? `${tr("This distro runs the engine.")} ${tr("docker, Compose and Docker-socket tools reach Kiri")}` : tr("docker, Compose and Docker-socket tools reach Kiri")}</span>
-    <div class="seg" role="group" aria-label="${esc(w.name)}"><button data-wsldistro="${esc(w.name)}" data-wslon="0" aria-pressed="${!w.on}">${tr("Off")}</button><button data-wsldistro="${esc(w.name)}" data-wslon="1" aria-pressed="${!!w.on}">${tr("On")}</button></div></div>`).join("")
+    ${offOn("data-wslon", !!w.on, esc(w.name), { extra: `data-wsldistro="${esc(w.name)}"` })}</div>`).join("")
       : `<p class="muted">${tr("No other WSL distros installed.")}</p>`)
     : WIN ? `<p class="muted">${tr("Loading…")}</p>` : "";
   return `<div class="pane"><h3>${tr("WSL integration")}</h3>${watchRow}${distros}</div>`;
@@ -5714,6 +5963,13 @@ function renderSettings() {
     const sysName = LANGS.find(([id]) => id === resolveLang("system"))?.[1] || "English";
     const startAtLogin = prefs.startAtLogin ?? !LINUX;
     const stopOnQuit = prefs.stopOnQuit === true;
+    const pluginsEnabled = prefs.pluginsEnabled === true;
+    const fontPx = Math.max(FONT_FS.min, Math.min(FONT_FS.max, Math.round(Number(prefs.fontSize) || FONT_FS.def)));
+    const curScale = SIZES.reduce((best, z) => (Math.abs(z - (prefs.scale || 1)) < Math.abs(best - (prefs.scale || 1)) ? z : best), 1);
+    const logPx = Math.max(LOG_FS.min, Math.min(LOG_FS.max, Math.round(Number(prefs.logSize) || LOG_FS.def)));
+    const pxOpts = (min, max, cur, def) => Array.from({ length: max - min + 1 }, (_, i) => min + i)
+      .map((n) => `<option value="${n}"${n === cur ? " selected" : ""}${n === def ? ' data-def="1"' : ""}>${n}px</option>`).join("");
+    const zoomOpts = SIZES.map((z) => `<option value="${z}"${z === curScale ? " selected" : ""}${z === 1 ? ' data-def="1"' : ""}>${Math.round(z * 100)}%</option>`).join("");
     return `<div class="pane"><h3>${tr("Appearance")}</h3>
     <div class="pref"><span class="t" id="pref-lang-t">${tr("Language")}</span><span class="d">${tr("Follow {os} (now {lang}), or always use one language.", { os: OS, lang: sysName })}</span>
       ${langButton(sysName)}
@@ -5727,21 +5983,25 @@ function renderSettings() {
       <select id="pref-font" data-ssfont aria-label="${tr("Interface font")}">${opts(fontLists.families, prefs.font, "System")}</select></div>
     <div class="pref"><span class="t">${tr("Monospace font")}</span><span class="d">${tr("IDs, commands and code.")}</span>
       <select id="pref-mono" data-ssfont aria-label="${tr("Monospace font")}">${opts(fontLists.mono, prefs.mono, "System Mono")}</select></div>
-    <div class="pref"><span class="t">${tr("Text size")}</span><span class="d">${tr("Everything in the window.")}</span>
-      <div class="seg" role="group" aria-label="${tr("Text size")}">${SIZES.map((z) => `<button data-scale="${z}" aria-pressed="${Math.abs((prefs.scale || 1) - z) < 0.01}">${Math.round(z * 100)}%</button>`).join("")}</div></div>
-    <div class="pref"><span class="t">${tr("Log text")}</span><span class="d">${tr("Container, Kubernetes and diagnostics logs.")}</span>
-      <div class="seg" role="group" aria-label="${tr("Log text")}">${LOG_SIZES.map(([px, l]) => `<button data-logsize="${px}" aria-pressed="${prefs.logSize === px}">${tr(l)}</button>`).join("")}</div></div>
+    <div class="pref"><span class="t">${tr("Interface font size")}</span><span class="d">${tr("Text across the window.")}</span>
+      <select id="pref-fontsize" class="ss-num" aria-label="${tr("Interface font size")}">${pxOpts(FONT_FS.min, FONT_FS.max, fontPx, FONT_FS.def)}</select></div>
+    <div class="pref"><span class="t">${tr("Log font size")}</span><span class="d">${tr("Container, Kubernetes and diagnostics logs.")}</span>
+      <select id="pref-logsize" class="ss-num" aria-label="${tr("Log font size")}">${pxOpts(LOG_FS.min, LOG_FS.max, logPx, LOG_FS.def)}</select></div>
+    <div class="pref"><span class="t">${tr("Zoom")}</span><span class="d">${tr("Everything in the window.")}</span>
+      <select id="pref-scale" class="ss-num" aria-label="${tr("Zoom")}">${zoomOpts}</select></div>
     <div class="pref"><span class="t">${tr("Closing the window")}</span><span class="d">${prefs.closeButton === "close"
       ? tr("Close: the memory the window uses is freed. It takes a moment to open again, and open terminals end.")
       : tr("Hide: the window stays ready and opens again at once.")}</span>
       <div class="seg" role="group" aria-label="${tr("Closing the window")}"><button data-closebtn="hide" aria-pressed="${prefs.closeButton !== "close"}">${tr("Hide")}</button><button data-closebtn="close" aria-pressed="${prefs.closeButton === "close"}">${tr("Close")}</button></div></div>
     <div class="preview"><div class="p-title">web · nginx:alpine</div><div>Up 3 minutes · 26.3 MB · localhost:8080 → 80</div><div class="p-mono">ef9a6e2b45c2  docker run -p 8080:80 nginx</div></div>
     <div class="pref"><span class="t">${tr("Start Kiri at sign-in")}</span><span class="d">${tr("Start Kiri in the background when you sign in.")}</span>
-      <div class="seg" role="group" aria-label="${tr("Start Kiri at sign-in")}"><button data-startlogin="0" aria-pressed="${!startAtLogin}">${tr("Off")}</button><button data-startlogin="1" aria-pressed="${startAtLogin}">${tr("On")}</button></div></div>
+      ${offOn("data-startlogin", startAtLogin, tr("Start Kiri at sign-in"))}</div>
     <div class="pref"><span class="t">${tr("Stop the engine when Kiri quits")}</span><span class="d">${tr("Quitting Kiri stops running containers and the engine. Opening Kiri starts it again.")}</span>
-      <div class="seg" role="group" aria-label="${tr("Stop the engine when Kiri quits")}"><button data-stopquit="0" aria-pressed="${!stopOnQuit}">${tr("Off")}</button><button data-stopquit="1" aria-pressed="${stopOnQuit}">${tr("On")}</button></div></div>
+      ${offOn("data-stopquit", stopOnQuit, tr("Stop the engine when Kiri quits"))}</div>
     ${ui.shellPath && ui.shellPath.supported !== false ? `<div class="pref"><span class="t">${tr("Command-line tools in shell")}</span><span class="d">${tr("Add {bin} to {zshrc} and {zprofile} so {docker}, {kubectl} and {kiri} work in new terminals.", { bin: '<span class="mono">~/.kiri/bin</span>', zshrc: '<span class="mono">.zshrc</span>', zprofile: '<span class="mono">.zprofile</span>', docker: '<span class="mono">docker</span>', kubectl: '<span class="mono">kubectl</span>', kiri: '<span class="mono">kiri</span>' })}</span>
-      <div class="seg" role="group" aria-label="${tr("Command-line tools in shell")}"><button data-shellpath="0" aria-pressed="${!ui.shellPath.enabled}"${ui.shellPathBusy ? " disabled" : ""}>${tr("Off")}</button><button data-shellpath="1" aria-pressed="${!!ui.shellPath.enabled}"${ui.shellPathBusy ? " disabled" : ""}>${tr("On")}</button></div></div>` : ""}
+      ${offOn("data-shellpath", !!ui.shellPath.enabled, tr("Command-line tools in shell"), { disabled: !!ui.shellPathBusy })}</div>` : ""}
+    <div class="pref"><span class="t">${tr("Plugins")}<span class="tag beta">${tr("Closed beta")}</span></span><span class="d">${tr("Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.")} <button class="link" data-open-site="${FEEDBACK_URL}?title=${encodeURIComponent("Plugins: ")}">${tr("Report a problem")}</button></span>
+      ${offOn("data-plugins-enabled", pluginsEnabled, tr("Plugins"))}</div>
   </div>`;
   };
   const domainsPane = () => {
@@ -5768,7 +6028,7 @@ function renderSettings() {
     <div class="pref"><span class="t">HTTPS</span><span class="d">${ui.https
       ? tr("On: containers open at <span class=mono>https://</span> with Kiri's own certificate, which only vouches for <span class=mono>.kiri.local</span> and <span class=mono>.kiri.localhost</span> names.")
       : tr("Trust Kiri's certificate so {url} works. macOS asks for your password. The certificate can only vouch for Kiri's own names.", { url: `<span class=mono>https://myapp.${ui.suffix}</span>` })}</span>
-      <div class="seg" role="group" aria-label="HTTPS"><button data-https="0" aria-pressed="${!ui.https}">${tr("Off")}</button><button data-https="1" aria-pressed="${!!ui.https}">${tr("On")}</button></div></div>
+      ${offOn("data-https", !!ui.https, "HTTPS")}</div>
     ${portsPref}
     <p class="muted">${tr("Compose services answer at {addr}.", { addr: `<span class="mono">&lt;service&gt;.&lt;project&gt;.${ui.suffix}</span>` })} ${tr("Changing this needs admin rights (an administrator password), since it adds or removes {path}.", { path: `<span class="mono">/etc/resolver/kiri.local</span>` })}</p>
   </div>`;
@@ -5806,7 +6066,7 @@ function renderSettings() {
   // option in its own font made WebKit load every installed font (438 here)
   // the first time Appearance showed, freezing the window for about 3 s. The
   // preview below them shows the chosen fonts.
-  if (html === settingsShown.html && settingsShown.el?.isConnected) return;
+  if (html === settingsShown.html && settingsShown.el?.isConnected) { poolDraw(); return; }
   const c = $("content"), sameTab = settingsShown.el?.isConnected && settingsShown.tab === prefs.tab;
   const tscroll = c.querySelector(".settings .tabs")?.scrollTop || 0;
   const bscroll = sameTab ? (c.querySelector(".settings-body")?.scrollTop || 0) : 0;
@@ -5826,6 +6086,8 @@ function renderSettings() {
   settingsShown.html = html; settingsShown.el = c.firstElementChild; settingsShown.tab = prefs.tab;
   diagDrawn();
   for (const k of ["http", "https", "no_proxy"]) $(`px-${k}`)?.addEventListener("input", (ev) => { ui.pxDraft[k] = ev.target.value; });
+  $("px-pool")?.addEventListener("input", (ev) => { ui.pxDraft.pool = ev.target.value.trim(); ui.pxPoolDirty = true; ui.pxSaving = false; poolDraw(); });
+  poolDraw();
   for (const k of ["insecure", "mirrors"]) {
     $(`reg-${k}`)?.addEventListener("input", (ev) => { ui.regAdd[k] = ev.target.value; });
     $(`reg-${k}`)?.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); regListAdd(k); } });
@@ -5855,6 +6117,9 @@ function renderSettings() {
   // A list left open over a page that's gone (another view) closes; over the page drawn again, it stays.
   if (langPopState.close) $("pref-lang-btn")?.setAttribute("aria-expanded", "true");
   $("pref-mono")?.addEventListener("change", (ev) => setPref("mono", ev.target.value));
+  $("pref-fontsize")?.addEventListener("change", (ev) => setPref("fontSize", +ev.target.value));
+  $("pref-scale")?.addEventListener("change", (ev) => setPref("scale", +ev.target.value));
+  $("pref-logsize")?.addEventListener("change", (ev) => setPref("logSize", +ev.target.value));
   $("bld-cache")?.addEventListener("input", (ev) => {
     const v = +ev.target.value;
     ui.bsetDraft = { ...(ui.bsetDraft || {}), cache_gb: v };
@@ -6149,7 +6414,7 @@ const matchContainer = (c) => match(c.Names[0], c.Image) ||
 // The tab is said too, when it narrows the list as well.
 function noMatch(before = "") {
   const tab = LISTS[ui.view]?.tabs?.find(([k]) => k === tabOf(ui.view))?.[1];
-  setHTML($("content"), `${before}<div class="empty"><p>${ui.filter ? (tab ? tr("Nothing matches “{q}” in {tab}.", { q: esc(ui.filter), tab: tr(tab) }) : tr("Nothing matches “{q}”.", { q: esc(ui.filter) })) : tr("Nothing here.")}</p></div>`);
+  setHTML($("content"), html`${raw(before)}<div class="empty"><p>${ui.filter ? (tab ? tr("Nothing matches “{q}” in {tab}.", { q: ui.filter, tab: tr(tab) }) : tr("Nothing matches “{q}”.", { q: ui.filter })) : tr("Nothing here.")}</p></div>`);
 }
 /* i18n */ void [tr("Running"), tr("Stopped"), tr("Failed"), tr("In use"), tr("Unused"), tr("Untagged"), tr("Building"), tr("Completed"), tr("Canceled"), tr("Waiting"), tr("Done"), tr("Failing")];
 
@@ -6184,8 +6449,8 @@ function renderContainers() {
   // A Compose project's containers are in Compose only; the list says how many, with a link there.
   const items = sortBy(listed("containers"), "containers", CONTAINER_SORT), inCmp = kept("compose").length;
   const link = (s) => s.replace("<a>", '<button type="button" class="lnk" data-ctrcompose>').replace("</a>", "</button>");
-  if (!kept("containers").length && inCmp) return setHTML($("content"), `<div class="empty ctr-allcmp"><div><svg class="i art" viewBox="0 0 256 256"><path d="${PH.cube}"/></svg>
-    <h3>${link(trn(inCmp, "Your only container is in a <a>Compose project</a>", "All {n} containers are in <a>Compose projects</a>"))}</h3></div></div>`);
+  if (!kept("containers").length && inCmp) return setHTML($("content"), html`<div class="empty ctr-allcmp"><div><svg class="i art" viewBox="0 0 256 256"><path d="${raw(PH.cube)}"/></svg>
+    <h3>${raw(link(trn(inCmp, "Your only container is in a <a>Compose project</a>", "All {n} containers are in <a>Compose projects</a>")))}</h3></div></div>`);
   if (!kept("containers").length) return renderEmpty("containers");
   if (!items.length) return noMatch();
   table(CTR_COLS(), items.map((c) => containerRow(c)), "containers", undefined,
@@ -6281,14 +6546,14 @@ function groupActed(project) {
 // What each service is made of (its logo, language and role) is the engine's work
 // (ui/composetech.rs); the page only draws it. Each logo goes into the page once,
 // as a <symbol>, and every tile points at it.
-const cmp = { list: null, asked: 0, opening: null, failed: null, open: null, tab: "structure", file: null, draft: null, plan: null, seq: 0, applying: null, logs: null, logNewest: false, map: { z: null, focus: null, q: "" }, key: "", conflict: null, kept: null, unapplied: null, sig: "" };
+const cmp = { list: null, asked: 0, opening: null, failed: null, open: null, tab: "structure", file: null, draft: null, plan: null, seq: 0, applying: null, logs: null, logNewest: false, map: { z: null, focus: null, q: "" }, key: "", conflict: null, kept: null, unapplied: null, sig: "", vars: null, varErr: "", varAsked: "", varSaving: false };
 const LOGO_HEX = {};
 function cmpLogos(logos) {
   let host = document.getElementById("cmp-logos");
   if (!host) { document.body.insertAdjacentHTML("afterbegin", '<svg id="cmp-logos" width="0" height="0" style="position:absolute" aria-hidden="true"></svg>'); host = document.getElementById("cmp-logos"); }
   const add = Object.entries(logos || {}).filter(([k]) => !(k in LOGO_HEX));
   for (const [k, [hex]] of add) LOGO_HEX[k] = hex;
-  if (add.length) host.insertAdjacentHTML("beforeend", add.map(([k, [, d]]) => `<symbol id="lg-${esc(k)}" viewBox="0 0 24 24"><path d="${d}"/></symbol>`).join(""));
+  if (add.length) host.insertAdjacentHTML("beforeend", add.map(([k, [, d]]) => html`<symbol id="lg-${k}" viewBox="0 0 24 24"><path d="${raw(d)}"/></symbol>`).join(""));
 }
 // A service's tile: its logo (one <use> of the page's symbol), or a plain icon.
 function cmpTile(t, s, cls = "") {
@@ -6336,8 +6601,9 @@ function cmpSvcPill(p, svc) {
   const c = ui.containers.find((x) => x.Id === m.id);
   // On a map card the state stays readable beside a long name: its short form, the whole of it in the title.
   const state = c?.State || m.state, full = c ? statusTitle(c) : m.status;
-  const word = state === "restarting" ? tr("Restarting") : c ? statusText(c) : m.status;
-  return `<span class="pill ${esc(state)}${c ? exitClass(c) : ""}"${c && state !== "restarting" ? ` data-live="${esc(c.Id)}"` : ""} title="${esc(full)}">${esc(word)}</span>`;
+  const ill = c && state !== "restarting" && health(c) !== "healthy" ? healthWord(c) : "";
+  const word = state === "restarting" ? tr("Restarting") : ill || (c ? statusText(c) : m.status);
+  return `<span class="pill ${esc(state)}${c ? exitClass(c) + healthClass(c) : ""}"${c && state !== "restarting" && !ill ? ` data-live="${esc(c.Id)}"` : ""} title="${esc(full)}">${esc(word)}</span>`;
 }
 // A project's warning (a file Kiri can't check with its secrets hidden): the project's page says it in full, its row in the list too.
 // A secret used in a container name or image (namewarn) says so too, with the other warning or alone.
@@ -6428,12 +6694,12 @@ function cmpNoteRow(p, n, last) {
 // Not started (opened from its file): Start all is Apply's, in the words of a not-created service's Start.
 const cmpIdleStart = () => ibtn("play", tr("Apply the compose file to create it"), "disabled", "go");
 function renderCompose() {
-  if (!cmp.list) { cmpAsk(); return setHTML($("content"), `<div class="empty">${cmpSpin()}</div>`); }
+  if (!cmp.list) { cmpAsk(); return setHTML($("content"), html`<div class="empty">${raw(cmpSpin())}</div>`); }
   if (cmp.opening && cmpProject(cmp.opening)) { const n = cmp.opening; cmp.opening = null; return cmpOpen(n); }
   if (cmp.open && !cmpProject(cmp.open)) { cmp.open = null; renderHead(); }
   if (cmp.open) return renderComposePage();
   const projects = cmp.list.projects || [];
-  if (!kept("compose").length && !projects.length) return setHTML($("content"), `<div class="empty"><h3>${tr("No Compose projects yet")}</h3><p>${tr("Projects you start with {cmd} show up here once they have run on Kiri.", { cmd: "<code>docker compose up</code>" })}</p></div>`);
+  if (!kept("compose").length && !projects.length) return setHTML($("content"), html`<div class="empty"><h3>${tr("No Compose projects yet")}</h3><p>${raw(tr("Projects you start with {cmd} show up here once they have run on Kiri.", { cmd: "<code>docker compose up</code>" }))}</p></div>`);
   // The containers as Containers sorts them; a project sits where its first one lands.
   const items = sortBy(listed("compose"), "compose", CONTAINER_SORT), all = tabOf("compose") === "all";
   // Under All only, as the tabs count containers: services with no container, and projects with none (after the rest).
@@ -6463,8 +6729,8 @@ const CMP_NO_COMPOSE_FILE = "Made without a compose file";
 const cmpNoFile = (e) => e === CMP_NO_FILE ? `${tr("Kiri can't find this project's compose file.")} ${tr("Its logs, Start, Stop and Remove still work.")}`
   : e === CMP_NO_COMPOSE_FILE ? `${tr("Made without a compose file.")} ${tr("Logs, Start, Stop and Remove work.")}`
   : tr("The compose file isn't on this computer: {error}", { error: esc(e) });
-const CMP_TABS = [["structure", "Structure"], ["services", "Services"], ["file", "Compose file"], ["logs", "Logs"]];
-/* i18n */ void [tr("Structure"), tr("Services"), tr("Compose file"), tr("Logs")];
+const CMP_TABS = [["structure", "Structure"], ["services", "Services"], ["file", "Compose file"], ["vars", "Variables"], ["logs", "Logs"]];
+/* i18n */ void [tr("Structure"), tr("Services"), tr("Compose file"), tr("Variables"), tr("Logs")];
 const cmpDirty = () => cmp.file && cmp.draft != null && cmp.draft !== cmp.file.text;
 // Saved, but what runs isn't it: Apply failed after saving, or the plan (compared with
 // what runs, not the saved file) says something would change.
@@ -6476,50 +6742,50 @@ const cmpPlanning = () => !cmpByName() && !cmp.gone && !cmp.conflict && (!cmp.fi
 function cmpActs() {
   if (cmpByName()) return "";
   const d = cmpDirty(), run = cmp.applying?.name === cmp.open, back = !d && cmpUnapplied() && cmp.file?.restore;
-  return `${d && !run ? `<span class="muted">${tr("Not applied")}</span>${btn(tr("Discard"), "data-cmpdiscard")}` : ""}${back && !run ? btn(tr("Discard"), `data-cmprestore title="${tr("Put back the file as it was before Apply saved over it")}"`) : ""}${run ? btn(tr("Cancel"), "data-cmpcancel") : ""}${!run && !cmpCanApply() && cmpPlanning() ? `<button class="btn sm primary" data-cmpapply disabled aria-busy="true" title="${tr("Loading…")}"><span class="hspin"></span> ${tr("Apply")}</button>`
+  return `${d && !run ? `<span class="muted">${tr("Not applied")}</span>${btn(tr("Discard"), "data-cmpdiscard")}` : ""}${back && !run ? btn(tr("Discard"), `data-cmprestore title="${tr("Put back the file as it was before Apply saved over it")}"`) : ""}${run && cmpApplyCount() ? `<span class="cmp-apn" id="cmp-apn" title="${tr("Services")}">${cmpApplyCount()}</span>` : ""}${run ? btn(tr("Cancel"), "data-cmpcancel") : ""}${!run && !cmpCanApply() && cmpPlanning() ? `<button class="btn sm primary" data-cmpapply disabled aria-busy="true" title="${tr("Loading…")}"><span class="hspin"></span> ${tr("Apply")}</button>`
     : `<button class="btn sm primary" data-cmpapply${!cmpCanApply() ? " disabled" : ""}>${run ? `<span class="hspin"></span> ${tr("Applying…")}` : tr("Apply")}</button>`}`;
 }
 function renderComposePage() {
-  const p = cmpProject(cmp.open), pe = esc(p.name), c = cmpCounts(p);
-  setHTML($("title"), `<span class="crumb"><button data-cmpback>Compose</button><span aria-hidden="true">›</span><span title="${pe}">${pe}</span></span>`);
+  const p = cmpProject(cmp.open), c = cmpCounts(p);
+  setHTML($("title"), html`<span class="crumb"><button data-cmpback>Compose</button><span aria-hidden="true">›</span><span title="${p.name}">${p.name}</span></span>`);
   $("subtitle").textContent = "";
   const key = `${p.name}/${cmp.tab}`;
-  const head = `<div class="tile cmp">${svgOf("stack")}</div><div class="who"><b title="${pe}">${pe}</b></div>${cmpPill(p)}<span class="spacer"></span>
-      <span class="acts-row">${cmpProjBtns(p).join("")}</span>
-      <dl class="dfacts"><div><dt>${tr("File")}</dt><dd class="mono" title="${esc(p.files?.[0] || "")}">${esc(p.files?.[0] || "—")}</dd></div><div><dt>${tr("Services")}</dt><dd>${cmpSvcCount(p)}</dd></div><div><dt>${tr("Network")}</dt><dd>${cmpNet(p)}</dd></div>${p.updated ? `<div><dt>${tr("Created")}</dt><dd title="${tr("Newest container created {time}", { time: ago(p.updated) })}">${ago(p.updated)}</dd></div>` : ""}</dl>`;
+  const head = html`<div class="tile cmp">${raw(svgOf("stack"))}</div><div class="who"><b title="${p.name}">${p.name}</b></div>${raw(cmpPill(p))}<span class="spacer"></span>
+      <span class="acts-row">${raw(cmpProjBtns(p).join(""))}</span>
+      <dl class="dfacts"><div><dt>${tr("File")}</dt><dd class="mono" title="${p.files?.[0] || ""}">${p.files?.[0] || "—"}</dd></div><div><dt>${tr("Services")}</dt><dd>${cmpSvcCount(p)}</dd></div><div><dt>${tr("Network")}</dt><dd>${raw(cmpNet(p))}</dd></div>${p.updated ? raw(`<div><dt>${tr("Created")}</dt><dd title="${tr("Newest container created {time}", { time: ago(p.updated) })}">${ago(p.updated)}</dd></div>`) : ""}</dl>`;
   const sf = (k, label, dot, n, bad) => n || cmp.sfilter === k ? `<button class="ltab${bad && n ? " bad" : ""}" data-cmpsf="${k}" aria-pressed="${cmp.sfilter === k}">${dot ? `<i class="${dot}"></i>` : ""}${tr(label)}<span class="n">${n}</span></button>` : "";
   // The Services tab's pills, as Containers' tabs: its containers by state; a service with no container under All only.
   const cs = ui.containers.filter((c) => cmpOf(c) === p.name), nst = (k) => cs.filter((c) => ctrState(c) === k).length;
-  const tabs = CMP_TABS.map(([k, l]) => `<button data-cmptab="${k}" aria-current="${cmp.tab === k}">${tr(l)}${k === "file" && cmpDirty() ? `<span class="edot" title="${tr("Not applied")}"></span>` : ""}</button>`).join("")
-    + (cmp.tab === "services" ? `<span class="ltabs cmp-sf">${sf("all", "All", "", cs.length + cmpUnmade(p).length)}${sf("running", "Running", "moss", nst("running"))}${sf("stopped", "Stopped", "", nst("stopped"))}${sf("failed", "Failed", "red", nst("failed"), true)}</span>` : "");
+  const tabs = CMP_TABS.map(([k, l]) => html`<button data-cmptab="${k}" aria-current="${cmp.tab === k}">${tr(l)}${k === "file" && cmpDirty() ? raw(`<span class="edot" title="${tr("Not applied")}"></span>`) : ""}</button>`).join("")
+    + (cmp.tab === "services" ? html`<span class="ltabs cmp-sf">${raw(sf("all", "All", "", cs.length + cmpUnmade(p).length))}${raw(sf("running", "Running", "moss", nst("running")))}${raw(sf("stopped", "Stopped", "", nst("stopped")))}${raw(sf("failed", "Failed", "red", nst("failed"), true))}</span>` : "");
   // The file's own tab says when its file can't be found: said there once, not here too.
   // A file read since that found it: the list's "can't find" is stale.
   // By name, the file's tab says it where the plan would be: not twice.
   const pw = cmpWarns(p).filter((w) => !(p.byname && cmp.tab === "file" && w === CMP_ERR.byName()));
   const noFileErr = p.error === CMP_NO_FILE || p.error === CMP_NO_COMPOSE_FILE;
-  const warn = p.error && !(noFileErr && cmp.file && (!cmp.file.error || cmp.tab === "file")) ? `<p class="${p.error === CMP_NO_COMPOSE_FILE ? "muted cmp-asedited" : "warn"}">${noFileErr ? cmpNoFile(p.error) : tr("Kiri can't read the compose file: {error}", { error: esc(p.error) })}</p>${pw.map((w) => `<p class="warn">${esc(w)}</p>`).join("")}` : pw.map((w) => `<p class="warn">${esc(w)}</p>`).join("");
+  const warn = p.error && !(noFileErr && cmp.file && (!cmp.file.error || cmp.tab === "file")) ? html`<p class="${p.error === CMP_NO_COMPOSE_FILE ? "muted cmp-asedited" : "warn"}">${noFileErr ? raw(cmpNoFile(p.error)) : tr("Kiri can't read the compose file: {error}", { error: p.error })}</p>${raw(pw.map((w) => html`<p class="warn">${w}</p>`).join(""))}` : pw.map((w) => html`<p class="warn">${w}</p>`).join("");
   // The file's tab keeps its editor while the lists refresh: only the head, actions and warning change.
   if (cmp.key === key && $("cmp-tab")) {
-    morph($("cmp-head"), head); morph($("cmp-tabs"), `${tabs}<span class="spacer"></span><span class="dacts" id="cmp-acts">${cmpActs()}</span>`); setHTML($("cmp-warn"), warn);
+    morph($("cmp-head"), head); morph($("cmp-tabs"), html`${raw(tabs)}<span class="spacer"></span><span class="dacts" id="cmp-acts">${raw(cmpActs())}</span>`); setHTML($("cmp-warn"), warn);
     if (cmp.tab !== "file") cmpTab(p);
     return;
   }
   cmp.key = key;
-  $("content").innerHTML = `<div class="dhead" id="cmp-head">${head}</div>
-    <div class="dtabs" role="tablist" id="cmp-tabs">${tabs}<span class="spacer"></span><span class="dacts" id="cmp-acts">${cmpActs()}</span></div>
-    <div id="cmp-warn">${warn}</div>
-    ${p.fresh && !p.byname ? `<p class="muted cmp-asedited">${tr("Not started yet. Apply on the Compose file tab brings every service up.")}</p>` : ""}
+  $("content").innerHTML = html`<div class="dhead" id="cmp-head">${raw(head)}</div>
+    <div class="dtabs" role="tablist" id="cmp-tabs">${raw(tabs)}<span class="spacer"></span><span class="dacts" id="cmp-acts">${raw(cmpActs())}</span></div>
+    <div id="cmp-warn">${raw(warn)}</div>
+    ${p.fresh && !p.byname ? raw(`<p class="muted cmp-asedited">${tr("Not started yet. Apply on the Compose file tab brings every service up.")}</p>`) : ""}
     <div id="cmp-tab"></div>`;
   cmpTab(p);
 }
 function cmpTab(p) {
   const el = $("cmp-tab");
-  if (cmp.tab === "structure" && (p.byname || p.error === CMP_NO_COMPOSE_FILE) && !p.services.length) morph(el, `<div class="empty"><p>${tr("No services")}</p></div>`);
+  if (cmp.tab === "structure" && (p.byname || p.error === CMP_NO_COMPOSE_FILE) && !p.services.length) morph(el, html`<div class="empty"><p>${tr("No services")}</p></div>`);
   else if (cmp.tab === "structure") {
     const draft = (cmpDirty() || p.fresh) && cmp.plan?.services;
     const svcs = draft ? cmp.plan.services.map((s) => ({ ...s, tech: p.services.find((x) => x.name === s.name)?.tech })) : p.services;
     const vp0 = $("cmp-vp"), vTop = vp0?.scrollTop || 0, vLeft = vp0?.scrollLeft || 0;
-    const draw = () => { morph(el, `${draft && !p.fresh ? `<p class="muted cmp-asedited">${tr("Showing the file as edited, not applied yet.")}</p>` : ""}${cmpMap(p, svcs, draft ? cmp.plan.steps : null)}`); cmpMapSize(); };
+    const draw = () => { morph(el, html`${raw(draft && !p.fresh ? `<p class="muted cmp-asedited">${tr("Showing the file as edited, not applied yet.")}</p>` : "")}${raw(cmpMap(p, svcs, draft ? cmp.plan.steps : null))}`); cmpMapSize(); };
     draw();
     // Laid out for the box it really has: once more when its size is new.
     const vp = $("cmp-vp"), room = vp ? { w: vp.clientWidth, h: vp.clientHeight } : null, was = cmp.map.room;
@@ -6531,7 +6797,7 @@ function cmpTab(p) {
     // The project's rows as the list draws them, without the project's own row: its containers, then its services with none.
     const f = cmp.sfilter, cs = sortBy(ui.containers.filter((c) => cmpOf(c) === p.name && (f === "all" || ctrState(c) === f)), "cmpsvcs", CONTAINER_SORT);
     const rows = [...cs.map((c) => containerRow(c, false, { view: "compose", remove: false, file: p.error !== CMP_NO_COMPOSE_FILE })), ...(f === "all" ? cmpUnmade(p).map((s) => cmpSvcRow(p, s, false)) : [])];
-    const svcHtml = rows.length ? `<table data-view="cmpsvcs"><thead><tr>${heads(CTR_COLS(), "cmpsvcs")}<th class="r">${tr("Actions")}</th></tr></thead><tbody>${rows.join("")}</tbody></table>` : `<div class="empty"><p>${tr("No services")}</p></div>`;
+    const svcHtml = rows.length ? html`<table data-view="cmpsvcs"><thead><tr>${raw(heads(CTR_COLS(), "cmpsvcs"))}<th class="r">${tr("Actions")}</th></tr></thead><tbody>${raw(rows.join(""))}</tbody></table>` : html`<div class="empty"><p>${tr("No services")}</p></div>`;
     if (svcHtml === el._svcHtml && el.firstElementChild) return;
     morph(el, svcHtml);
     el._svcHtml = svcHtml;
@@ -6540,8 +6806,9 @@ function cmpTab(p) {
     if (!cmp.logs) { send("composelogs", { name: p.name }); cmp.logs = { loading: true }; }
     const lines = cmp.logs.lines || [], svcs = [...new Set(lines.map((l) => l.svc))];
     const shown = cmp.logNewest ? [...lines].reverse() : lines;
-    const logHtml = `<div class="logbar"><span class="spacer" style="flex:1"></span>${logSortBtn(cmp.logNewest, "data-cmplogsort")}${btn(tr("Refresh"), "data-cmplogs")}</div><div class="cmp-logs">${cmp.logs.loading ? `<p>${cmpSpin()}</p>` : cmp.logs.error ? `<p class="warn">${esc(cmp.logs.error)}</p>` : !shown.length ? `<p class="muted">${tr("No logs yet.")}</p>`
-      : shown.map((l) => `<div><span class="t">${esc(l.t.slice(11, 19))}</span><span class="svc" style="color:var(--c${svcs.indexOf(l.svc) % 5})" title="${esc(l.svc)}">${esc(l.svc)}</span>${esc(l.text)}</div>`).join("")}</div>`;
+    const logsBody = cmp.logs.loading ? html`<p>${raw(cmpSpin())}</p>` : cmp.logs.error ? html`<p class="warn">${cmp.logs.error}</p>` : !shown.length ? html`<p class="muted">${tr("No logs yet.")}</p>`
+      : shown.map((l) => html`<div><span class="t">${l.t.slice(11, 19)}</span><span class="svc" style="color:var(--c${svcs.indexOf(l.svc) % 5})" title="${l.svc}">${l.svc}</span>${l.text}</div>`).join("");
+    const logHtml = html`<div class="logbar"><span class="spacer" style="flex:1"></span>${raw(logSortBtn(cmp.logNewest, "data-cmplogsort"))}${raw(btn(tr("Refresh"), "data-cmplogs"))}</div><div class="cmp-logs">${raw(logsBody)}</div>`;
     if (logHtml === el._cmpLogHtml && el.querySelector(".cmp-logs")) return;
     const prev = el.querySelector(".cmp-logs"), lTop = prev?.scrollTop || 0, lLeft = prev?.scrollLeft || 0;
     const sortFlipped = cmp._logSortFlip; cmp._logSortFlip = false;
@@ -6551,7 +6818,8 @@ function cmpTab(p) {
     cmpFill(now);
     if (sortFlipped && now) { now.scrollTop = 0; now.scrollLeft = lLeft; }
     else if (prev && now) { now.scrollTop = lTop; now.scrollLeft = lLeft; }
-  } else cmpFileTab(p, el);
+  } else if (cmp.tab === "vars") cmpVarsTab(p, el);
+  else cmpFileTab(p, el);
 }
 
 // ---------- Structure: laid out left to right by what depends on what ----------
@@ -6608,16 +6876,18 @@ function cmpMap(p, svcs, steps) {
   const tags = { add: tr("NEW"), chg: tr("CHANGES"), rm: tr("REMOVED") };
   const cards = names.map((n) => {
     const s = all[n], t = s.tech, a = act[n], st = cmpState(p, n);
-    const cls = `card${t?.app ? " app" : ""}${mini ? " mini" : ""}${a && a !== "same" ? ` ${a}` : ""}${st === "exited" && !a ? " err" : ""}`;
+    const cls = `card${t?.app ? " app" : ""}${mini ? " mini" : ""}${a && a !== "same" ? ` ${a}` : ""}${st === "exited" && !a ? " err" : ""}${cmpWaiting(p, n) ? " wait" : ""}`;
     const tip = [`${n} · ${roleWord(t?.role)}`, cmpBuilt(t, s), t?.app && t.how ? t.how : "", s.ports?.length ? s.ports.join(", ") : "", deps(n).length ? tr("needs {list}", { list: deps(n).join(", ") }) : ""].filter(Boolean).join("\n");
     const live = cmp.applying?.name === p.name ? cmp.applying.svc[n] : null;
-    const tag = live ? `<span class="tag live">${cmpStep(live)}</span>` : tags[a] ? `<span class="tag">${tags[a]}</span>` : "";
+    // Full cards show the step in their last row, with a bar; a small card has no room and keeps the tag.
+    const prog = mini ? "" : cmpProg(p, n);
+    const tag = live && !prog ? `<span class="tag live">${cmpStep(live)}</span>` : tags[a] && !live ? `<span class="tag">${tags[a]}</span>` : "";
     const style = `${cmpAccent(t)}left:${pos[n].x}px;top:${pos[n].y}px;width:${W}px${mini ? `;height:${H}px` : ""}`;
-    if (mini) return `<div class="${cls}" data-cmpcard="${esc(n)}" style="${style}" title="${esc(tip)}">${tag}${cmpTile(t, s)}<div class="nm"><span class="nmt">${esc(n)}</span><span class="sdot ${st === "running" ? "r" : st === "exited" ? "f" : ""}"></span></div><div class="img">${esc(t?.app ? `${t.lang || "?"} · ${roleWord(t.role)}` : `${roleWord(t?.role)} · ${(s.image || "").replace(/^.*\//, "")}`)}</div></div>`;
+    if (mini) return `<div class="${cls}" data-cmpcard="${esc(n)}" style="${style}" title="${esc(tip)}">${tag}${cmpTile(t, s)}<div class="nm"><span class="nmt link" data-cmpsvcs role="link" tabindex="0" title="${tr("Services")}">${esc(n)}</span><span class="sdot ${st === "running" ? "r" : st === "exited" ? "f" : ""}"></span></div><div class="img">${esc(t?.app ? `${t.lang || "?"} · ${roleWord(t.role)}` : `${roleWord(t?.role)} · ${(s.image || "").replace(/^.*\//, "")}`)}</div></div>`;
     const vol = s.volumes?.length ? `<span class="vol">${svgOf("database")}${esc(s.volumes[0].split(":")[0].replace(/^.*[\\/]/, ""))}${s.volumes.length > 1 ? ` +${s.volumes.length - 1}` : ""}</span>` : "";
     return `<div class="${cls}" data-cmpcard="${esc(n)}" style="${style}" title="${esc(tip)}">${tag}${cmpTile(t, s)}
-      <div class="nm"><span class="nmt">${esc(n)}</span>${a === "add" ? `<span class="pill">${tr("Not created")}</span>` : cmpSvcPill(p, n)}</div><div class="img${t?.app && t.lang ? " lang" : ""}">${esc(cmpBuilt(t, s))}</div>
-      <div class="meta">${cmpRole(t)}${(s.ports || []).map((x) => `<span class="port">${esc(x.replace(":", "→"))}</span>`).join("")}${vol}</div></div>`;
+      <div class="nm"><span class="nmt link" data-cmpsvcs role="link" tabindex="0" title="${tr("Services")}">${esc(n)}</span>${a === "add" ? `<span class="pill">${tr("Not created")}</span>` : cmpSvcPill(p, n)}</div><div class="img${t?.app && t.lang ? " lang" : ""}">${esc(cmpBuilt(t, s))}</div>
+      ${prog || `<div class="meta">${cmpRole(t)}${(s.ports || []).map((x) => `<span class="port">${esc(x.replace(":", "→"))}</span>`).join("")}${vol}</div>`}</div>`;
   }).join("");
   const vols = [...new Set(svcs.flatMap((s) => s.kinds || []))].map((v) => `<span class="chip">${svgOf("database")}${esc(v)}</span>`).join("") || `<span class="muted">${tr("None")}</span>`;
   const z = cmp.map.z ?? 1;
@@ -6700,12 +6970,12 @@ function cmpHl(text, saved, bad) {
   }).join("\n");
 }
 function cmpFileTab(p, el) {
-  if (!cmp.file) return setHTML(el, `<p>${cmpSpin()}</p>`);
-  if (cmp.file.error) return setHTML(el, `<p class="${cmp.file.error === CMP_NO_COMPOSE_FILE ? "muted" : "warn"}">${cmpNoFile(cmp.file.error)}</p>`);
+  if (!cmp.file) return setHTML(el, html`<p>${raw(cmpSpin())}</p>`);
+  if (cmp.file.error) return setHTML(el, html`<p class="${cmp.file.error === CMP_NO_COMPOSE_FILE ? "muted" : "warn"}">${raw(cmpNoFile(cmp.file.error))}</p>`);
   if (cmp.draft == null) cmp.draft = cmp.file.text;
-  el.innerHTML = `<div id="cmp-conflict"></div><div class="cmp-file"><div class="outline" id="cmp-outline"></div>
-    <div class="cmp-edcol"><div class="edhead">${svgOf("logs")}<span class="path" title="${esc(cmp.file.path)}">${esc(cmp.file.path)}</span><span class="state" id="cmp-edstate"></span></div>
-      <div class="ed"><div class="gut" id="cmp-gut"></div><div class="body"><pre id="cmp-pre"></pre><textarea id="cmp-ta" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="${tr("Compose file")}"${cmpByName() ? " readonly" : ""}></textarea></div></div></div>
+  el.innerHTML = html`<div id="cmp-conflict"></div><div class="cmp-file"><div class="outline" id="cmp-outline"></div>
+    <div class="cmp-edcol"><div class="edhead">${raw(svgOf("logs"))}<span class="path" title="${cmp.file.path}">${cmp.file.path}</span><span class="state" id="cmp-edstate"></span></div>
+      <div class="ed"><div class="gut" id="cmp-gut"></div><div class="body"><pre id="cmp-pre"></pre><textarea id="cmp-ta" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="${tr("Compose file")}"${cmpByName() ? raw(" readonly") : ""}></textarea></div></div></div>
     <div class="plan" id="cmp-plan"></div></div>`;
   const ta = $("cmp-ta");
   ta.value = cmp.draft;
@@ -6716,6 +6986,74 @@ function cmpFileTab(p, el) {
   if (!cmp.plan) cmpPlanSoon();
   cmpJump();
 }
+
+// ---------- Variables: the project's own values for its compose file ----------
+// Off until the person turns it on (prefs.composeVars). The engine keeps the
+// values in compose.json; the page edits them as .env text in the same editor
+// the Compose file tab uses, so pasting a whole .env file just works.
+const cmpVarsOn = () => prefs.composeVars === true;
+
+// .env text -> KEY=VALUE pairs. Comments, `export `, quotes and blank lines
+// follow Compose's own env-file rules; one parser for saving and for display.
+function cmpVarParse(text) {
+  const out = {};
+  for (const line of text.split(/\r?\n/)) {
+    const l = line.trim();
+    if (!l || l.startsWith("#")) continue;
+    const body = l.replace(/^export\s+/, "");
+    const at = body.indexOf("=");
+    if (at < 1) continue;
+    const k = body.slice(0, at).trim(), v = body.slice(at + 1).trim().replace(/^(["'])(.*)\1$/, "$2");
+    if (k) out[k] = v;
+  }
+  return out;
+}
+const cmpVarText = (vars) => Object.entries(vars || {}).map(([k, v]) => `${k}=${v}`).join("\n") + "\n";
+const cmpVarValues = () => cmpVarParse($("cmp-vars-ta")?.value || "");
+
+// Names blue, comments faint: the compose file editor's own colours.
+function cmpVarHl(text) {
+  return text.split("\n").map((l) => {
+    const h = esc(l || " ");
+    if (/^\s*#/.test(l)) return `<span class="c">${h}</span>`;
+    const at = l.indexOf("=");
+    return at > 0 ? `<span class="k">${esc(l.slice(0, at))}</span>${esc(l.slice(at))}` : h;
+  }).join("\n") + "\n";
+}
+function cmpVarsDraw() {
+  const ta = $("cmp-vars-ta"); if (!ta) return;
+  $("cmp-vars-pre").innerHTML = cmpVarHl(ta.value);
+  $("cmp-vars-gut").innerHTML = ta.value.split("\n").map((_, i) => `<div>${i + 1}</div>`).join("");
+  cmpVarsScroll();
+}
+function cmpVarsScroll() {
+  const ta = $("cmp-vars-ta"); if (!ta) return;
+  $("cmp-vars-pre").scrollTop = ta.scrollTop; $("cmp-vars-pre").scrollLeft = ta.scrollLeft;
+  $("cmp-vars-gut").scrollTop = ta.scrollTop;
+}
+function cmpVarsTab(p, el) {
+  if (!cmpVarsOn()) return setHTML(el, `<div class="empty"><p>${tr("Project variables are off.")}</p><p class="muted">${tr("Turn them on to give the variables in this project's compose file a value.")}</p>${btn(tr("Turn on project variables"), "data-cmpvarenable")}</div>`);
+  if (!cmp.vars || cmp.vars.name !== p.name) {
+    if (cmp.varAsked !== p.name) { cmp.varAsked = p.name; send("composevars", { name: p.name }); }
+    return setHTML(el, `<p>${cmpSpin()}</p>`);
+  }
+  const vars = cmp.vars.vars || {}, names = cmp.vars.names || [];
+  const state = (n) => Object.prototype.hasOwnProperty.call(vars, n.name) ? tr("Set") : n.required ? tr("Not set") : n.default ? tr("Has a default") : tr("Not set");
+  // Long lists stay folded: the editor is what the person came here to use.
+  const used = names.length ? `<details class="vars-used"><summary>${tr("Variables the compose file uses")} (${names.length})</summary><ul>${names.map((n) => `<li><span class="mono" title="${esc(n.name)}">${esc(n.name)}</span><span class="state">${esc(state(n))}</span></li>`).join("")}</ul></details>` : "";
+  setHTML(el, `<div class="cmp-vars">
+    <div class="edhead">${svgOf("logs")}<span class="path">${tr("Environment variables")}</span><span class="state">${trn(Object.keys(vars).length, "{n} variable", "{n} variables")}</span></div>
+    <div class="ed"><div class="gut" id="cmp-vars-gut"></div><div class="body"><pre id="cmp-vars-pre"></pre><textarea id="cmp-vars-ta" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="${tr("Environment variables")}"></textarea></div></div>
+    ${cmp.varErr ? `<p class="warn">${esc(cmp.varErr)}</p>` : ""}
+    <div class="env-foot"><span class="hint">${tr("One NAME=value per line. Lines starting with # are comments.")} ${tr("Values are kept in Kiri's state folder in plain text.")}</span><span class="spacer"></span>${btn(tr("Save"), "data-cmpvarsave")}</div>
+    ${used}</div>`);
+  const ta = $("cmp-vars-ta");
+  // An older compose.json has only values: build the text from them once.
+  ta.value = typeof cmp.vars.text === "string" ? cmp.vars.text : cmpVarText(vars);
+  ta.addEventListener("input", cmpVarsDraw);
+  ta.addEventListener("scroll", cmpVarsScroll);
+  cmpVarsDraw();
+}
 function cmpScroll() {
   const ta = $("cmp-ta"); if (!ta) return;
   $("cmp-pre").scrollTop = ta.scrollTop; $("cmp-pre").scrollLeft = ta.scrollLeft; $("cmp-gut").scrollTop = ta.scrollTop;
@@ -6723,8 +7061,9 @@ function cmpScroll() {
 function cmpDraw() {
   const ta = $("cmp-ta"); if (!ta) return;
   const d = cmpDirty(), un = cmpUnapplied(), pend = cmpPending(), bad = cmp.plan?.error?.line || 0;
-  $("cmp-pre").innerHTML = cmpHl(ta.value, cmp.file.text, bad) + "\n";
-  $("cmp-gut").innerHTML = ta.value.split("\n").map((_, i) => `<div${bad === i + 1 ? ' class="bad"' : ""}>${i + 1}</div>`).join("");
+  $("cmp-pre").innerHTML = html`${raw(cmpHl(ta.value, cmp.file.text, bad))}
+`;
+  $("cmp-gut").innerHTML = ta.value.split("\n").map((_, i) => html`<div class="${bad === i + 1 ? "bad" : ""}">${i + 1}</div>`).join("");
   cmpScroll();
   const st = $("cmp-edstate"), broken = !d && cmp.plan?.error, off = d || un || broken || (pend && !cmpFresh());
   st.className = `state${off ? " dirty" : ""}`;
@@ -6732,15 +7071,15 @@ function cmpDraw() {
   st.textContent = cmpByName() ? tr("(read-only)") : d ? tr("Edited, not applied") : broken ? (broken.line ? tr("Saved, but line {n} has an error", { n: broken.line }) : /^yamlInc?$/.test(broken.errkey) ? tr("Saved, but an included file has an error") : tr("Saved, but the file has an error")) : cmpFresh() ? tr("Saved, not started yet") : un && !(un.hash && cmp.file.hash && un.hash !== cmp.file.hash) ? tr("Saved, not applied: {error}", { error: un.error || "" }) : pend || un ? tr("Saved, not applied") : cmp.plan ? tr("Saved, matches what runs") : tr("Saved");
   st.title = st.textContent;
   const cf = $("cmp-conflict");
-  if (cf) cf.innerHTML = cmp.gone ? `<div class="cmp-conflict" role="alert"><b>${tr("The compose file is gone from its folder.")}</b> ${tr("Your edits stay here. Apply waits until the file is back.")}</div>`
-    : cmp.conflict ? `<div class="cmp-conflict" role="alert"><b>${cmp.conflict.back ? tr("The compose file is back, and differs from your edits.") : tr("The file changed outside Kiri.")}</b><span class="spacer"></span>${btn(tr("Reload (lose your edits)"), "data-cmpreload")}${btn(tr("Keep editing"), "data-cmpkeep")}${cmp.conflict.hash ? btn(tr("Overwrite their changes"), "data-cmpoverwrite", "danger") : ""}</div>` : "";
+  if (cf) cf.innerHTML = cmp.gone ? html`<div class="cmp-conflict" role="alert"><b>${tr("The compose file is gone from its folder.")}</b> ${tr("Your edits stay here. Apply waits until the file is back.")}</div>`
+    : cmp.conflict ? html`<div class="cmp-conflict" role="alert"><b>${cmp.conflict.back ? tr("The compose file is back, and differs from your edits.") : tr("The file changed outside Kiri.")}</b><span class="spacer"></span>${raw(btn(tr("Reload (lose your edits)"), "data-cmpreload"))}${raw(btn(tr("Keep editing"), "data-cmpkeep"))}${cmp.conflict.hash ? raw(btn(tr("Overwrite their changes"), "data-cmpoverwrite", "danger")) : ""}</div>` : "";
   // The outline: each service, marked new, changed or broken; a click goes to its line.
   const lines = cmpLines(ta.value), acts = new Map(); ((d || cmpFresh() || un || pend) && cmp.plan?.steps || []).forEach((s) => acts.set(s.n, s.act));
   const badSvc = bad ? [...lines].filter(([, l]) => l <= bad).pop()?.[0] : null;
   const tech = (n) => cmpProject(cmp.open)?.services.find((s) => s.name === n);
-  $("cmp-outline").innerHTML = `<div class="oh">${trn(lines.size, "{n} service", "{n} services")}</div>` + [...lines].map(([n, l]) => `<button data-cmpgo="${l}" title="${tr("Starts on line {n} · click to jump there", { n: l })}"><i class="${n === badSvc ? "bad" : acts.get(n) && acts.get(n) !== "same" ? acts.get(n) : ""}"></i>${cmpTile(tech(n)?.tech, tech(n), "xs")}<span class="on" title="${esc(n)}">${esc(n)}</span><span class="ln">${tr("line {n}", { n: l })}</span></button>`).join("");
+  $("cmp-outline").innerHTML = html`<div class="oh">${trn(lines.size, "{n} service", "{n} services")}</div>` + [...lines].map(([n, l]) => html`<button data-cmpgo="${l}" title="${tr("Starts on line {n} · click to jump there", { n: l })}"><i class="${n === badSvc ? "bad" : acts.get(n) && acts.get(n) !== "same" ? acts.get(n) : ""}"></i>${raw(cmpTile(tech(n)?.tech, tech(n), "xs"))}<span class="on" title="${n}">${n}</span><span class="ln">${tr("line {n}", { n: l })}</span></button>`).join("");
   cmpPlanDraw();
-  const tabs = $("cmp-tabs"); if (tabs) { $("cmp-acts").innerHTML = cmpActs(); const ft = tabs.querySelector('[data-cmptab="file"]'); ft.querySelector(".edot")?.remove(); if (d) ft.insertAdjacentHTML("beforeend", `<span class="edot" title="${tr("Not applied")}"></span>`); }
+  const tabs = $("cmp-tabs"); if (tabs) { $("cmp-acts").innerHTML = cmpActs(); const ft = tabs.querySelector('[data-cmptab="file"]'); ft.querySelector(".edot")?.remove(); if (d) ft.insertAdjacentHTML("beforeend", html`<span class="edot" title="${tr("Not applied")}"></span>`); }
   // A note above it (the file gone, changed outside) moves it down: it still ends at the window's bottom.
   cmpFileSize();
 }
@@ -6756,6 +7095,30 @@ function cmpPlanSoon() {
   }, 350);
 }
 // Where Apply is with a service, from Compose's progress.
+// While Apply runs: how far along each state is, as a share of the way to done.
+const CMP_AT = Object.assign(Object.create(null), { pulling: 15, building: 25, pulled: 35, built: 45, removing: 50, recreating: 60, creating: 60, created: 80, starting: 80, started: 100, removed: 100 });
+const cmpRunOf = (p) => cmp.applying?.name === p.name ? cmp.applying : null;
+// In this Apply's plan and not heard from yet.
+const cmpWaiting = (p, n) => { const run = cmpRunOf(p); return !!run && !run.svc[n] && (run.plan || []).includes(n); };
+function cmpProg(p, n) {
+  const run = cmpRunOf(p); if (!run) return "";
+  const st = run.svc[n];
+  if (!st) return cmpWaiting(p, n) ? `<div class="aprog"><span class="apw">${tr("Waiting")}</span><i><b style="width:0"></b></i></div>` : "";
+  const at = CMP_AT[st] ?? 50;
+  return `<div class="aprog${at === 100 ? " ok" : ""}"><span class="tag live">${cmpStep(st)}</span><i><b style="width:${at}%"></b></i></div>`;
+}
+// Beside Cancel: how many of the plan's services are done, and how long Apply has run.
+function cmpApplyCount() {
+  const run = cmp.applying; if (!run) return "";
+  const plan = run.plan || [], done = plan.filter((n) => CMP_AT[run.svc[n]] === 100).length, s = run.t0 ? Math.max(0, Math.floor((Date.now() - run.t0) / 1000)) : null;
+  return [plan.length ? tr("{done} of {total}", { done, total: plan.length }) : "", s == null ? "" : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`].filter(Boolean).join(" · ");
+}
+// A service moved on: the count and the map's cards follow, without a whole redraw.
+function cmpApplyDraw() {
+  const n = $("cmp-apn"); if (n) n.textContent = cmpApplyCount();
+  const p = cmpProject(cmp.open);
+  if (p && cmp.tab === "structure" && $("cmp-tab") && cmpRunOf(p)) cmpTab(p);
+}
 const cmpStep = (st) => ({ pulling: tr("Pulling"), pulled: tr("Pulled"), building: tr("Building"), built: tr("Building"), recreating: tr("Recreating…"), creating: tr("Creating…"), created: tr("Starting…"), starting: tr("Starting…"), started: tr("Started"), removing: tr("Removing…"), removed: tr("Done") })[st] || st;
 const cmpWhat = (w) => ({ image: tr("image"), ports: tr("ports"), environment: tr("environment"), volumes: tr("volumes"), depends_on: tr("depends on"), build: tr("build"), settings: tr("settings"), outside: tr("the file changed outside Kiri"), vars: tr("a variable it uses changed"), pulled: tr("a newer image") })[w] || w;
 function cmpPlanDraw() {
@@ -6768,20 +7131,20 @@ function cmpPlanDraw() {
   const label = { add: tr("Create"), chg: tr("Recreate"), start: tr("Start"), rm: tr("Remove"), same: tr("Unchanged") }, mark = { add: "+", chg: "↻", start: "▸", rm: "−", same: "✓" };
   const why = (s) => s.hidden ? tr("Kiri can't show this service's details with its secrets hidden") : s.act === "add" ? (s.to ? tr("New service from {image}.", { image: `<span class="mono">${esc(s.to)}</span>` }) : tr("New service, built from its folder."))
     : s.act === "rm" ? tr("Not in the file any more: stopped and removed. Its volumes stay.")
-    : s.act === "chg" ? s.what.map((w) => w === "image" ? `${tr("image")} <del class="mono">${esc(s.from)}</del> → <ins class="mono">${esc(s.to)}</ins>` : cmpWhat(w)).join(" · ") : "";
+    : s.act === "chg" ? s.what.map((w) => w === "image" ? `${tr("image")} <del class="mono">${esc(s.from)}</del> → <ins class="mono">${esc(s.to)}</ins>` : esc(cmpWhat(w))).join(" · ") : "";
   const same = steps.filter((s) => s.act === "same"), shown = same.length > 3 ? [...steps.filter((s) => s.act !== "same"), { n: tr("{n} more", { n: same.length }), act: "same", what: [], more: same.map((s) => s.n).join(", ") }] : steps;
   // With a secret hidden Kiri has no plan to show: it says so, not "0 unchanged".
   const blind = pl?.warn?.errkey === "hiddenCheck" && !steps.length ? tr("Kiri can't show the plan with {name} hidden. {apply} will run docker compose up.", { name: pl.warn.errargs?.name || "", apply: tr("Apply") })
  : "";
   const wait = cmp.planWait === cmp.seq && cmp.plan?.seq !== cmp.seq ? cmpSpin() : "";
-  el.innerHTML = `<h4>${tr("What Apply does")}</h4>${wait ? `<p class="lede">${wait}</p>` : ""}<p class="lede">${!d ? tr("Nothing yet: the file matches what's running. Change it and this lists what happens to each service.") : pl?.error ? tr("Fix the file first.") : blind ? esc(blind) : pl ? sum : tr("Loading…")}</p>
-    ${d && pl?.warn && !pl.error ? `<div class="err warn">${esc(cmpErr({ ...pl.warn, error: pl.warn.text }))}</div>` : ""}
-    ${d && pl?.namewarn && !pl.error ? `<div class="err warn">${esc(cmpErr({ ...pl.namewarn, error: pl.namewarn.text }))}</div>` : !d && cmpNameWarn(cmpProject(cmp.open) || {}) ? `<div class="err warn">${esc(cmpNameWarn(cmpProject(cmp.open)))}</div>` : ""}
-    ${d && pl?.error ? `<div class="err">${pl.error.line ? `<b>${tr("Line {n}.", { n: pl.error.line })}</b> ` : ""}${esc(pl.error.text)}</div>` : ""}
-    <ul>${d && !pl?.error ? shown.map((s) => `<li class="a-${s.act}"${s.more ? "" : ` data-cmpgoto="${esc(s.n)}"`}><span class="ic">${mark[s.act]}</span><span class="what" title="${esc(s.n)}">${esc(s.n)}</span>${run?.svc[s.n] ? `<span class="act live">${cmpStep(run.svc[s.n])}</span>` : `<span class="act">${label[s.act]}</span>`}${s.more ? `<span class="why">${esc(s.more)}</span>` : why(s) ? `<span class="why">${why(s)}</span>` : ""}</li>`).join("") : ""}</ul>
-    ${run?.lines.length ? `<pre class="cmp-run">${esc(run.lines.slice(-8).join("\n"))}</pre>` : ""}
-    ${cmpFailedBox()}
-    <div class="foot"><span class="note">${tr("Saves the file, then runs {cmd}. Unchanged services keep running.", { cmd: '<span class="mono">docker compose up -d</span>' })}</span></div>`;
+  el.innerHTML = html`<h4>${tr("What Apply does")}</h4>${wait ? raw(`<p class="lede">${wait}</p>`) : ""}<p class="lede">${!d ? tr("Nothing yet: the file matches what's running. Change it and this lists what happens to each service.") : pl?.error ? tr("Fix the file first.") : blind ? blind : pl ? raw(sum) : tr("Loading…")}</p>
+    ${d && pl?.warn && !pl.error ? raw(html`<div class="err warn">${cmpErr({ ...pl.warn, error: pl.warn.text })}</div>`) : ""}
+    ${d && pl?.namewarn && !pl.error ? raw(html`<div class="err warn">${cmpErr({ ...pl.namewarn, error: pl.namewarn.text })}</div>`) : !d && cmpNameWarn(cmpProject(cmp.open) || {}) ? raw(html`<div class="err warn">${cmpNameWarn(cmpProject(cmp.open))}</div>`) : ""}
+    ${d && pl?.error ? raw(html`<div class="err">${pl.error.line ? raw(html`<b>${tr("Line {n}.", { n: pl.error.line })}</b> `) : ""}${pl.error.text}</div>`) : ""}
+    <ul>${d && !pl?.error ? raw(shown.map((s) => html`<li class="a-${s.act}"${s.more ? "" : raw(` data-cmpgoto="${esc(s.n)}"`)}><span class="ic">${raw(mark[s.act])}</span><span class="what" title="${s.n}">${s.n}</span>${run?.svc[s.n] ? raw(html`<span class="act live">${cmpStep(run.svc[s.n])}</span>`) : raw(html`<span class="act">${label[s.act]}</span>`)}${s.more ? raw(html`<span class="why">${s.more}</span>`) : why(s) ? raw(html`<span class="why">${raw(why(s))}</span>`) : ""}</li>`).join("")) : ""}</ul>
+    ${run?.lines.length ? raw(`<pre class="cmp-run">${esc(run.lines.slice(-8).join("\n"))}</pre>`) : ""}
+    ${raw(cmpFailedBox())}
+    <div class="foot"><span class="note">${raw(tr("Saves the file, then runs {cmd}. Unchanged services keep running.", { cmd: '<span class="mono">docker compose up -d</span>' }))}</span></div>`;
 }
 // After Apply: the services it made or started that stopped right after, each with a link to its logs.
 function cmpFailedBox() {
@@ -6798,7 +7161,8 @@ function cmpGoto(line) {
 function cmpApply() {
   if (!cmpCanApply() || cmp.applying) return;
   cmp.failed = null;
-  cmp.applying = { name: cmp.open, text: cmp.draft, lines: [], svc: Object.create(null) };
+  cmp.applying = { name: cmp.open, text: cmp.draft, lines: [], svc: Object.create(null), t0: Date.now(), plan: (cmp.plan?.steps || []).filter((s) => s.act !== "same").map((s) => s.n) };
+  const tick = setInterval(() => { if (!cmp.applying?.t0) return clearInterval(tick); const n = $("cmp-apn"); if (n) n.textContent = cmpApplyCount(); }, 1000);
   // What the draft was made from: the engine refuses if the file changed since.
   send("composeapply", { name: cmp.open, value: { text: cmp.draft, base: cmp.file.hash, mtime: cmp.file.mtime } });
   cmpDraw(); render();
@@ -6841,7 +7205,7 @@ const CMP_ERR = {
 };
 // "A, B and C" in the window's language.
 const cmpList = (xs) => { try { return new Intl.ListFormat(document.documentElement.lang || "en", { type: "conjunction" }).format(xs); } catch { return xs.join(", "); } };
-const cmpErr = (e) => (e?.errkey && Object.hasOwn(CMP_ERR, e.errkey)) ? CMP_ERR[e.errkey](e.errargs || {}) : (e?.error || "");
+const cmpErr = (e) => (e?.errkey && Object.prototype.hasOwnProperty.call(CMP_ERR, e.errkey)) ? CMP_ERR[e.errkey](e.errargs || {}) : (e?.error || "");
 function cmpEvent(e) {
   // Said once, as the event comes in; "can't find this project's file" and "made without a compose file" keep their own words (cmpNoFile).
   const keepRaw = (x) => x === CMP_NO_FILE || x === CMP_NO_COMPOSE_FILE;
@@ -6895,11 +7259,26 @@ function cmpEvent(e) {
     cmp.plan = e; cmp.planWait = 0; clearTimeout(cmp.planWaitT); if (cmp.tab === "file") return cmpDraw();
   }
   else if (e.type === "composelogs" && e.name === cmp.open) cmp.logs = e;
+  else if (e.type === "composevars") {
+    cmp.varErr = e.error || "";
+    if (!e.error) {
+      cmp.vars = e;
+      if (cmp.varSaving) {
+        cmp.varSaving = false;
+        toast("ok", tr("Variables saved"));
+        // Saved values change what `up -d` would do: ask for the plan again,
+        // so its steps say what would be recreated and Apply can be pressed.
+        cmpPlanSoon();
+      }
+    } else {
+      cmp.varSaving = false;
+    }
+  }
   else if (e.type === "composeapply" && cmp.applying?.name === e.name) {
     // Already being applied (the window reloaded while it ran): show that Apply, with Cancel, till it ends.
     // The person's own edit (Apply pressed on it) stays theirs once that Apply ends.
     if (e.done && e.busy) { const t = cmp.applying.text; cmp.applying = { name: e.name, text: null, lines: [], svc: Object.create(null), adopted: true, mine: t != null && t !== cmp.file?.text ? t : null }; toast("ok", e.error || ""); if (cmp.tab === "file") cmpDraw(); return render(); }
-    if (!e.done) { if (e.state) for (const n of e.svc || []) cmp.applying.svc[n] = e.state; else if (!cmp.applying.lines.includes(e.line)) cmp.applying.lines.push(e.line); return cmpPlanDraw(); }
+    if (!e.done) { if (e.state) for (const n of e.svc || []) cmp.applying.svc[n] = e.state; else if (!cmp.applying.lines.includes(e.line)) cmp.applying.lines.push(e.line); cmpApplyDraw(); return cmpPlanDraw(); }
     const { text, adopted, mine } = cmp.applying; cmp.applying = null;
     // Saved (whatever up did next): the file is the draft now; its new hash comes with the next read.
     // Another window's Apply: what it saved is read afresh, under the person's own edit if they have one.
@@ -6935,6 +7314,8 @@ function composeClick(t) {
   // A service with no container: its project's Services tab (its buttons and Share's cell are their own).
   else if ((el = t("tr[data-cmpsvc]")) && !t(".acts-row, .col-share")) { cmpOpen(el.dataset.cmpsvc); cmp.tab = "services"; render(); }
   else if ((el = t("[data-cmptab]"))) { cmp.tab = el.dataset.cmptab; if (cmp.tab === "logs") cmp.logs = null; render(); }
+  // A card's name is a link to the project's Services tab, where the service's container opens.
+  else if (t("[data-cmpsvcs]")) { cmp.tab = "services"; cmp.sfilter = "all"; render(); }
   else if ((el = t("[data-cmpcard]"))) { const n = el.dataset.cmpcard; cmp.map.focus = cmp.map.focus === n ? null : n; render(); }
   else if (t("[data-cmpclear]")) { cmp.map.focus = null; render(); }
   else if ((el = t("[data-cmpjump]"))) { const n = el.dataset.cmpjump; cmp.tab = "file"; render(); const l = cmpLines(cmp.draft ?? cmp.file?.text ?? "").get(n); if (l) setTimeout(() => cmpGoto(l), 0); }
@@ -6947,6 +7328,8 @@ function composeClick(t) {
   else if ((el = t("[data-cmpgo]"))) cmpGoto(+el.dataset.cmpgo);
   else if ((el = t("[data-cmpgoto]"))) { const l = cmpLines($("cmp-ta")?.value || "").get(el.dataset.cmpgoto); if (l) cmpGoto(l); }
   else if (t("[data-cmpapply]")) cmpApply();
+  else if (t("[data-cmpvarenable]")) setPref("composeVars", true);
+  else if (t("[data-cmpvarsave]")) { cmp.varSaving = true; cmp.varErr = ""; send("composevars", { name: cmp.open, value: { vars: cmpVarValues(), text: $("cmp-vars-ta")?.value || "" } }); }
   else if (t("[data-cmpdiscard]")) {
     cmp.draft = cmp.file?.text ?? null; cmp.plan = null; cmp.conflict = null; cmp.kept = null; cmp.key = "";
     // The file gone: nothing left to keep; the tab says so until it's back, then reads it afresh.
@@ -7005,7 +7388,7 @@ function containerRow(c, member = false, o = {}) {
       <td class="num nowrap">${ports(c, 1) || '<span class="muted">—</span>'}</td>
       ${shareOn() ? `<td class="col-share">${shareCell(c, name)}</td>` : ""}
       <td class="r num">${imageSize(c)}</td>
-      <td class="muted col-created">${ago(c.Created)}</td>
+      <td class="muted col-created" title="${esc(ago(c.Created))}">${shortAgo(c.Created)}</td>
       <td class="actions"><div class="acts-row">
         ${up ? ibtn("restart", tr("Restart"), `data-c="restart" data-id="${esc(c.Id)}"`, enter + roll("restart"))
           : ibtn("restart", tr("Start it to restart it"), "disabled", "ghost")}
@@ -7039,10 +7422,10 @@ function openPortMenu(anchor, id) {
   menu.id = "port-pop";
   menu.dataset.portid = id;
   menu.setAttribute("role", "menu");
-  menu.innerHTML = `<div class="hd"><span>${tr("Ports")}</span><span class="n">${all.length}</span></div>` + all.map((p) => {
+  menu.innerHTML = html`<div class="hd"><span>${tr("Ports")}</span><span class="n">${all.length}</span></div>` + all.map((p) => {
     const url = portHref(p);
-    return `<div class="port-item"><button type="button" role="menuitem" class="port-go" data-open="${url}" title="${tr("Open {url}", { url })}"><span class="p">${portLabel(p)}</span></button><button type="button" role="menuitem" class="copy port-copy" data-copy="${url}" title="${tr("Copy link")}" aria-label="${tr("Copy link")}"><svg viewBox="0 0 256 256" aria-hidden="true"><path d="${PH.copy}"/></svg></button></div>`;
-  }).join("") + `<div class="port-foot"><button type="button" role="menuitem" data-ports="${esc(id)}">${tr("Change ports")}</button></div>`;
+    return html`<div class="port-item"><button type="button" role="menuitem" class="port-go" data-open="${url}" title="${tr("Open {url}", { url })}"><span class="p">${portLabel(p)}</span></button><button type="button" role="menuitem" class="copy port-copy" data-copy="${url}" title="${tr("Copy link")}" aria-label="${tr("Copy link")}"><svg viewBox="0 0 256 256" aria-hidden="true"><path d="${raw(PH.copy)}"/></svg></button></div>`;
+  }).join("") + html`<div class="port-foot"><button type="button" role="menuitem" data-ports="${id}">${tr("Change ports")}</button></div>`;
   menu.opener = anchor.querySelector?.(".port-more") || anchor;
   menu.opener.setAttribute("aria-expanded", "true");
   document.body.append(menu);
@@ -7069,9 +7452,11 @@ function openMenu(button, id, project) {
   // Open lives here now that the row's first button is Restart.
   const domain = c.State === "running" && c.Ports?.length ? localUrl(c, cname(c)) : "";
   const open = [];
-  if (domain) open.push([tr("Open {addr}", { addr: esc(domain) }), `data-open="${esc(domain)}"`]);
+  if (domain) open.push([tr("Open {addr}", { addr: domain }), `data-open="${esc(domain)}"`]);
   if (c.State === "running") open.push([tr("Open in Terminal"), `data-terminal="${esc(cname(c))}"`]);
   const mid = [[tr("Ports…"), `data-ports="${esc(id)}"`]];
+  // Where Remove is left out: Kubernetes finds kiri-k8s by its name, and Compose names a project's containers.
+  if (!isKiriK8s(c) && button.dataset.noremove == null) mid.push([tr("Rename…"), `data-rename="${esc(id)}"`]);
   if (c.State === "running") mid.push([tr("Pause"), `data-c="pause" data-id="${esc(id)}"`]);
   if (c.State === "paused") mid.push([tr("Resume"), `data-c="unpause" data-id="${esc(id)}"`]);
   // A row drawn without Remove (Compose) has none here either; one of a project's can show its service in the file.
@@ -7085,7 +7470,7 @@ function showMenu(button, items) {
   const menu = document.createElement("div");
   menu.className = "menu";
   menu.setAttribute("role", "menu");
-  menu.innerHTML = items.map(([label, attrs, cls]) => `<button role="menuitem" class="${cls || ""}" ${attrs}>${label}</button>`).join("");
+  menu.innerHTML = items.map(([label, attrs, cls]) => html`<button role="menuitem" class="${cls || ""}" ${raw(attrs)}>${label}</button>`).join("");
   menu.opener = button;
   document.body.append(menu);
   // The text size zooms the page, so the button's place on screen and the
@@ -7107,6 +7492,7 @@ document.addEventListener("click", (ev) => {
     if (item.dataset.open) send("open", { name: item.dataset.open });
     else if (item.dataset.terminal) send("terminal", { name: item.dataset.terminal });
     else if (item.dataset.ports) openPorts(item.dataset.ports);
+    else if (item.dataset.rename) renameContainer(item.dataset.rename);
     else if (item.dataset.c) containerAction(item.dataset.c, item.dataset.id);
     else if (item.dataset.g) projectAsk(item.dataset.project, item.dataset.g);
     else composeClick((q) => item.closest(q));
@@ -7132,9 +7518,16 @@ $("content").addEventListener("scroll", closeMenu);
    pointer. Closing one near the end of the list leaves less to scroll, so the
    browser would pull the list down and the header away from the pointer;
    instead a gap holds the bottom, gone once the list is scrolled back up past it. */
+function isComposeCollapseKey(k) {
+  return typeof k === "string" && k.length > 0 && !k.startsWith("img:") && !k.startsWith("ns:");
+}
 function toggleGroup(el) {
   const g = el.dataset.group, c = $("content"), before = el.getBoundingClientRect().top;
   ui.collapsed.has(g) ? ui.collapsed.delete(g) : ui.collapsed.add(g);
+  if (ui.view === "compose" && isComposeCollapseKey(g)) {
+    prefs.composeCollapsed = [...ui.collapsed].filter(isComposeCollapseKey);
+    send("setpref", { name: "composeCollapsed", value: prefs.composeCollapsed });
+  }
   render();
   const now = c.querySelector(`tr.group[data-group="${CSS.escape(g)}"]`);
   if (!now) return;
@@ -7159,6 +7552,7 @@ $("content").addEventListener("scroll", () => {
 /* The gap belongs to the list it was made for: gone on any other page. */
 function dropHold() { const c = $("content"); c.style.removeProperty("--hold"); delete c.dataset.hold; }
 // A project's name that opens its page is a link to the keys too: Enter opens it.
+$("content").addEventListener("keydown", (ev) => { if (ev.key === "Enter" && ev.target.matches?.("[data-cmpsvcs]")) { ev.preventDefault(); ev.target.click(); } });
 $("content").addEventListener("keydown", (ev) => { const g = ev.key === "Enter" && ev.target.closest?.("[data-gopen]"); if (g) { ev.preventDefault(); ev.stopPropagation(); cmpOpen(g.dataset.gopen); } });
 
 /* The size of the container's image, from the image list. */
@@ -7218,7 +7612,7 @@ function envInput(ev) {
     return;
   }
   r.className = `env-r ${row.ok == null ? (row.k || row.v ? "new" : "") : row.k !== row.ok || row.v !== row.ov ? "chg" : ""}`;
-  $("env-chg").innerHTML = envNote(d.env);
+  $("env-chg").innerHTML = html`${raw(envNote(d.env))}`;
 }
 /* Pasting lines (a .env file) into a name fills one row each. */
 function envPaste(ev) {
@@ -7246,11 +7640,11 @@ function envApply() {
     ...c.del.map((r) => `<span class="d">- ${esc(r.ok)}=${esc(r.ov)}</span>`)].join("");
   const scrim = document.createElement("div");
   scrim.className = "scrim";
-  scrim.innerHTML = `<div class="dialog alert" role="dialog" aria-modal="true">${alertIco("info")}<h3>${up ? tr("Restart {name} with the new environment?", { name: esc(name) }) : tr("Save {name}'s new environment?", { name: esc(name) })}</h3>
-    <div class="env-diff">${diff}</div>
-    <div class="keeps"><span>${tr("<b>Kept:</b> the container itself, its files, image, ports, volumes, network and restart policy.")}</span>
-      ${up ? `<span class="warn">${tr("It restarts, so open connections drop.")}</span>` : `<span>${tr("It takes effect when it next starts.")}</span>`}
-      ${compose ? `<span class="warn">${tr("Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.", { project: esc(compose), cmd: `<span class="mono">docker compose up</span>` })}</span>` : ""}</div>
+  scrim.innerHTML = html`<div class="dialog alert" role="dialog" aria-modal="true">${raw(alertIco("info"))}<h3>${up ? tr("Restart {name} with the new environment?", { name }) : tr("Save {name}'s new environment?", { name })}</h3>
+    <div class="env-diff">${raw(diff)}</div>
+    <div class="keeps"><span>${raw(tr("<b>Kept:</b> the container itself, its files, image, ports, volumes, network and restart policy."))}</span>
+      ${up ? raw(`<span class="warn">${tr("It restarts, so open connections drop.")}</span>`) : raw(`<span>${tr("It takes effect when it next starts.")}</span>`)}
+      ${compose ? raw(`<span class="warn">${tr("Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.", { project: esc(compose), cmd: `<span class="mono">docker compose up</span>` })}</span>`) : ""}</div>
     <div class="row-end"><span></span><span><button class="btn" data-close>${tr("Back to editing")}</button> <button class="btn primary" data-go>${up ? tr("Restart") : tr("Save")}</button></span></div></div>`;
   document.body.append(scrim);
   const close = () => { scrim.remove(); document.removeEventListener("keydown", onKey); };
@@ -7282,16 +7676,18 @@ function openPorts(id) {
       <select id="pp-${i}" aria-label="${tr("Protocol")}"><option${r.proto === "tcp" ? " selected" : ""}>tcp</option><option${r.proto === "udp" ? " selected" : ""}>udp</option></select>
       <button class="btn sm" data-del="${i}" aria-label="${tr("Remove this port")}">×</button></div>`;
   const scrim = document.createElement("div");
-  scrim.className = "scrim";
+  scrim.className = "scrim ports-scrim";
   const draw = () => {
-    scrim.innerHTML = `<form class="dialog" id="ports-form">
-      <h3>${tr("Ports for {name}", { name: esc(name) })}</h3>
-      <p>${tr("Port on your {host} (localhost) → port inside the container. Leave the {host} side empty to pick a free one.", { host: tr(HOST) })}${c.State === "running" ? ` ${tr("The container keeps running.")}` : ""}</p>
+    const prevTop = $("port-list")?.scrollTop || 0;
+    scrim.innerHTML = html`<form class="dialog" id="ports-form">
+      <h3>${tr("Ports for {name}", { name })}</h3>
+      <p>${tr("Port on your {host} (localhost) → port inside the container. Leave the {host} side empty to pick a free one.", { host: tr(HOST) })}${c.State === "running" ? " " + tr("The container keeps running.") : ""}</p>
       <div class="port-head"><span>${tr(HOST)}</span><span></span><span>${tr("Container")}</span><span>${tr("Protocol")}</span><span></span></div>
-      ${rows.map(row).join("")}
+      <div class="port-list" id="port-list">${raw(rows.map(row).join(""))}</div>
       <div class="row-end"><button class="btn sm" type="button" id="ports-add">${tr("Add port")}</button>
         <span><button class="btn" type="button" id="ports-cancel">${tr("Cancel")}</button> <button class="btn primary" type="submit">${tr("Save")}</button></span></div>
     </form>`;
+    if (prevTop) $("port-list").scrollTop = prevTop;
   };
   const read = () => rows.forEach((r, i) => { r.host = $(`ph-${i}`)?.value.trim() ?? r.host; r.container = $(`pc-${i}`)?.value.trim() ?? r.container; r.proto = $(`pp-${i}`)?.value ?? r.proto; });
   draw();
@@ -7299,7 +7695,15 @@ function openPorts(id) {
   const close = () => scrim.remove();
   scrim.addEventListener("click", (ev) => {
     if (ev.target === scrim || ev.target.id === "ports-cancel") return close();
-    if (ev.target.id === "ports-add") { read(); rows.push({ host: "", container: "", proto: "tcp" }); draw(); return; }
+    if (ev.target.id === "ports-add") {
+      read();
+      rows.push({ host: "", container: "", proto: "tcp" });
+      draw();
+      const list = $("port-list");
+      if (list) list.scrollTop = list.scrollHeight;
+      $(`ph-${rows.length - 1}`)?.focus();
+      return;
+    }
     const del = ev.target.closest("[data-del]");
     if (del) { read(); rows.splice(+del.dataset.del, 1); draw(); }
   });
@@ -7319,11 +7723,45 @@ function openPorts(id) {
   });
   $("ph-0")?.focus();
 }
+/* A container's new name, checked as Docker does; a name another has is the daemon's error, as a toast. */
+function renameContainer(id) {
+  const c = ui.containers.find((x) => x.Id === id);
+  if (!c) return;
+  const name = cname(c);
+  const scrim = document.createElement("div");
+  scrim.className = "scrim";
+  scrim.innerHTML = `<form class="dialog" id="rename-form">
+    <h3>${tr("Rename {name}", { name: esc(name) })}</h3>
+    <input class="field mono" id="rename-name" value="${esc(name)}" spellcheck="false" autocomplete="off" aria-label="${tr("Name")}">
+    <div class="row-end"><span></span><span><button class="btn" type="button" data-close>${tr("Cancel")}</button> <button class="btn primary" type="submit">${tr("Rename")}</button></span></div>
+  </form>`;
+  document.body.append(scrim);
+  const close = () => scrim.remove();
+  scrim.addEventListener("click", (ev) => { if (ev.target === scrim || ev.target.closest("[data-close]")) close(); });
+  scrim.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const to = $("rename-name").value.trim().replace(/^\//, "");
+    if (to === name) return close();
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/.test(to)) return toast("error", tr("A name has letters, digits, _ . or -, and starts with a letter or digit."));
+    send("container", { action: "rename", id, name: to });
+    close();
+  });
+  $("rename-name").select();
+}
 /* i18n */ void [tr("Mac"), tr("PC"), tr("computer")];
 
 const IMAGE_SORT = {
   repo: (i) => split(i.RepoTags?.[0] || "")[0], tag: (i) => split(i.RepoTags?.[0] || "")[1], id: (i) => i.Id,
   size: (i) => i.Size || 0, created: (i) => i.Created || 0, pulled: (i) => i.Pulled || 0, used: (i) => usersOf(i).length,
+};
+const IMAGE_ENTRY_SORT = {
+  repo: (e) => (e.group ? e.repo : IMAGE_SORT.repo(e.item)),
+  tag: (e) => (e.group ? IMAGE_SORT.tag(e.members[0]) : IMAGE_SORT.tag(e.item)),
+  id: (e) => (e.group ? IMAGE_SORT.id(e.members[0]) : IMAGE_SORT.id(e.item)),
+  size: (e) => (e.group ? e.totalSize : IMAGE_SORT.size(e.item)),
+  created: (e) => (e.group ? e.latestCreated : IMAGE_SORT.created(e.item)),
+  pulled: (e) => (e.group ? e.latestPulled : IMAGE_SORT.pulled(e.item)),
+  used: (e) => (e.group ? e.groupUsers.length : IMAGE_SORT.used(e.item)),
 };
 /* View → Zoom In / Zoom Out (⌘+ / ⌘−) step through Settings' text sizes;
    Actual Size (⌘0) goes back to 100%. */
@@ -7390,7 +7828,7 @@ function runBtn(name) {
 function confirmRemove(title, note, label, go, kind = "danger") {
   const scrim = document.createElement("div");
   scrim.className = "scrim";
-  scrim.innerHTML = `<div class="dialog alert" role="alertdialog" aria-modal="true">${alertIco(/^(Remove|Delete|Clear)/.test(label) || [tr("Remove"), tr("Delete"), tr("Clear")].some((w) => w && label.startsWith(w)) ? "remove" : "warn")}<h3>${title}</h3>${note ? `<p>${note}</p>` : ""}
+  scrim.innerHTML = html`<div class="dialog alert" role="alertdialog" aria-modal="true">${raw(alertIco(/^(Remove|Delete|Clear)/.test(label) || [tr("Remove"), tr("Delete"), tr("Clear")].some((w) => w && label.startsWith(w)) ? "remove" : "warn"))}<h3>${raw(title)}</h3>${note ? raw(`<p>${note}</p>`) : ""}
     <div class="row-end"><span></span><span><button class="btn" data-close>${tr("Cancel")}</button> <button class="btn ${kind}" data-go>${tr(label)}</button></span></div></div>`;
   document.body.append(scrim);
   const close = () => { scrim.remove(); document.removeEventListener("keydown", onKey); };
@@ -7490,8 +7928,8 @@ function imageRow(i, lit, member = false) {
       ${usedCell(i, lit)}
       <td class="mono muted col-id col-tight"><span class="sel">${esc(short(i.Id))}</span>${copyBtn(i.Id, tr("image ID"))}</td>
       <td class="r num col-tight">${size(i.Size)}</td>
-      <td class="muted col-created col-tight">${i.Created > 0 ? ago(i.Created) : ""}</td>
-      <td class="muted col-tight">${i.Pulled ? ago(i.Pulled) : ""}</td>
+      <td class="muted col-created col-tight" title="${i.Created > 0 ? esc(ago(i.Created)) : ""}">${i.Created > 0 ? shortAgo(i.Created) : ""}</td>
+      <td class="muted col-tight" title="${i.Pulled ? esc(ago(i.Pulled)) : ""}">${i.Pulled ? shortAgo(i.Pulled) : ""}</td>
       <td class="actions"><div class="acts-row">
         ${runBtn(name, true)}
         ${ibtn("pull", tr("Pull"), `data-pull="${esc(name)}" ${pulling(name) || untagged(i) ? "disabled" : ""}`)}
@@ -7512,31 +7950,41 @@ function renderImages() {
     if (!byRepo.has(repo)) byRepo.set(repo, []);
     byRepo.get(repo).push(i);
   }
-  const rows = pulls.map(pullRow), lit = { n: 0 }, seenRepo = new Set();
+  const rows = pulls.map(pullRow), lit = { n: 0 }, seenRepo = new Set(), entries = [];
   for (const i of items) {
     const repo = untagged(i) ? "" : split(imgKey(i))[0];
     const members = repo ? byRepo.get(repo) : null;
     if (!members || members.length < 2) {
-      rows.push(imageRow(i, lit));
+      entries.push({ group: false, item: i });
       continue;
     }
     if (seenRepo.has(repo)) continue;
     seenRepo.add(repo);
-    const key = `img:${repo}`, open = !ui.collapsed.has(key) || !!ui.filter;
     const seenIds = new Set();
-    let totalSize = 0;
-    for (const m of members) if (!seenIds.has(m.Id)) { seenIds.add(m.Id); totalSize += m.Size || 0; }
-    rows.push(`<tr class="row group" data-group="${esc(key)}" aria-expanded="${open}">${CK0}<td class="clip"><div class="name" title="${esc(repo)}">${foldBtn(open, open ? `${tr("Hide")} ${esc(repo)}` : `${tr("Show")} ${esc(repo)}`)}${tile(members[0].icon)}<div><b>${esc(repo)}</b></div></div></td><td class="clip col-tag"><span class="muted">${trn(members.length, "{n} image", "{n} images")}</span></td><td class="col-tight"></td><td class="col-id col-tight"></td><td class="r num col-tight">${size(totalSize)}</td><td class="muted col-created col-tight"></td><td class="muted col-tight"></td><td class="actions"></td></tr>`);
+    let totalSize = 0, latestCreated = 0, latestPulled = 0;
+    for (const m of members) {
+      if (!seenIds.has(m.Id)) { seenIds.add(m.Id); totalSize += m.Size || 0; }
+      if ((m.Created || 0) > latestCreated) latestCreated = m.Created;
+      if ((m.Pulled || 0) > latestPulled) latestPulled = m.Pulled;
+    }
+    const groupUsers = ui.containers.filter((c) => seenIds.has(c.ImageID));
+    entries.push({ group: true, repo, members, totalSize, latestCreated, latestPulled, groupUsers });
+  }
+  for (const e of sortBy(entries, "images", IMAGE_ENTRY_SORT)) {
+    if (!e.group) { rows.push(imageRow(e.item, lit)); continue; }
+    const { repo, members, totalSize, latestCreated, latestPulled, groupUsers } = e;
+    const key = `img:${repo}`, open = !ui.collapsed.has(key) || !!ui.filter;
+    rows.push(`<tr class="row group" data-group="${esc(key)}" aria-expanded="${open}">${CK0}<td class="clip"><div class="name" title="${esc(repo)}">${foldBtn(open, open ? `${tr("Hide")} ${esc(repo)}` : `${tr("Show")} ${esc(repo)}`)}${tile(members[0].icon)}<div><b>${esc(repo)}</b></div></div></td><td class="clip col-tag"><span class="muted">${trn(members.length, "{n} image", "{n} images")}</span></td>${usedByCell(groupUsers, lit, tr("Not in use: no container was made from it"))}<td class="col-id col-tight"></td><td class="r num col-tight">${size(totalSize)}</td><td class="muted col-created col-tight" title="${latestCreated > 0 ? esc(ago(latestCreated)) : ""}">${latestCreated > 0 ? shortAgo(latestCreated) : ""}</td><td class="muted col-tight" title="${latestPulled > 0 ? esc(ago(latestPulled)) : ""}">${latestPulled > 0 ? shortAgo(latestPulled) : ""}</td><td class="actions"></td></tr>`);
     if (open) rows.push(...members.map((m, idx) => imageRow(m, lit, idx === members.length - 1 ? "last" : true)));
   }
-  const agoSample = [tr("just now"), tr("yesterday"), tr("{n} min ago", { n: 59 }), tr("{n} days ago", { n: 24 })];
-  // Prioritise Repository and Tag while keeping ID, Size, Created, and Pulled compact.
+  const agoSample = ["59s", "59min", "23hr", "365d"];
+  // Prioritise Repository and Tag while keeping ID, Size, Created, and Pulled compact without clipping numbers.
   table([
     [tr("Repository"), "", "repo", { share: 6, min: 150 }],
     [tr("Tag"), "col-tag", "tag", { share: 2.6, min: 124, max: 160 }],
     [tr("Used by"), "col-tight", "used", { share: 0.9, fit: tr("not in use"), extra: 24 }],
-    ["ID", "col-id col-tight", "id", { share: 0.55, fit: "000000000000", extra: 22, mono: true }],
-    [tr("Size"), "r col-tight", "size", { share: 0.3, fit: "999.9 MB" }],
+    ["ID", "col-id col-tight", "id", { share: 0.55, fit: "000000000000", extra: 28, mono: true }],
+    [tr("Size"), "r col-tight", "size", { share: 0.3, fit: "999.9 MB", extra: 10 }],
     [tr("Created"), "col-created col-tight", "created", { share: 0.4, fit: agoSample }],
     [tr("Pulled"), "col-tight", "pulled", { share: 0.4, fit: agoSample }],
   ], rows, "images");
@@ -7628,7 +8076,7 @@ function renderVolumes() {
     <td class="muted">${esc(v.Driver)}</td>
     ${usedByCell(volumeUsers(v), lit, "", true)}
     ${volumeSizeCell(v)}
-    <td class="muted">${v.CreatedAt ? ago(Date.parse(v.CreatedAt) / 1000) : ""}</td>
+    <td class="muted" title="${v.CreatedAt ? esc(ago(Date.parse(v.CreatedAt) / 1000)) : ""}">${v.CreatedAt ? shortAgo(Date.parse(v.CreatedAt) / 1000) : ""}</td>
     <td class="actions"><div class="acts-row">${ibtn("trash", tr("Remove"), `data-rmvol="${esc(v.Name)}"`, "danger")}</div></td></tr>`), "volumes");
 }
 
@@ -7790,7 +8238,7 @@ function renderNetworks() {
     <td class="muted">${esc(n.Driver)}</td>
     ${usedByCell(networkUsers(n), lit, "", true)}
     <td class="mono muted">${esc(n.IPAM?.Config?.[0]?.Subnet || "—")}</td>
-    <td class="muted">${n.Created && !n.Created.startsWith("1970") ? ago(Date.parse(n.Created) / 1000) : ""}</td>
+    <td class="muted" title="${n.Created && !n.Created.startsWith("1970") ? esc(ago(Date.parse(n.Created) / 1000)) : ""}">${n.Created && !n.Created.startsWith("1970") ? shortAgo(Date.parse(n.Created) / 1000) : ""}</td>
     <td class="actions"><div class="acts-row">${BUILTIN_NETS.has(n.Name) ? "" : ibtn("trash", tr("Remove"), `data-rmnet="${esc(n.Id)}"`, "danger")}</div></td></tr>`), "networks");
 }
 
@@ -8418,16 +8866,15 @@ function aboutUpdate(version) {
   } else if (s?.state === "error") {
     row = `<span>${tr("Version {version}", { version: v })}</span><span class="faint">${tr("Couldn't check: {error}", { error: esc(s.error || "") })}</span>${check}`;
   } else row = `<span>${tr("Version {version}", { version: v })}</span>${check}`;
-  const notes = u?.phase === "available" && (u.notes || "").trim() ? `<div class="updnotes"><b>${tr("What's new in {version}", { version: esc(u.version) })}</b>${notesHtml(u.notes)}</div>` : "";
   const fixed = s?.state === "test" || s?.state === "dev";
   const auto = prefs.updateAuto !== false;
   // Update first after two weeks away: only where Kiri updates itself, and only while it checks by itself.
   const away = prefs.updateAway !== false;
   const awayRow = fixed || !auto || LINUX || s?.state === "package" ? "" : `<div class="pref"><span class="t">${tr("Update first after two weeks away")}</span><span class="d">${away ? tr("On: when Kiri hasn't been opened for 14 days, it downloads the newest version as it opens. It still asks before it restarts.") : tr("Off: Kiri offers the update on its card and waits for you to download it.")}</span>
-      <div class="seg" role="group" aria-label="${tr("Update first after two weeks away")}"><button data-updaway="0" aria-pressed="${!away}">${tr("Off")}</button><button data-updaway="1" aria-pressed="${away}">${tr("On")}</button></div></div>`;
+      ${offOn("data-updaway", away, tr("Update first after two weeks away"))}</div>`;
   const kiriErr = s?.state === "error" && s.error ? s.error : "";
-  return `<div class="updrow">${row}</div>${notes}${forgeRow(kiriErr)}${fixed ? "" : `<div class="pref"><span class="t">${tr("Check for updates automatically")}</span><span class="d">${auto ? tr("On: Kiri checks each time it opens. It never updates without asking.") : tr("Off: Kiri checks only when you click Check now.")}</span>
-      <div class="seg" role="group" aria-label="${tr("Check for updates automatically")}"><button data-updauto="0" aria-pressed="${!auto}">${tr("Off")}</button><button data-updauto="1" aria-pressed="${auto}">${tr("On")}</button></div></div>`}${awayRow}`;
+  return `<div class="updrow">${row}</div>${forgeRow(kiriErr)}${fixed ? "" : `<div class="pref"><span class="t">${tr("Check for updates automatically")}</span><span class="d">${auto ? tr("On: Kiri checks each time it opens. It never updates without asking.") : tr("Off: Kiri checks only when you click Check now.")}</span>
+      ${offOn("data-updauto", auto, tr("Check for updates automatically"))}</div>`}${awayRow}`;
 }
 
 function renderUpdate() {
@@ -8739,7 +9186,7 @@ function annParts(a) {
     button: (b) => (NOTES_URL.test(str(b.url)) && str(b.label) ? `<button class="more" data-wn="featlink" data-url="${esc(b.url)}">${b.url.startsWith("https://github.com/") ? `<svg viewBox="0 0 256 256" aria-hidden="true"><path d="${PH.github}"/></svg>` : ""}${esc(b.label)} ↗</button>` : ""),
   };
   /* Only the parts named above: a type such as "toString" must not reach what every object has. */
-  const known = (b) => typeof b.type === "string" && Object.hasOwn(draw, b.type);
+  const known = (b) => typeof b.type === "string" && Object.prototype.hasOwnProperty.call(draw, b.type);
   const html = (list) => list.map((b) => draw[b.type](b)).join("");
   const img = blocks.find((b) => b.type === "image" && ANN_IMG.test(str(b.data)));
   const side = blocks.filter((b) => b.type === "figures" || b.type === "note");
@@ -9296,7 +9743,7 @@ NEEDS.postgis = NEEDS.timescaledb = NEEDS.postgres;
 const repoOf = (image) => (image || "").split("@")[0].replace(/:[^/]*$/, "");
 function needsFor(image) {
   const repo = repoOf(image), parts = repo.split("/");
-  const known = NEEDS[parts.slice(-2).join("/")] || NEEDS[parts.at(-1)];
+  const known = NEEDS[parts.slice(-2).join("/")] || NEEDS[parts[parts.length - 1]];
   if (known) return known;
   const p = ui.probed.get(image);
   if (p?.n) return p.n;
@@ -9308,7 +9755,7 @@ function needsFor(image) {
 // from its first stop.
 function needLearn(image, name) {
   const repo = repoOf(image), parts = repo.split("/");
-  if (!repo || NEEDS[parts.slice(-2).join("/")] || NEEDS[parts.at(-1)]) return;
+  if (!repo || NEEDS[parts.slice(-2).join("/")] || NEEDS[parts[parts.length - 1]]) return;
   try { const m = JSON.parse(localStorage.getItem("kiri.needs") || "{}"); m[repo] = name; localStorage.setItem("kiri.needs", JSON.stringify(m)); } catch {}
 }
 /* Any other image: Kiri reads its start script first (`needs`), for the
@@ -9938,7 +10385,7 @@ function drawDiagLog() {
   const el = $("dg-log");
   if (!el) return;
   const rows = dgVisible();
-  const key = `${rows.length}|${rows.at(-1)?.time}|${rows[0]?.time}|${dg.find}`;
+  const key = `${rows.length}|${rows[rows.length - 1]?.time}|${rows[0]?.time}|${dg.find}`;
   $("dg-count").textContent = dg.lines ? trn(rows.length, "{n} line", "{n} lines") : "";
   if (key === dg.shown && el.childElementCount) return;
   const sel = getSelection();
@@ -9970,7 +10417,7 @@ function diagPane() {
   return `<div class="pane diag"><h3>${tr("Diagnostics")}</h3>
     <div class="pref"><span class="t">${tr("Send crash reports automatically")}</span>
       <span class="d">${tr("When part of Kiri crashes, the stack trace and the last 200 log lines before it go to Kiri Cloud, with Kiri's and the system's versions, the computer's model and a random ID for this install. Never your Kiri Cloud account, and nothing from inside your containers. Your home folder, image and container names, tokens and passwords are taken out.")}</span>
-      <div class="seg" role="group" aria-label="${tr("Send crash reports automatically")}"><button data-dgauto="0" aria-pressed="${prefs.crashReports !== true}">${tr("Off")}</button><button data-dgauto="1" aria-pressed="${prefs.crashReports === true}">${tr("On")}</button></div></div>
+      ${offOn("data-dgauto", prefs.crashReports === true, tr("Send crash reports automatically"))}</div>
     <div class="pref"><span class="t">${tr("Diagnostics report")}</span>
       <span class="d">${tr("Recent logs, crash reports and versions in one redacted file, for when something goes wrong.")}</span>
       <div class="dg-acts"><button class="btn sm" data-dgreport="save">${tr("Create report…")}</button><button class="btn sm" data-dgreport="send">${dgIcon("send")}${tr("Send to Kiri")}</button></div>
@@ -10221,7 +10668,7 @@ window.kiri = {
         if (ui.view === "volumes") render();
         break;
       case "pull": pullEvent(e); break;
-      case "composeprojects": case "composefile": case "composeplan": case "composelogs": case "composeapply": case "composeopened": case "composerestored": case "composeaction": cmpEvent(e); break;
+      case "composeprojects": case "composefile": case "composeplan": case "composelogs": case "composeapply": case "composeopened": case "composerestored": case "composeaction": case "composevars": cmpEvent(e); break;
       case "usb": usbList(e); break;
       case "usbdone": usbDone(e); break;
       case "plugins": case "plugin-result": case "plugin-notice": case "plugin-refresh": case "plugin-prompt": case "plugin-activity": case "plugin-settings-error": case "plugin-settings-saved": case "plugin-catalog":
@@ -10268,7 +10715,7 @@ window.kiri = {
       case "vmrestarted": if (e.ok) { ui.resSaved = false; ui.vmNetSaved = false; } if (ui.restarting?.kind === "vm") stopRestartOverlay(); if (ui.view === "settings") render(); break;
       case "enginerestarted": if (ui.restarting?.kind === "engine") stopRestartOverlay(); if (!e.error) engineToast(e); break;
       case "view": if (empty[e.view] || e.view === "settings") show(e.view); break;
-      case "prefs": { const was = prefs.lang; Object.assign(prefs, e.prefs || {}); const first = !prefsIn; prefsIn = true; if (prefs.lang !== was) relang(); applyPrefs(); render(); paintEngine(); renderStatus(); if (first) starUse(); break; }
+      case "prefs": { const was = prefs.lang; Object.assign(prefs, e.prefs || {}); const first = !prefsIn; prefsIn = true; if (first && Array.isArray(prefs.composeCollapsed)) { for (const k of prefs.composeCollapsed) if (isComposeCollapseKey(k)) ui.collapsed.add(k); } if (prefs.lang !== was) relang(); window.KIRI_PLUGINS?.syncEnabled?.(); applyPrefs(); render(); paintEngine(); renderStatus(); if (first) starUse(); break; }
       case "star": if (e.ask) starAsked(e); else if ("starred" in e) starStarred(!!e.starred); break;
       case "domains": ui.suffix = e.suffix; ui.domainsOn = e.on; ui.https = !!e.https; render(); break;
       case "langpick": langPick(); break;
@@ -10415,7 +10862,16 @@ window.kiri = {
       case "importstep": ctxStep(e); ui.imp.steps[`${e.kind}/${e.name}`] = e; if (e.state !== "running") ui.imp.picked[e.kind].delete(e.name); if (ui.view === "settings") render(); drawImportModal(); break;
       case "importdone": if (ctx.card?.total) { ctx.card.finished = true; drawCtxCard(); } ui.imp.running = false; ui.imp.summary = e.failed ? tr("Imported {done}; {failed} failed (hover “Failed” for why).", { done: e.done, failed: e.failed }) : trn(e.done, "Imported {n} item.", "Imported {n} items."); send("inventory", { name: ui.imp.source }); toast(e.failed ? "error" : "ok", ui.imp.summary); drawImportModal(); break;
       case "routerports": ui.rports = e; ui.rpDraft = {}; render(); break;
-      case "proxy": ui.proxy = e; ui.pxDraft = { ...(e.settings || {}) }; if (ui.view === "settings") render(); break;
+      case "proxy": {
+        const keepPool = ui.pxPoolDirty && !ui.pxSaving && e.pool;
+        const prevPool = keepPool ? ui.pxDraft?.pool : undefined;
+        ui.proxy = e;
+        ui.pxSaving = false;
+        if (!keepPool) ui.pxPoolDirty = false;
+        ui.pxDraft = { ...(e.settings || {}), ...(e.pool ? { pool: keepPool ? prevPool : e.pool.pool } : {}) };
+        if (ui.view === "settings") render();
+        break;
+      }
       case "registryconfig": {
         // A list with edits not yet saved keeps them: saving the other list,
         // a save the daemon refused, a read that crossed a save, or a daemon
@@ -10443,7 +10899,7 @@ window.kiri = {
         if (ui.view === "settings") render();
         break;
       }
-      case "resources": ui.res = e; if (e.watch_bind_mounts != null && prefs.watchBindMounts == null) prefs.watchBindMounts = !!e.watch_bind_mounts; ui.resDraft = { cpus: e.cpus, memory_mib: e.memory_mib, ...(e.disk_gb != null ? { disk_gb: e.disk_gb } : {}), ...(e.swap_mib != null ? { swap_mib: e.swap_mib } : {}) }; if (ui.view === "settings") render(); break;
+      case "resources": ui.res = e; if (e.watch_bind_mounts != null && prefs.watchBindMounts == null) prefs.watchBindMounts = !!e.watch_bind_mounts; ui.resDraft = { cpus: e.cpus, memory_mib: e.memory_mib, ...(e.disk_gb != null ? { disk_gb: e.disk_gb } : {}), ...(e.swap_mib != null ? { swap_mib: e.swap_mib } : {}), ...(e.nested_virtualization != null && !e.nested_virtualization_readonly ? { nested_virtualization: !!e.nested_virtualization } : {}) }; if (ui.view === "settings") render(); break;
       case "storage": {
         const wasUnavail = ui.storage?.state === "unavailable";
         ui.storage = e;
@@ -10618,11 +11074,13 @@ $("content").addEventListener("click", (ev) => {
   else if (t("[data-sterrclose]")) { ui.stErr = ""; render(); }
   else if (t("[data-stgoto]")) { prefs.tab = "storage"; show("settings"); }
   else if (diagClick(t)) {}
-  else if ((el = t("[data-scale]"))) setPref("scale", +el.dataset.scale);
-  else if ((el = t("[data-logsize]"))) setPref("logSize", +el.dataset.logsize);
   else if ((el = t("[data-closebtn]"))) setPref("closeButton", el.dataset.closebtn);
   else if ((el = t("[data-startlogin]"))) setPref("startAtLogin", el.dataset.startlogin === "1");
   else if ((el = t("[data-stopquit]"))) setPref("stopOnQuit", el.dataset.stopquit === "1");
+  else if ((el = t("[data-plugins-enabled]"))) {
+    const want = el.dataset.pluginsEnabled === "1";
+    if (want !== (prefs.pluginsEnabled === true)) setPref("pluginsEnabled", want);
+  }
   else if ((el = t("[data-theme-pick]"))) setPref("theme", el.dataset.themePick);
   else if ((el = t("[data-accent]"))) setPref("accent", el.dataset.accent);
   else if (t("[data-buildprune]")) { ui.bwPruning = true; send("buildprune"); render(); }
@@ -10641,7 +11099,7 @@ $("content").addEventListener("click", (ev) => {
   else if ((el = t("[data-forgeupd]"))) forgeAction(el.dataset.forgeupd);
   else if ((el = t("[data-vmnat]"))) {
     const shared_nat = el.dataset.vmnat === "1";
-    if (ui.vmnet && !ui.vmnet.env && !!ui.vmnet.shared_nat !== shared_nat) {
+    if (ui.vmnet && !ui.vmnet.env && !ui.vmnet.userspace_nat && !!ui.vmnet.shared_nat !== shared_nat) {
       if (engineShown().on) ui.vmNetSaved = true;
       ui.vmnet = { ...ui.vmnet, shared_nat };
       send("setvmnet", { value: { shared_nat } });
@@ -10672,7 +11130,17 @@ $("content").addEventListener("click", (ev) => {
   else if (importClick(ev.target)) render();
   else if ((el = t("[data-pxmode]"))) { ui.pxDraft.mode = el.dataset.pxmode; render(); }
   else if ((el = t("[data-pxc]"))) { ui.pxDraft.containers = !!+el.dataset.pxc; render(); }
-  else if ((el = t("[data-savepx]"))) send("setproxy", { value: ui.pxDraft });
+  else if ((el = t("[data-poolreset]"))) { const f = $("px-pool"); if (f && ui.proxy?.pool) { f.value = ui.pxDraft.pool = ui.proxy.pool.default; ui.pxPoolDirty = true; ui.pxSaving = false; poolDraw(); } }
+  else if ((el = t("[data-savepx]"))) {
+    const f = $("px-pool");
+    if (f) ui.pxDraft.pool = f.value.trim();
+    if (!el.disabled && !(ui.proxy?.pool && poolCheck(ui.pxDraft.pool, ui.proxy.pool).cls === "err")) {
+      const value = { ...ui.pxDraft };
+      if (!ui.pxPoolDirty) delete value.pool;
+      ui.pxSaving = true;
+      send("setproxy", { value });
+    }
+  }
   else if (t("[data-takesock]")) { ui.sockTaking = true; send("takesocket"); render(); }
   else if (t("[data-usekiri]")) { ui.ctxSwitching = true; send("usecontext", { name: ui.status.ours }); render(); }
   else if ((el = t("[data-regadd]"))) regListAdd(el.dataset.regadd);
@@ -10680,6 +11148,13 @@ $("content").addEventListener("click", (ev) => {
   else if ((el = t("[data-regsave]"))) { ui.regSaving = el.dataset.regsave; send("setregistryconfig", { value: { [REG_KEY[el.dataset.regsave]]: ui.regDraft[el.dataset.regsave] } }); }
   else if ((el = t("[data-saverp]")) && ui.rports && !ui.rports.error) send("setrouterports", { value: { http: +(ui.rpDraft.http ?? ui.rports.http.port), https: +(ui.rpDraft.https ?? ui.rports.https.port) } });
   else if ((el = t("[data-saveres]"))) { if (engineShown().on) ui.resSaved = true; send("setresources", { value: ui.resDraft }); render(); }
+  else if ((el = t("[data-resnested]"))) {
+    const on = el.dataset.resnested === "1";
+    if (ui.res && !ui.res.nested_virtualization_readonly && ui.res.nested_virtualization_supported !== false && !ui.res.nested_virtualization_env && !!ui.resDraft.nested_virtualization !== on) {
+      ui.resDraft.nested_virtualization = on;
+      render();
+    }
+  }
   else if ((el = t("[data-watchbinds]"))) {
     const on = el.dataset.watchbinds === "1";
     if (!!(prefs.watchBindMounts ?? ui.res?.watch_bind_mounts) !== on) setPref("watchBindMounts", on);
@@ -11001,7 +11476,7 @@ function kubernetesPane() {
   const cfg = k8s.config || { lan: false, tls_san: [] };
   const draft = k8s.sanDraft ?? (cfg.tls_san || []).join(", ");
   const dis = op ? " disabled" : "";
-  const seg = (attr, value, label) => `<div class="seg" role="group" aria-label="${label}"><button ${attr}="0" aria-pressed="${!value}"${dis}>${tr("Off")}</button><button ${attr}="1" aria-pressed="${!!value}"${dis}>${tr("On")}</button></div>`;
+  const seg = (attr, value, label) => offOn(attr, !!value, label, { disabled: !!op });
   return `<div class="pane"><h3>Kubernetes</h3>
     <div class="pref"><span class="t">${tr("Kubernetes cluster")}</span>
       <span class="d"><span class="kstate"><i class="${op ? "busy" : on ? "on" : ""}"></i>${state}</span>${op && k8s.opLine ? ` · <span id="k8s-step">${esc(k8s.opLine)}</span>` : ""}<br>
@@ -11649,6 +12124,21 @@ function setRail(on) {
   document.querySelector(".vm").title = on ? `${tr(VM)}: ${$("vm-state").textContent}` : "";
 }
 $("rail-toggle").addEventListener("click", () => setRail(!document.body.classList.contains("rail")));
+function applyVmFold() {
+  const card = document.querySelector(".vm"), btn = $("vm-fold");
+  if (!card || !btn) return;
+  const folded = prefs.vmCardCollapsed === true;
+  card.classList.toggle("folded", folded);
+  const what = folded ? tr("Expand") : tr("Collapse");
+  btn.setAttribute("aria-expanded", String(!folded));
+  btn.setAttribute("aria-label", what);
+  btn.title = what;
+}
+document.querySelector(".vm-head").addEventListener("click", (ev) => {
+  if (document.body.classList.contains("rail")) return;
+  ev.stopPropagation();
+  setPref("vmCardCollapsed", prefs.vmCardCollapsed !== true);
+});
 document.querySelector(".vm").addEventListener("click", () => { if (document.body.classList.contains("rail")) setRail(false); });
 document.addEventListener("keydown", (ev) => {
   if ((WIN ? ev.ctrlKey : ev.metaKey) && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === "b" && !ev.target.closest?.("input, textarea, [contenteditable]")) {
@@ -12252,8 +12742,8 @@ function acGithub() {
 function acMenu(btn) {
   const a = sh.account || {}, live = [...sh.items.values()].filter((x) => x.state !== "ended").length;
   showMenu(btn, [
-    [`<b>${esc(a.login || "Kiri Share")}</b><span>Kiri Share · ${tr("personal account")}</span>`, "disabled", "tm-who"],
-    [tr("Kiri Share links") + (live ? ` <span class="muted">${live}</span>` : ""), 'data-tm="sharelinks"', "tm-sep"],
+    [raw(`<b>${esc(a.login || "Kiri Share")}</b><span>Kiri Share · ${tr("personal account")}</span>`), "disabled", "tm-who"],
+    [raw(tr("Kiri Share links") + (live ? ` <span class="muted">${live}</span>` : "")), 'data-tm="sharelinks"', "tm-sep"],
     [tr("Sign out"), 'data-tm="shareout"', "danger tm-sep"]]);
 }
 // Whether this click lands while the account's menu is open (closed by then): a second click shuts it.
@@ -14890,7 +15380,7 @@ send("ready");
 send("shares");
 send("logins");
 send("plugin", { action: "list" });
-send("plugin", { action: "catalog" });
+if (prefs.pluginsEnabled === true) send("plugin", { action: "catalog" });
 </script>
 </body>
 </html>

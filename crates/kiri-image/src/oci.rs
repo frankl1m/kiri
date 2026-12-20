@@ -213,6 +213,7 @@ pub fn image_from_manifest(store: &Store, name: String, digest: &str, index: Opt
             media_type: l.media_type.clone(),
             diff_id: diff_ids.and_then(|d| d.get(i)).and_then(|v| v.as_str()).map(str::to_owned),
             unpacked_bytes: None,
+            source: None,
         })
         .collect();
     let c = &cfg["config"];
@@ -225,7 +226,11 @@ pub fn image_from_manifest(store: &Store, name: String, digest: &str, index: Opt
         config_digest: config.digest,
         size: layers.iter().map(|l| l.size).sum(),
         layers,
-        platform: format!("{}/{}", cfg["os"].as_str().unwrap_or("linux"), cfg["architecture"].as_str().unwrap_or_default()),
+        platform: crate::registry::format_platform_spec(
+            cfg["os"].as_str().unwrap_or("linux"),
+            cfg["architecture"].as_str().unwrap_or_default(),
+            cfg["variant"].as_str(),
+        ),
         created: text(&cfg["created"]),
         pulled_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
         config: RunConfig { env: strings(&c["Env"]), entrypoint: strings(&c["Entrypoint"]), cmd: strings(&c["Cmd"]), working_dir: text(&c["WorkingDir"]), user: text(&c["User"]) },

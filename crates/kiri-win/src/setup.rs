@@ -517,7 +517,7 @@ fn existing_ubuntu() -> Option<String> {
 
 /// Another Docker on this PC: Docker Desktop, or a docker CLI on PATH that is not Kiri's.
 fn other_docker() -> bool {
-    let desktop = std::env::var_os("ProgramFiles").is_some_and(|p| Path::new(&p).join(r"Docker\Docker\Docker Desktop.exe").is_file());
+    let desktop = crate::dockerctx::docker_desktop_installed();
     let ours = dir().join("bin");
     let on_path = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d != ours && d.join("docker.exe").is_file()));
     desktop || on_path
@@ -2015,5 +2015,154 @@ mod tests {
         assert!(wsl_block.contains("$sig.Status -ne 'Valid'"), "missing Status check:\n{wsl_block}");
         assert!(wsl_block.contains("O=Microsoft Corporation"), "missing exact O=Microsoft Corporation check:\n{wsl_block}");
         assert!(!wsl_block.contains("*Microsoft*"), "loose *Microsoft* wildcard must be removed:\n{wsl_block}");
+    }
+
+    /// Removing docker's current context resets it to `default`, so both
+    /// scripts must put the saved one back when they make Kiri's again. With
+    /// DOCKER_CONTEXT=kiri that is so whichever context is saved.
+    #[test]
+    fn remaking_the_context_keeps_the_current_one() {
+        use std::os::windows::process::CommandExt;
+        // A docker that only knows which context is saved.
+        const FAKE: &str = "param($cur)\n$docker = 'Fake'\n$Pipe = 'x'\nfunction Docker { & $docker @args }\nfunction Fake {\n  $global:LASTEXITCODE = 0\n  switch ($args[1]) {\n    'show' { 'kiri' }\n    'rm' { $script:cur = 'default' }\n    'use' { $script:cur = $args[2] }\n  }\n}\n";
+        for (name, script) in [
+            ("setup-tools.ps1", include_str!("../../../contrib/windows/setup-tools.ps1")),
+            ("kiri.ps1", include_str!("../../../contrib/windows/kiri.ps1")),
+        ] {
+            let text = script.replace("\r\n", "\n");
+            let lines: Vec<&str> = text.lines().collect();
+            let create = lines.iter().position(|l| l.contains("context create kiri")).unwrap();
+            let start = lines[..create].iter().rposition(|l| l.is_empty() || l.starts_with("$docker =")).unwrap() + 1;
+            let end = create + lines[create..].iter().position(|l| l.contains("buildx inspect")).unwrap();
+            let driver = std::env::temp_dir().join(format!("kiri-setup-context-{}-{name}", std::process::id()));
+            std::fs::write(&driver, format!("{FAKE}{}\n\"now=$cur\"\n", lines[start..end].join("\n"))).unwrap();
+            let config = driver.with_extension("docker");
+            std::fs::create_dir_all(&config).unwrap();
+            for current in ["kiri", "other"] {
+                std::fs::write(config.join("config.json"), format!("{{\"currentContext\":\"{current}\"}}")).unwrap();
+                let out = crate::win::tool("powershell.exe")
+                    .creation_flags(super::CREATE_NO_WINDOW)
+                    .stdin(std::process::Stdio::null())
+                    .args(crate::win::PS_FILE)
+                    .arg(&driver)
+                    .arg(current)
+                    .env("DOCKER_CONFIG", &config)
+                    .output()
+                    .unwrap();
+                let said = String::from_utf8_lossy(&out.stdout);
+                assert!(said.contains(&format!("now={current}")), "{name}, from {current}: {said}{}", String::from_utf8_lossy(&out.stderr));
+            }
+            // Corrupt or empty config.json must not abort setup when reading currentContext.
+            for bad in ["", "{not json"] {
+                std::fs::write(config.join("config.json"), bad).unwrap();
+                let out = crate::win::tool("powershell.exe")
+                    .creation_flags(super::CREATE_NO_WINDOW)
+                    .stdin(std::process::Stdio::null())
+                    .args(crate::win::PS_FILE)
+                    .arg(&driver)
+                    .arg("default")
+                    .env("DOCKER_CONFIG", &config)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{name}, bad config {bad:?}: {}", String::from_utf8_lossy(&out.stderr));
+            }
+            let _ = std::fs::remove_file(&driver);
+            let _ = std::fs::remove_dir_all(&config);
+        }
+    }
+
+    /// #1293: `kiri setup` leaves kiri-forge.exe and kfg.exe as hard links of
+    /// kiri.exe, and Copy-Item onto a hard link of its own source failed, which
+    /// stopped step 4 with "installing the Docker tools failed". Both scripts
+    /// copy through Copy-Multicall, which must work on such links.
+    #[test]
+    fn multicall_copy_replaces_hard_links_of_its_source() {
+        use std::os::windows::process::CommandExt;
+        for (name, script) in [
+            ("setup-tools.ps1", include_str!("../../../contrib/windows/setup-tools.ps1")),
+            ("kiri.ps1", include_str!("../../../contrib/windows/kiri.ps1")),
+        ] {
+            let text = script.replace("\r\n", "\n");
+            let function: String = text
+                .lines()
+                .skip_while(|l| !l.starts_with("# BEGIN Copy-Multicall"))
+                .skip(1)
+                .take_while(|l| !l.starts_with("# END Copy-Multicall"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(function.contains("function Copy-Multicall"), "{name} lacks Copy-Multicall");
+            assert!(!text.contains("Copy-Item (Join-Path $bin \"kiri.exe\")"), "{name} copies kiri.exe without Copy-Multicall");
+
+            let root = std::env::temp_dir().join(format!("kiri-setup-multicall-{}-{}", name.replace('.', "-"), std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let src = root.join("kiri.exe");
+            let linked = root.join("kiri-forge.exe");
+            let missing = root.join("kfg.exe");
+            let readonly = root.join("kfg-ro.exe");
+            let dir_dst = root.join("dir-dst");
+            let locked = root.join("locked.exe");
+            std::fs::write(&src, b"kiri-v2-longer").unwrap();
+            std::fs::hard_link(&src, &linked).unwrap();
+            std::fs::write(&readonly, b"old-ro").unwrap();
+            let mut ro_perms = std::fs::metadata(&readonly).unwrap().permissions();
+            ro_perms.set_readonly(true);
+            std::fs::set_permissions(&readonly, ro_perms).unwrap();
+            std::fs::create_dir_all(&dir_dst).unwrap();
+            std::fs::write(&locked, b"keep-existing-locked").unwrap();
+
+            let driver = root.join("probar.ps1");
+            let code = format!(
+                "param([string]$Src, [string]$Dst)\r\n$ErrorActionPreference = 'Stop'\r\n{function}\r\nCopy-Multicall $Src $Dst\r\n"
+            );
+            std::fs::write(&driver, code).unwrap();
+            let run_copy = |s: &std::path::Path, d: &std::path::Path| {
+                crate::win::tool("powershell.exe")
+                    .creation_flags(super::CREATE_NO_WINDOW)
+                    .stdin(std::process::Stdio::null())
+                    .args(crate::win::PS_FILE)
+                    .arg(&driver)
+                    .arg(s)
+                    .arg(d)
+                    .output()
+                    .unwrap()
+            };
+
+            for dest in [&linked, &missing, &readonly] {
+                let out = run_copy(&src, dest);
+                assert!(
+                    out.status.success(),
+                    "{name}: Copy-Multicall failed for {}: {}{}",
+                    dest.display(),
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert_eq!(std::fs::read(dest).unwrap(), b"kiri-v2-longer", "{name}: {}", dest.display());
+            }
+            // The copy is its own file now: changing it leaves kiri.exe alone.
+            std::fs::write(&linked, b"other").unwrap();
+            assert_eq!(std::fs::read(&src).unwrap(), b"kiri-v2-longer", "{name}: still a hard link");
+
+            // Same-path and directory destinations are rejected without destroying them.
+            assert!(!run_copy(&src, &src).status.success(), "{name}: same path must fail");
+            assert_eq!(std::fs::read(&src).unwrap(), b"kiri-v2-longer", "{name}: source modified on same-path call");
+            assert!(!run_copy(&src, &dir_dst).status.success(), "{name}: directory destination must fail");
+            assert!(dir_dst.is_dir(), "{name}: directory destination removed");
+
+            // A locked destination fails cleanly without deleting the existing binary or leaking temp files.
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                let _lock = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&locked).unwrap();
+                assert!(!run_copy(&src, &locked).status.success(), "{name}: locked destination must fail");
+            }
+            assert_eq!(std::fs::read(&locked).unwrap(), b"keep-existing-locked", "{name}: locked destination was lost");
+            let leftover_tmp = std::fs::read_dir(&root)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+            assert!(!leftover_tmp, "{name}: staged temp file leaked");
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }

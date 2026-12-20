@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use self::manifest::{Gate, Manifest, TONES, url_host};
+use self::manifest::{Gate, Manifest, url_host};
 use self::runtime::{CallReply, PluginProc, Spawner};
 
 const ACTIVITY_MAX: usize = 500;
@@ -338,6 +338,93 @@ impl Plugins {
         res
     }
 
+    /// Directory bundle cache path under Kiri's state directory (never shared `/tmp`).
+    fn directory_cache_path(&self, id: &str) -> PathBuf {
+        self.root.join("cache").join(format!("{id}.{}", bundle::KPKG_EXT))
+    }
+
+    /// Atomically stage downloaded directory `.kpkg` bytes under `self.root/cache`.
+    fn stage_directory_bundle(&self, id: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+        static CACHE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let dir = self.root.join("cache");
+        fs::create_dir_all(&dir).map_err(|e| format!("failed to create plugin cache dir: {e}"))?;
+        let seq = CACHE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let part = dir.join(format!(".{id}-{}-{seq}.part", std::process::id()));
+        let dest = self.directory_cache_path(id);
+        fs::write(&part, bytes).map_err(|e| format!("failed to write staged plugin bundle: {e}"))?;
+        if let Err(e) = fs::rename(&part, &dest) {
+            let _ = fs::remove_file(&part);
+            return Err(format!("failed to stage plugin bundle: {e}"));
+        }
+        Ok(dest)
+    }
+
+    /// Download, stage, and preview an official directory plugin by `id`.
+    pub fn prompt_directory(&self, id: &str) -> Result<Value, String> {
+        self.prompt_directory_with(id, bundle::download_catalog_bundle_bytes)
+    }
+
+    pub(crate) fn prompt_directory_with(
+        &self,
+        id: &str,
+        fetch: impl FnOnce(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<Value, String> {
+        if !manifest::valid_id(id) {
+            return Err(format!("invalid plugin id \"{id}\""));
+        }
+        let bytes = fetch(id)?;
+        let staged = self.stage_directory_bundle(id, &bytes)?;
+        match self.prompt(&staged) {
+            Ok(plugin) => {
+                if plugin["id"].as_str() != Some(id) {
+                    let _ = fs::remove_file(&staged);
+                    return Err(format!(
+                        "plugin bundle id mismatch: expected \"{id}\", got \"{}\"",
+                        plugin["id"].as_str().unwrap_or("")
+                    ));
+                }
+                Ok(plugin)
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&staged);
+                Err(e)
+            }
+        }
+    }
+
+    /// Install (or update) a plugin from the official directory by `id`,
+    /// verifying that its extracted content matches `expected_sha256` from the prompt.
+    pub fn install_directory(self: &Arc<Self>, id: &str, expected_sha256: &str) -> Result<Value, String> {
+        self.install_directory_with(id, expected_sha256, bundle::download_catalog_bundle_bytes)
+    }
+
+    pub(crate) fn install_directory_with(
+        self: &Arc<Self>,
+        id: &str,
+        expected_sha256: &str,
+        fetch: impl FnOnce(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<Value, String> {
+        if !manifest::valid_id(id) {
+            return Err(format!("invalid plugin id \"{id}\""));
+        }
+        let expected_sha256 = expected_sha256.trim();
+        if expected_sha256.is_empty() {
+            return Err("missing sha256 digest (run prompt first)".into());
+        }
+        let cached = self.directory_cache_path(id);
+        let bundle_path = if cached.is_file() {
+            cached
+        } else {
+            let bytes = fetch(id)?;
+            self.stage_directory_bundle(id, &bytes)?
+        };
+        let res = self.install_verified_for(&bundle_path, Some(expected_sha256), Some(id));
+        if res.is_ok() {
+            let _ = fs::remove_file(&bundle_path);
+        }
+        res
+    }
+
     /// Install (or update) a plugin from `path`.
     pub fn install(self: &Arc<Self>, path: &Path) -> Result<Value, String> {
         self.install_verified(path, None)
@@ -348,6 +435,15 @@ impl Plugins {
     /// Copies/extracts into an isolated staging directory first, then parses, hashes, and verifies
     /// the staged copy so the source cannot be swapped between verification and placement (no TOCTOU).
     pub fn install_verified(self: &Arc<Self>, path: &Path, expected_sha256: Option<&str>) -> Result<Value, String> {
+        self.install_verified_for(path, expected_sha256, None)
+    }
+
+    fn install_verified_for(
+        self: &Arc<Self>,
+        path: &Path,
+        expected_sha256: Option<&str>,
+        expected_id: Option<&str>,
+    ) -> Result<Value, String> {
         static STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let t0 = Instant::now();
         let seq = STAGING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -377,6 +473,10 @@ impl Plugins {
                 return Err(e);
             }
         };
+        if let Some(want_id) = expected_id && m.id != want_id {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(format!("plugin bundle id mismatch: expected \"{want_id}\", got \"{}\"", m.id));
+        }
         let digest = match folder_sha256(&stage) {
             Ok(d) => d,
             Err(e) => {
@@ -870,7 +970,8 @@ impl Plugins {
         }
         let me = Arc::clone(self);
         let ev = event.to_owned();
-        std::thread::spawn(move || {
+        // Out of threads, the plugins miss this event and the daemon goes on.
+        let _ = std::thread::Builder::new().spawn(move || {
             for id in targets {
                 let _ = me.run_job(&id, json!({ "kind": "event", "event": ev, "data": data }));
             }
@@ -1781,6 +1882,11 @@ fn broadcast_locked(g: &mut Inner, event: Value) {
 
 fn copy_dir_all(src: &Path, dst: &Path, files: &mut usize, bytes: &mut u64) -> io::Result<()> {
     fs::create_dir_all(dst)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dst, fs::Permissions::from_mode(0o755))?;
+    }
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -1814,11 +1920,6 @@ fn copy_dir_all(src: &Path, dst: &Path, files: &mut usize, bytes: &mut u64) -> i
 /// Check if a `url` is allowed for an external open (https only, host in sites or homepage).
 pub fn is_safe_url(url: &str) -> bool {
     url_host(url).is_some()
-}
-
-/// Validate that a `TONE` string is in the contract's vocabulary.
-pub fn is_valid_tone(t: &str) -> bool {
-    TONES.contains(&t)
 }
 
 const SCREENSHOT_MAX_BYTES: usize = 512 << 10;
@@ -2579,6 +2680,74 @@ type = "url"
         assert!(shares.get("a").is_some(), "other live share must remain");
 
         let _ = plugins.remove("cf-test");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn directory_prompt_and_install_verify_digest_and_bundle_id() {
+        let root = std::env::temp_dir().join(format!("kiri-dir-install-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("plugin.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        fs::write(
+            src.join(manifest::FILE),
+            "name = \"cf-dir\"\ntitle = \"Cloudflare Dir\"\nversion = \"0.3.0\"\npublisher = \"kiri\"\napi = \"1\"\n[run]\nwasm = \"plugin.wasm\"\n",
+        )
+        .unwrap();
+        let kpkg = root.join("cf-dir-0.3.0.kpkg");
+        bundle::pack_dir(&src, Some(&kpkg), None).unwrap();
+        let kpkg_bytes = fs::read(&kpkg).unwrap();
+
+        let plugins = Plugins::load(root.join("plugins"));
+
+        // Invalid id is rejected before any fetch.
+        assert!(plugins.prompt_directory_with("../evil", |_| panic!("must not fetch invalid id")).is_err());
+
+        // Mismatched manifest id in the downloaded bundle is rejected and not kept in cache.
+        let mismatch = plugins.prompt_directory_with("other-id", |_| Ok(kpkg_bytes.clone())).unwrap_err();
+        assert!(mismatch.contains("id mismatch"), "{mismatch}");
+        assert!(!plugins.directory_cache_path("other-id").exists());
+
+        // Valid directory prompt stages the bundle and returns its digest.
+        let preview = plugins.prompt_directory_with("cf-dir", |id| {
+            assert_eq!(id, "cf-dir");
+            Ok(kpkg_bytes.clone())
+        })
+        .unwrap();
+        let digest = preview["digest"].as_str().unwrap().to_owned();
+        assert!(!digest.is_empty());
+        assert!(plugins.directory_cache_path("cf-dir").is_file());
+
+        // Installing with a wrong digest fails without removing the plugin or installing.
+        let bad_sha = plugins
+            .install_directory_with("cf-dir", "sha256:0000000000000000000000000000000000000000000000000000000000000000", |_| {
+                panic!("cached bundle should be reused")
+            })
+            .unwrap_err();
+        assert!(bad_sha.contains("digest mismatch"), "{bad_sha}");
+
+        // Installing with the prompt's digest reuses the staged bundle, installs, and cleans cache.
+        let installed = plugins
+            .install_directory_with("cf-dir", &digest, |_| panic!("cached bundle should be reused"))
+            .unwrap();
+        assert_eq!(installed["id"], "cf-dir");
+        assert_eq!(installed["version"], "0.3.0");
+        assert!(!plugins.directory_cache_path("cf-dir").exists());
+        assert!(plugins.list().iter().any(|p| p["id"] == "cf-dir"));
+
+        // Removing cache before install falls back to fetching while still enforcing digest.
+        let _ = plugins.remove("cf-dir");
+        let reinstalled = plugins
+            .install_directory_with("cf-dir", &digest, |id| {
+                assert_eq!(id, "cf-dir");
+                Ok(kpkg_bytes.clone())
+            })
+            .unwrap();
+        assert_eq!(reinstalled["id"], "cf-dir");
+        assert!(!plugins.directory_cache_path("cf-dir").exists());
+
+        let _ = plugins.remove("cf-dir");
         let _ = fs::remove_dir_all(&root);
     }
 }

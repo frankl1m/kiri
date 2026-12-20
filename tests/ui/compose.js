@@ -38,7 +38,7 @@ t("a project's name opens its page; a service's card can be lit", () => {
   click(document.querySelector('#content tr.group [data-gopen="shop"]'));
   eq([cmp.open, cmp.map.focus, sent.some((m) => m.type === "composefile")], ["shop", null, true], "opens the page");
   cmpOpen("shop", "web");
-  eq([...document.querySelectorAll("#cmp-tabs [data-cmptab]")].map((b) => b.dataset.cmptab), ["structure", "services", "file", "logs"], "four tabs");
+  eq([...document.querySelectorAll("#cmp-tabs [data-cmptab]")].map((b) => b.dataset.cmptab), ["structure", "services", "file", "vars", "logs"], "five tabs");
   eq(document.querySelectorAll("#content .card").length, 2, "two cards on the map");
   eq(document.querySelector('.card[data-cmpcard="db"]').classList.contains("dim"), false, "what web needs stays lit");
   const lit = document.querySelector('.card[data-cmpcard="web"]');
@@ -77,6 +77,11 @@ t("Apply shows where each service is, not Compose's lines", () => {
   eq(!!document.querySelector("#cmp-plan .cmp-run"), false, "no raw lines while there are none to show");
   click(document.querySelector('[data-cmptab="structure"]'));
   eq(document.querySelector('.card[data-cmpcard="db"] .tag')?.textContent, "Recreating…", "and on its map card");
+  const bar = (n) => document.querySelector(`.card[data-cmpcard="${n}"] .aprog b`)?.style.width;
+  eq([bar("db"), bar("web"), document.querySelector('.card[data-cmpcard="web"] .aprog').classList.contains("ok")], ["60%", "100%", true], "each card's bar is where its service is");
+  eq(/^1 \D+ 3( · \d+:\d\d)?$/.test($("cmp-apn")?.textContent || ""), true, "beside Cancel: how many are done: " + $("cmp-apn")?.textContent);
+  kiri.on({ type: "composeapply", name: "shop", svc: ["db"], state: "started" });
+  eq([bar("db"), $("cmp-apn").textContent.startsWith("2 ")], ["100%", true], "a service moving on redraws its card and the count at once");
   kiri.on({ type: "composeapply", name: "shop", done: true, ok: true, hash: "ok2" });
 });
 t("Apply that leaves a service stopped says which one, with a link to its logs", () => {
@@ -117,6 +122,16 @@ t("a long state ends in … on its map card", () => {
   const cs = getComputedStyle(pill);
   eq([cs.textOverflow, cs.overflow, nm.scrollWidth <= nm.clientWidth + 1], ["ellipsis", "hidden", true], "the pill ends in … inside its card");
 });
+t("a card's name is a link to the Services tab", () => {
+  const link = document.querySelector('.card[data-cmpcard="web"] .nmt');
+  eq([link.classList.contains("link"), link.getAttribute("role"), link.tabIndex, getComputedStyle(link).cursor], [true, "link", 0, "pointer"], "the name reads as a link");
+  click(link);
+  eq(document.querySelector("#cmp-tabs [data-cmptab][aria-current=true]")?.dataset.cmptab, "services", "the name opens Services");
+  eq(document.querySelectorAll("#cmp-tab table[data-view=cmpsvcs] tbody tr").length > 0, true, "with the project's containers listed");
+  click(document.querySelector('[data-cmptab="structure"]'));
+  click(document.querySelector('.card[data-cmpcard="web"] .tile, .card[data-cmpcard="web"] .img'));
+  eq(document.querySelector("#cmp-tabs [data-cmptab][aria-current=true]")?.dataset.cmptab, "structure", "the rest of the card still only highlights");
+});
 t("back to the list", () => { click(document.querySelector("[data-cmpback]")); });
 t("Open a compose file… asks the app for the system's dialog; the page never sends a path", () => {
   const b = document.querySelector("[data-cmpopenfile]");
@@ -133,7 +148,7 @@ t("a file opened that has never run: listed as Not started, and its page opens",
   kiri.on({ ...PROJECTS, projects: [...PROJECTS.projects, BLOG] });
   eq([cmp.open, sent.some((m) => m.type === "composefile" && m.name === "blog")], ["blog", true], "the project's page, asking for its file");
   eq(document.querySelector("#cmp-head .pill").textContent, "Not started", "its state");
-  eq([...document.querySelectorAll("#cmp-tabs [data-cmptab]")].length, 4, "the same four tabs");
+  eq([...document.querySelectorAll("#cmp-tabs [data-cmptab]")].length, 5, "the same five tabs");
   eq(document.querySelectorAll("#content .card").length, 2, "Structure maps its services");
   eq($("n-compose").textContent, "2", "the sidebar counts it");
 });

@@ -136,6 +136,13 @@ pub fn check(parts: &[Part]) -> Result<Checked, String> {
 /// that the target has baseline headroom (1 GB) rather than the current
 /// store's allocated size.
 pub fn check_with(parts: &[Part], copy: bool) -> Result<Checked, String> {
+    check_parts(parts, copy, true)
+}
+
+/// Validates move destinations; when `probe_source` is false (timed-out
+/// unavailable recovery, #1369), never touches `from` on the filesystem so a
+/// blocked drive cannot hang validation or switching.
+fn check_parts(parts: &[Part], copy: bool, probe_source: bool) -> Result<Checked, String> {
     let mut replaces = false;
     // Per filesystem: a folder on it, and the bytes moving there.
     let mut needs: Vec<(u64, PathBuf, u64)> = Vec::new();
@@ -144,8 +151,22 @@ pub fn check_with(parts: &[Part], copy: bool) -> Result<Checked, String> {
         if !to.is_absolute() || to.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err(format!("{} isn't a full path: choose a folder", to.display()));
         }
+        if !probe_source {
+            for q in parts {
+                if q.from == *to {
+                    return Err(format!("Kiri's data is already in {}", to.display()));
+                }
+                if to.starts_with(&q.from) {
+                    return Err(format!("{} is inside Kiri's data folder {}: choose a folder outside it", to.display(), q.from.display()));
+                }
+                if q.from.starts_with(to) {
+                    return Err(format!("Kiri's data folder {} is inside {}: choose another folder", q.from.display(), to.display()));
+                }
+            }
+        }
+        let dest = real(to);
         for q in parts {
-            let (from, dest) = (real(&q.from), real(to));
+            let from = if probe_source { real(&q.from) } else { q.from.clone() };
             if from == dest {
                 return Err(format!("Kiri's data is already in {}", to.display()));
             }
@@ -177,7 +198,7 @@ pub fn check_with(parts: &[Part], copy: bool) -> Result<Checked, String> {
             return Err(format!("{} is on a {name} drive, which can't hold Kiri's data (no sparse files, owners or links): choose a folder on another drive", to.display()));
         }
         treecopy::probe_writable(near).map_err(|e| format!("Kiri can't write in {}: {e}", near.display()))?;
-        let bytes = if copy { treecopy::allocated(&p.from, &p.skip) } else { 0 };
+        let bytes = if copy && probe_source { treecopy::allocated(&p.from, &p.skip) } else { 0 };
         let dev = treecopy::device(near).map_err(|e| format!("{}: {e}", near.display()))?;
         match needs.iter_mut().find(|(d, _, _)| *d == dev) {
             Some(n) => n.2 += bytes,
@@ -562,6 +583,34 @@ fn used(root: &Path) -> u64 {
     let n = treecopy::allocated(root, &["agent"]) + agent_dir(root, &default).map_or(0, |a| treecopy::allocated(&a, &[]));
     *cached = Some((root.to_owned(), Instant::now(), n));
     n
+}
+
+/// `GET /kiri/storage` when startup timed out waiting on a potentially blocked
+/// data folder (#1369): returns the unavailable payload with zero filesystem
+/// I/O so Settings -> Storage never hangs on the same kernel-blocked volume.
+fn status_timed_out(root: &Path) -> Value {
+    let default = kiri_image::Store::os_default_root().ok();
+    let env = std::env::var_os("KIRI_DATA_DIR").is_some();
+    let custom = !env && default.as_deref().is_some_and(|d| d != root);
+    let active = moving();
+    let m = moving_state();
+    json!({
+        "path": root,
+        "default": default,
+        "custom": custom,
+        "env": env,
+        "state": "unavailable",
+        "used": null,
+        "free": null,
+        "fs": null,
+        "disk_host": null,
+        "disk_in_use": null,
+        "disk_limit": null,
+        "reclaimable": null,
+        "moving": m.to.as_ref().filter(|_| active).map(|to| json!({"to": to, "phase": m.phase, "done": m.done, "total": m.total})),
+        "error": m.error,
+        "old": null,
+    })
 }
 
 /// `GET /kiri/storage`: for the data folder `root`, or for the chosen
@@ -1075,10 +1124,29 @@ fn remove_old_folder(old: &Path, root: &Path) -> Result<(), String> {
 /// lets the user point to another folder (a drive mounted elsewhere, or
 /// a fresh folder). Everything else says why it can't.
 pub fn serve_unavailable(stream: UnixStream, missing: &Path) -> io::Result<()> {
+    serve_unavailable_with(stream, missing, false, restart_soon)
+}
+
+/// Like [`serve_unavailable`], for a data folder that timed out during start-up
+/// (#1369): avoids touching the blocked filesystem in `GET /kiri/storage`, and
+/// lets `POST /kiri/storage/retry` restart directly without checking for a
+/// custom-move marker (default and `KIRI_DATA_DIR` stores have no marker).
+pub fn serve_timed_out(stream: UnixStream, missing: &Path) -> io::Result<()> {
+    serve_unavailable_with(stream, missing, true, restart_soon)
+}
+
+fn serve_unavailable_with(stream: UnixStream, missing: &Path, timed_out: bool, on_restart: fn()) -> io::Result<()> {
     use std::io::Write as _;
     let mut w = stream.try_clone()?;
     let mut r = BufReader::new(stream);
-    let unavailable = chosen::Unavailable(missing.to_owned()).to_string();
+    let unavailable = if timed_out {
+        format!(
+            "Kiri's data folder at {} did not respond in time (external drive asleep, disconnected, or waiting for macOS volume access)",
+            missing.display()
+        )
+    } else {
+        chosen::Unavailable(missing.to_owned()).to_string()
+    };
     loop {
         let req = match http::read_request_with_timeout(&mut r, http::HEADER_TIMEOUT, |_, _| false) {
             Ok(Some(req)) => req,
@@ -1095,23 +1163,26 @@ pub fn serve_unavailable(stream: UnixStream, missing: &Path) -> io::Result<()> {
         match (req.method.as_str(), req.path.as_str()) {
             ("GET" | "HEAD", "/_ping") => http::respond(&mut w, 200, "text/plain; charset=utf-8", if req.method == "HEAD" { b"" } else { b"OK" })?,
             ("GET", "/version") => http::json(&mut w, 200, &super::api::version().to_string())?,
-            ("GET", "/kiri/storage") => http::json(&mut w, 200, &status(missing, true).to_string())?,
-            ("POST", "/kiri/storage/check") => match check_unavailable(&req, missing) {
+            ("GET", "/kiri/storage") => {
+                let body = if timed_out { status_timed_out(missing) } else { status(missing, true) };
+                http::json(&mut w, 200, &body.to_string())?;
+            }
+            ("POST", "/kiri/storage/check") => match check_unavailable(&req, missing, timed_out) {
                 Ok(v) => http::json(&mut w, 200, &v.to_string())?,
                 Err(e) => http::error(&mut w, 400, &e)?,
             },
-            ("POST", "/kiri/storage") => match switch_unavailable(&req, missing) {
+            ("POST", "/kiri/storage") => match switch_unavailable(&req, missing, timed_out) {
                 Ok(v) => {
                     http::json(&mut w, 202, &v.to_string())?;
                     let _ = w.flush();
-                    restart_soon();
+                    on_restart();
                 }
                 Err(e) => http::error(&mut w, 400, &e)?,
             },
-            ("POST", "/kiri/storage/retry") if chosen::has_marker(missing) => {
+            ("POST", "/kiri/storage/retry") if timed_out || chosen::has_marker(missing) => {
                 http::empty(&mut w, 204)?;
                 let _ = w.flush();
-                restart_soon();
+                on_restart();
             }
             ("POST", "/kiri/storage/retry") => http::error(&mut w, 409, &unavailable)?,
             ("POST", "/kiri/storage/reset") => {
@@ -1119,7 +1190,7 @@ pub fn serve_unavailable(stream: UnixStream, missing: &Path) -> io::Result<()> {
                 crate::diag::info!("storage choice forgotten: the engine starts on the default folder", was = missing.display());
                 http::empty(&mut w, 204)?;
                 let _ = w.flush();
-                restart_soon();
+                on_restart();
             }
             _ => http::error(&mut w, 503, &unavailable)?,
         }
@@ -1140,35 +1211,51 @@ fn restart_soon() {
     });
 }
 
-fn check_unavailable(req: &Request, missing: &Path) -> Result<Value, String> {
+fn check_unavailable(req: &Request, missing: &Path, timed_out: bool) -> Result<Value, String> {
     let (path, _) = requested(req).map_err(|e| format!("{e:?}"))?;
     let (target, parts) = plan(missing, path.as_deref()).map_err(|e| match e {
         Error::BadRequest(s) | Error::Conflict(s) => s,
         other => format!("{other:?}"),
     })?;
-    let c = check_with(&parts, false)?;
+    let c = if timed_out {
+        // Bound destination validation too: a symlink alias pointing into the
+        // blocked volume could still hang `real(to)` / `existing_ancestor` (#1369).
+        super::wait_bounded(super::STORE_OPEN_TIMEOUT, move || Ok(check_parts(&parts, false, false)))
+            .map_err(|e| format!("{} did not answer ({e}): choose another folder", target.display()))??
+    } else {
+        check_parts(&parts, false, true)?
+    };
     Ok(json!({"path": target, "needed": 0, "free": c.free, "replaces": c.replaces}))
 }
 
-fn switch_unavailable(req: &Request, missing: &Path) -> Result<Value, String> {
+fn switch_unavailable(req: &Request, missing: &Path, timed_out: bool) -> Result<Value, String> {
     let (path, _) = requested(req).map_err(|e| format!("{e:?}"))?;
     let (target, parts) = plan(missing, path.as_deref()).map_err(|e| match e {
         Error::BadRequest(s) | Error::Conflict(s) => s,
         other => format!("{other:?}"),
     })?;
-    check_with(&parts, false)?;
-    for p in &parts {
-        std::fs::create_dir_all(&p.to).map_err(|e| format!("{}: {e}", p.to.display()))?;
-        if !chosen::has_marker(&p.to) {
-            chosen::write_marker(&p.to).map_err(|e| format!("{}: {e}", p.to.display()))?;
+    let target_display = target.display().to_string();
+    let run = move || -> Result<Value, String> {
+        check_parts(&parts, false, !timed_out)?;
+        for p in &parts {
+            std::fs::create_dir_all(&p.to).map_err(|e| format!("{}: {e}", p.to.display()))?;
+            if !chosen::has_marker(&p.to) {
+                chosen::write_marker(&p.to).map_err(|e| format!("{}: {e}", p.to.display()))?;
+            }
         }
-    }
-    if kiri_image::Store::os_default_root().is_ok_and(|d| d == target) {
-        chosen::clear().map_err(|e| e.to_string())?;
+        if kiri_image::Store::os_default_root().is_ok_and(|d| d == target) {
+            chosen::clear().map_err(|e| e.to_string())?;
+        } else {
+            chosen::write(&Choice { path: target.clone(), previous: None }).map_err(|e| e.to_string())?;
+        }
+        Ok(status(&target, false))
+    };
+    if timed_out {
+        super::wait_bounded(super::STORE_OPEN_TIMEOUT, move || Ok(run()))
+            .map_err(|e| format!("{target_display} did not answer ({e}): choose another folder"))?
     } else {
-        chosen::write(&Choice { path: target.clone(), previous: None }).map_err(|e| e.to_string())?;
+        run()
     }
-    Ok(status(&target, false))
 }
 
 #[cfg(test)]
@@ -1427,6 +1514,78 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 503 "), "{resp}");
         assert!(resp.contains("Connection: close\r\n"), "{resp}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn timed_out_unavailable_serves_status_without_fs_probe_and_allows_retry_without_marker() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::AtomicUsize;
+
+        static RESTARTS: AtomicUsize = AtomicUsize::new(0);
+        fn count_restart() {
+            RESTARTS.fetch_add(1, Ordering::SeqCst);
+        }
+        RESTARTS.store(0, Ordering::SeqCst);
+
+        // Path with no `.kiri-storage` marker (e.g. unmarked default store symlinked
+        // to an external APFS volume waiting on macOS TCC, #1369).
+        let missing = PathBuf::from("/nonexistent-kiri-timed-out-volume/Kiri");
+
+        // 1. GET /kiri/storage returns unavailable with null disk fields and no fs access.
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .write_all(b"GET /kiri/storage HTTP/1.1\r\nHost: d\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        serve_unavailable_with(server, &missing, true, count_restart).unwrap();
+        let mut text = String::new();
+        client.read_to_string(&mut text).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+        let body = text.split("\r\n\r\n").nth(1).unwrap();
+        let v: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v["state"], "unavailable");
+        assert_eq!(v["path"], "/nonexistent-kiri-timed-out-volume/Kiri");
+        assert!(v["used"].is_null() && v["free"].is_null() && v["fs"].is_null());
+
+        // 2. POST /kiri/storage/check validates a fresh folder without probing `missing`
+        //    and rejects paths inside `missing` lexically before touching the filesystem.
+        let fresh_dir = scratch("timed-out-check").join("target");
+        let check_body = json!({"path": fresh_dir, "fresh": true}).to_string();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let req = format!(
+            "POST /kiri/storage/check HTTP/1.1\r\nHost: d\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            check_body.len(),
+            check_body
+        );
+        client.write_all(req.as_bytes()).unwrap();
+        serve_unavailable_with(server, &missing, true, count_restart).unwrap();
+        let mut check_text = String::new();
+        client.read_to_string(&mut check_text).unwrap();
+        assert!(check_text.starts_with("HTTP/1.1 200"), "{check_text}");
+        let _ = std::fs::remove_dir_all(fresh_dir.parent().unwrap());
+
+        let nested_body = json!({"path": missing.join("sub"), "fresh": true}).to_string();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let req = format!(
+            "POST /kiri/storage/check HTTP/1.1\r\nHost: d\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            nested_body.len(),
+            nested_body
+        );
+        client.write_all(req.as_bytes()).unwrap();
+        serve_unavailable_with(server, &missing, true, count_restart).unwrap();
+        let mut nested_text = String::new();
+        client.read_to_string(&mut nested_text).unwrap();
+        assert!(nested_text.starts_with("HTTP/1.1 400"), "{nested_text}");
+
+        // 3. POST /kiri/storage/retry succeeds (204) and triggers restart even without marker.
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .write_all(b"POST /kiri/storage/retry HTTP/1.1\r\nHost: d\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        serve_unavailable_with(server, &missing, true, count_restart).unwrap();
+        let mut retry_text = String::new();
+        client.read_to_string(&mut retry_text).unwrap();
+        assert!(retry_text.starts_with("HTTP/1.1 204"), "{retry_text}");
+        assert_eq!(RESTARTS.load(Ordering::SeqCst), 1);
     }
 
     #[test]

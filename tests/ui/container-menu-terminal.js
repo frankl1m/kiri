@@ -1,7 +1,7 @@
 // parity: macos windows linux
 // window: 760x480
 // A running container's ⋯ menu offers "Open in Terminal" in the top Open group,
-// separated from Ports…/Pause/Resume/[Show in compose file] and from Remove
+// separated from Ports…/Rename…/Pause/Resume/[Show in compose file] and from Remove
 // with tm-sep lines (option B, #1076/#1264). A line only goes between two
 // non-empty groups: never first, never last, never two in a row.
 const R = [];
@@ -33,22 +33,26 @@ const wantAddr = [
   ["Open http://site.kiri.localhost", ""],
   ["Open in Terminal", ""],
   ["Ports…", "tm-sep"],
+  ["Rename…", ""],
   ["Pause", ""],
   ["Remove", "danger tm-sep"],
 ];
 const wantRun = [
   ["Open in Terminal", ""],
   ["Ports…", "tm-sep"],
+  ["Rename…", ""],
   ["Pause", ""],
   ["Remove", "danger tm-sep"],
 ];
 const wantPause = [
   ["Ports…", ""],
+  ["Rename…", ""],
   ["Resume", ""],
   ["Remove", "danger tm-sep"],
 ];
 const wantStop = [
   ["Ports…", ""],
+  ["Rename…", ""],
   ["Remove", "danger tm-sep"],
 ];
 

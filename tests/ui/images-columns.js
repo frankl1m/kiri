@@ -49,6 +49,11 @@ t("Repository and Tag dominate at 1200px and 1377px while compact columns stay t
     const idTd = document.querySelector(`#content tr[data-key="${LONG_REPO}:${MED_TAG}"] .col-id`);
     const copy = idTd.querySelector(".copy");
     ok(copy.getBoundingClientRect().right <= idTd.getBoundingClientRect().right + 0.5, `W=${w}: ID copy button overflows cell`);
+    ok(idTd.scrollWidth <= idTd.clientWidth + 1, `W=${w}: ID cell clipped (${idTd.scrollWidth} > ${idTd.clientWidth})`);
+    const sizeTd = document.querySelector(`#content tr[data-key="${LONG_REPO}:${MED_TAG}"] .r.num`);
+    ok(sizeTd.scrollWidth <= sizeTd.clientWidth + 1, `W=${w}: Size "${sizeTd.textContent}" clipped (${sizeTd.scrollWidth} > ${sizeTd.clientWidth})`);
+    const createdTd = document.querySelector(`#content tr[data-key="${LONG_REPO}:${MED_TAG}"] .col-created`);
+    ok(/^\d+(s|min|hr|d)$/.test(createdTd.textContent.trim()), `W=${w}: Created "${createdTd.textContent}" not compact`);
   }
 });
 

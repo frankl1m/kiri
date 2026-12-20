@@ -13,6 +13,270 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1499 Published ports: survive a burst of connections through the VM's relay (unreleased)
+- Fixes: no issue (with 600 requests at once on an Intel Mac whose NAT network was unreachable, about 39% failed on 0.3.3: the guest agent kept the kernel's limit of 1024 open files at two for each connection, its vsock queue held 128, and one refused dial set `NO_FRAMED_RELAY` for good. 1024 connections could also use up the 2048 threads a Mac may allow a process, leaving none for the engine's API. Also here: an image build session ends alone when out of threads, the containerd bridge listens for pipe dials before its hello, and unit tests that failed on Intel or busy Macs)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/ports.rs::a_busy_vm_is_dialled_again_and_never_taken_for_an_older_one`, `crates/kiri-init/src/linux/hostopts.rs::the_agent_may_open_files_for_every_relayed_connection`, `crates/kiri/src/daemon/ports.rs::out_of_threads_closes_the_connection_and_frees_its_permit`, `crates/kiri/src/daemon/grpc.rs::out_of_threads_ends_only_that_session`, `crates/kiri/src/bridge.rs::dialling_a_pipe`
+
+### #1500 Linux: avoid auto-pkexec loop on window open and replace AppImage shadow service on package install (unreleased)
+- Fixes: no issue (installing the Linux `.deb`/`.rpm` after previously running the AppImage left `/etc/systemd/system/kiri.service` pointing at `/usr/local/bin/kiri daemon`, which shadowed `/lib/systemd/system/kiri.service`; opening the newer window then auto-triggered `pkexec kiri host-access --restart` on every launch in an infinite loop. `crates/kiri/src/ui/mod.rs` now shows the non-blocking `enginestale` card on Linux instead of auto-launching `pkexec` on window open, `crates/kiri/src/ui/linux.rs` names `/etc/systemd/system/kiri.service` when it overrides the packaged unit, and `packaging/linux/deb/postinst` and `packaging/linux/rpm/kiri.spec` cleanly replace an AppImage-generated `/etc/systemd/system/kiri.service` and AppImage-owned `/usr/local` copies before reloading, reenabling, and restarting)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/ui/mod.rs::should_auto_restart_stale_engine_skips_linux_auto_pkexec`, `crates/kiri/src/ui/linux.rs::restart_mismatch_warns_when_etc_systemd_overrides_package`
+
+### #1485 BuildKit: set `[worker.oci]` `networkMode = "bridge"` in `buildkitd.toml` (unreleased)
+- Fixes: #1479 (`buildkitd.toml` omitted `networkMode = "bridge"` under `[worker.oci]`, so BuildKit's default `auto` mode fell back to the host network namespace when CNI was not configured and let parallel Docker build `RUN` steps share a network namespace and collide on bound ports. `crates/kiri/src/daemon/builder.rs` now writes `networkMode = "bridge"` under `[worker.oci]` when the builder starts)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/builder.rs::buildkit_config_sets_oci_worker_bridge_network_mode`
+
+### #1482 Setup: replace dangling CLI plugin symlinks left by uninstalled engines (unreleased)
+- Fixes: #1475 (macOS `crates/kiri/src/setup.rs` and Windows `crates/kiri/src/dockerctx.rs` preserved every non-Kiri entry in `~/.docker/cli-plugins`, including dangling symlinks left behind by uninstalled engines such as OrbStack, breaking `docker compose` and `docker buildx`. Setup now replaces confirmed `ErrorKind::NotFound` dangling symlinks while keeping live symlinks, loops, and unreadable entries intact, and Windows avoids following live foreign symlinks into its byte-comparison ownership check)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/setup.rs::replaces_dangling_plugin_links_but_preserves_live_files_and_loops`, `crates/kiri/src/dockerctx.rs::windows_repair_replaces_dangling_plugin_symlink_and_preserves_live_identical_foreign_symlink`
+
+### #1483 UI: scope pull-picker `.have` badge so completed import rows keep their grid (unreleased)
+- Fixes: #1458 (the global `.have::before` pull-picker dot rule in `crates/kiri/src/ui/index.html` bled into `.irow.have` rows after import finished, injecting an extra grid item that shifted the checkbox and wrapped the `Imported` status onto a second row. Scoping the rule to `.pp .have::before` preserves both the pull-picker badge and the Import grid layout)
+- Caused: none known
+- Caused by: -
+- Check: `tests/ui/import-result-layout.js`
+
+### #1488 CLI: show actionable Linux guidance for `kiri import` and update docs (unreleased)
+- Fixes: #1292 (`kiri import` on Linux fell through to generic usage without explaining that `kiri import` is macOS/Windows-only or how to transfer images via `docker save | kiri load`. `crates/kiri/src/main.rs` now handles `import` explicitly on Linux and docs qualify platform support)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/main.rs::every_advertised_command_dispatches_in_main`
+
+### #1484 API: drain `POST /images/load` padding and keep HTTP/1.1 connection alive (unreleased)
+- Addresses: #1478 (`POST /images/load` stopped reading at the tar EOF blocks and closed the connection instead of draining trailing tar padding and returning `Next::KeepAlive`, triggering HTTP/1.1 `EOF` failures for persistent clients such as Paketo Buildpacks and Spring Boot `build-image`; Part 2 blob-eviction handling stays open on #1478)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/api.rs::image_load_takes_gzip_archives`
+
+### #1472 Windows setup: keep kiri as docker's current context when remaking it (unreleased)
+- Fixes: no issue (the setup scripts remove the `kiri` context and create it again, and removing the current context makes docker fall back to `default`)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri-win/src/setup.rs::remaking_the_context_keeps_the_current_one`
+
+### #1416 Linux: activate the existing Kiri window on relaunch (unreleased)
+- Fixes: #1323 (each Linux `kiri ui` launch opened another window and registered a second tray icon instead of showing the existing window and forwarding `--start`/`--view`. `crates/kiri/src/ui/linux_activation.rs` claims a session D-Bus name, forwards launch options and Wayland activation tokens to the running owner, and `crates/kiri/src/ui/gtk.rs` replays acknowledged flags across fontconfig watchdog restarts)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/ui/linux_activation.rs::second_launch_forwards_options_to_the_one_window_and_release_hands_over`, `crates/kiri/src/ui/linux_activation.rs::live_owner_that_refuses_a_launch_keeps_the_one_window`, `crates/kiri/src/ui/gtk.rs::fontconfig_replacement_replays_acknowledged_launch_flags`
+
+### #1492 UI: show the What's new card only when What's new is clicked (unreleased)
+- Fixes: no issue (Settings -> About rendered the full inline `.updnotes` release-notes card by default whenever an update was available. Removing the inline card keeps About compact and opens release notes only via the `What's new` action)
+- Caused: none known
+- Caused by: -
+- Check: `tests/ui/about-whats-new.js`
+
+### #1489 Engine: protect streamed guest unpacks from concurrent `prune_layers` (unreleased)
+- Fixes: #1480 (concurrent `docker pull` operations raced `prune_layers` against unpinned streamed guest unpacks and duplicate same-digest streams, and guest `layers::retain` swept active `.tmp-*` unpack directories owned by live copy children. `StreamUnpackGuard`, `Engine::pinned_layers` before transfer, `InflightStreamDigest` dedup, `vm.has_layer` re-confirm before eviction, and live-PID `.tmp-*` checks close these races)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/engine.rs::stream_unpack_guard_defers_prune_and_deduplicates_inflight_digests`, `crates/kiri-init/src/linux/layers.rs::retain_preserves_live_tmp_dir_and_sweeps_dead_tmp_dir`
+
+### #1346 Linux: a container's Files tab lists, previews and saves its files through the engine (unreleased)
+- Fixes: #1346 (on a Linux host the window's Files tab (`list`, `read_text`, `download` in `crates/kiri/src/ui/detail.rs`) read `~/Kiri/<container>/<path>`, which only the Mac's Finder mount (`daemon::nfs`) makes, so it failed with ENOENT for every container and "Show in Finder" opened a folder that isn't there. On Linux, `crates/kiri/src/ui/containerfiles.rs` now does what kiri-win does: a folder is listed with `stat` in the running container, and a file is streamed from `GET /containers/{id}/archive` (so a stopped container's too), following links inside the container, reading past PAX and GNU long-name headers, previewing no more than 256 KiB and saving to `~/Downloads` under a free name without holding the file in memory; the page shows Save to Downloads in place of Show in Finder there)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/ui/detail.rs::live_linux_files_tab` (`tests/linux-files.sh`), `crates/kiri/src/ui/containerfiles.rs::a_listing_reads_every_kind_of_name_and_sorts_folders_first`, `crates/kiri/src/ui/containerfiles.rs::long_names_and_links_are_read_past`, `crates/kiri/src/ui/containerfiles.rs::paths_and_links_stay_in_the_container`
+
+### Security: `kiri import` keeps a network's isolation (unreleased)
+- Fixes: no issue (GHSA-56m4-wq85-255j, reported privately. Import made each of a container's networks by name alone and ignored the result, so an `--internal` network, or one with ICC or masquerading off, arrived as an ordinary bridge and the container reached the internet once started. A network of that name Kiri already had was used whatever it allowed. Import now makes the network as it is on the source (internal, driver options, labels, IPv6, attachable), fails the container's import when it can't, and refuses a network Kiri has that is less closed than the source's.)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/import.rs::an_imported_network_keeps_its_isolation`, `crates/kiri/src/import.rs::an_existing_open_network_is_not_used_for_a_closed_one`
+
+### #1471 Windows: detect a Docker Desktop installed for one user (unreleased)
+- Fixes: no issue (Kiri only looked for `Docker Desktop.exe` under `%ProgramFiles%`. With a per-user install in `%LOCALAPPDATA%\Programs\DockerDesktop`, `repair_windows_config` took the `desktop-linux` context for a dangling one and switched `currentContext` to `kiri` while Docker Desktop was running. `engine_at_path` did not know that folder either, so Kiri kept `docker_engine` and the backend of Docker Desktop crashed at startup)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/dockerctx.rs::docker_desktop_is_found_for_all_users_or_one`, `crates/kiri-win/src/serve.rs::engine_detection_requires_program_files_and_trusted_owner`
+
+### #1460 WSL: stop `kiri doctor` sending docker to Windows' named-pipe context (unreleased)
+- Fixes: #1459 (inside a WSL engine distro, `kiri doctor` suggested `docker context use kiri` even when `kiri` pointed to Windows' named-pipe endpoint that Linux `docker` cannot dial)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/doctor.rs::wsl_docker_is_not_sent_to_the_windows_named_pipe_context`
+
+### #1438 k8s: make `kiri-k8s` mounts recursively shared across restarts (unreleased)
+- Fixes: #1420 (`kiri-k8s` mounted `/`, `/sys`, `/run`, and `/var/run` privately after restarts so Cilium failed with `/sys/fs/bpf is mounted on /sys but it is not a shared mount`. Applying recursive shared propagation inside the container's private mount namespace restores shared mounts without leaking to the host)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri-init/src/linux/container.rs::rootfs_rshared_makes_sys_and_run_shared_without_leaking_to_host`, `k8s-rootfs-rshared`
+
+### #1473 Import: keep a container's swap limit and oom-score-adj (unreleased)
+- Fixes: no issue (`create_body_for` did not copy `MemorySwap` and `OomScoreAdj`, which the engine supports)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/import.rs::keeps_the_swap_limit_and_oom_score`
+
+### #1380 UI: keep empty-state command chips from running into each other (unreleased)
+- Fixes: no issue (an empty list's command chips were taller than the 16.8 px text line, so wrapped lines collided vertically)
+- Caused: none known
+- Caused by: -
+- Check: `tests/ui/empty-chips.js`
+
+### #1491 Engine: break `DaemonBridge` `Arc<Engine>` cycle on drop and stabilize `keeperlink` test (unreleased)
+- Fixes: no issue (`DaemonBridge` held a strong `Arc<Engine>` while `Engine` owned the plugin manager, so dropped test engines leaked their threads until macOS CI hit thread-limit `WouldBlock`, and `keeperlink`'s late-reply test relied on fixed sleeps)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/engine.rs::a_dropped_engine_is_freed`
+
+### #1462 Guest: fail an exec whose working directory is missing instead of creating it (unreleased)
+- Fixes: #1461 (`docker exec -w` with a missing directory created it as root and ran the command instead of failing with `ENOENT`)
+- Caused: none known
+- Caused by: -
+- Check: `exec-workdir-missing-fails`, `exec-workdir-missing-not-made`
+
+### #1476 Engine: the boot layer inventory no longer walks every layer file each time (unreleased)
+- Fixes: #1476 (on a Linux host / WSL, every boot asks the agent for `LayerInventory`, a 30 s fast call, and `layers::inventory` in `crates/kiri-init/src/linux/layers.rs` measured each layer's disk usage by walking all of its files. With 267 layers and about 300,000 files on a cold WSL disk that walk took close to 5 minutes, and one build layer holding a `.bun` cache and `node_modules` over 30 s alone, so after a VM loss every boot timed out (`guest agent timed out`, `the VM stopped unexpectedly` every 30 s) and no container could start, across Kiri and Windows restarts. A layer's measured size is now added to its `<hex>.done` marker as an `unpacked_bytes=` line (diff_id kept on the first line) and read from there afterwards. The inventory measures for at most 2 s, a deadline the walk inside one layer also checks, and reports what is left as 0, which the host's image store never takes over a known size; a forked `kiri-measure` child (the agent stays single-threaded) measures the rest at low priority, is reaped by `agent::reap` and stopped at shutdown. On that store the first boot took 4.5 s, the child measured all 269 layers in about 5 minutes, and the next boot took 200 ms. The marker is rewritten only while it is still there, through a temporary file made with `O_EXCL`, so a layer retired meanwhile keeps no marker and a link at the temporary name is never written through)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri-init/src/linux/layers.rs::inventory_records_each_layer_size_in_its_marker_once`, `crates/kiri-init/src/linux/layers.rs::inventory_past_its_budget_reports_unmeasured_layers_as_zero`, `crates/kiri-init/src/linux/layers.rs::recording_a_size_neither_revives_a_marker_nor_follows_a_link`, `crates/kiri-init/src/linux/layers.rs::layers_left_unmeasured_are_measured_by_a_child`, `crates/kiri-init/src/linux/layers.rs::failed_or_non_dir_layer_walk_returns_none`
+
+### #1449 follow-up: macOS: keep active bind-mount cache leases warm when unrelated roots retire or are deleted (unreleased)
+- Fixes: no issue (#1449 follow-up; `kiri-watch` in `crates/kiri/src/daemon/watch.rs` sent `E\t/mnt/mac` on every `roots_changed`, and `is_local_volume()` returned `false` on `ENOENT` when an unrelated container's bind directory was deleted during its 3 s `KEEP_RECENT` window. Either path bumped `fc->epoch` globally, dropping warm metadata on other active bind mounts from 3-4 ms back to 26-50 ms and flaking back-to-back `bind-fast-cache` runs. `kiri-watch` now overlaps the replacement FSEvents stream before flushing and stopping the old one, skips `E\t/mnt/mac` when a live lease and continuous stream already cover all remaining roots, preserves confirmed local volume status across `ENOENT`/`ENOTDIR` while still revoking on remote mounts or `statfs` errors, shrinks `ACTIVE_ROOTS` before re-checking live containers on retirement, and serializes `L\t/mnt/mac` against `prepare_start`'s `E\t/mnt/mac` with `LEASE_LOCK` + `START_EXPIRE_SEQ` so a stale watcher snapshot cannot re-arm a revoked lease)
+- Caused: none known
+- Caused by: #1449 (`kiri-watch` expired `/mnt/mac` on every root-set change and treated `ENOENT` in `is_local_volume()` as a non-local mount)
+- Check: `bind-watch-retire`, `crates/kiri/src/daemon/watch.rs::retiring_a_root_or_deleting_a_local_dir_keeps_active_lease_without_expire`
+
+### #1373 Compose view resolves YAML aliases in `env_file` (unreleased)
+- Fixes: #1373 (Kiri treated anchor and alias names as paths. Windows rejected the asterisk, and the Compose view could show secrets from files it missed. The preflight check, redaction and cache now use the same YAML scan. It resolves each alias where it appears and visits shared values once, including in drafts and local includes.)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/ui/compose.rs::an_env_file_alias_is_read_as_its_anchors_files`, `crates/kiri/src/ui/compose.rs::the_secrets_of_an_anchored_env_file_list_are_hidden`, `crates/kiri/src/ui/compose.rs::env_file_aliases_bind_at_use_and_find_nested_mappings`, `crates/kiri/src/ui/compose.rs::env_file_aliases_visit_shared_nodes_once`, `crates/kiri/src/ui/compose.rs::env_file_drafts_hide_both_readings_and_stamp_included_files`, `crates/kiri/src/ui/compose.rs::env_file_alias_in_a_draft_or_include_refuses_a_pipe_before_compose`
+
+### #1454 Guest: allow at least 8,192 inotify instances and 1,048,576 watches per user in the Mac VM and Kiri's WSL distro (unreleased)
+- Fixes: #1454 (the kernel default of 128 is shared by every container, and parallel .NET test hosts used it up. The default number of watches goes by the VM's memory, about 32,000 with 4 GB. A Linux host keeps its own limit.)
+- Caused: none known
+- Caused by: -
+- Check: `inotify-instances`, `inotify-watches`, `crates/kiri-init/src/linux/sys.rs::raise_sysctl_min_raises_only_below_threshold`, `tests/kiri-start.sh`
+
+### #1043 macOS: eliminate avoidable virtiofs FUSE requests and add FSEvents-backed bind-mount cache lease (unreleased)
+- Fixes: #1043 (partially addresses #1441, which proposes replacing Apple's virtiofs with `kirifs` + `macfs` and stays open. macOS bind mounts repeatedly asked the host for metadata on writes, closes, directory changes and opens. Patch 0020 skips redundant capability, ACL, flush and stat requests while preserving dirty page writeback. It caches metadata for up to 15 seconds while FSEvents covers all local bind roots. New uncovered roots, unwatched mounts, remote volumes, or lost events revoke the lease. Symlinks and negative entries retain Apple's one-second timeout. Set `KIRI_NO_BIND_CACHE=1` to disable the extended lease. The guest keeps `LOOKUP_CREATE` revalidation from #1002 so an append after a host-side replacement writes to the new file.)
+- Caused: retiring or deleting an unrelated bind root during its 3 s `KEEP_RECENT` window evicted warm metadata on active mounts and caused back-to-back `bind-fast-cache` flakes (fixed in #1449 follow-up)
+- Caused by: #382, #415 (unconditional `fuse_do_getattr()` on warm `open()`/`opendir()` in patch 0009)
+- Check: `bind-fast-cache`, `crates/kiri/src/daemon/watch.rs::lost_events_flag_triggers_epoch_invalidation`, `crates/kiri-init/src/linux/fsnotify.rs::pins_hold_a_roots_directories_but_not_symlinks_or_skipped_trees`, `guest/kernel/patches/0020-virtiofs-fast-bind-mounts.patch`
+
+### #1443 Guest kernel: a `chown` or `chgrp` on a macOS bind mount outlives the VM (unreleased)
+- Fixes: #1442 (Apple's virtiofs server accepts a chown without storing it; patches 0009 and 0015 kept the owner on the guest inode, in the VM's memory only. After a VM restart every chowned file was the caller's again: root saw `0:0`, a file chowned and `chmod 600` was readable by every user, and images that fix ownership at start (the postgres entrypoint's `find ! -user postgres -exec chown`, paperless-ngx, linuxserver.io images) chowned their whole bind-mounted tree on every boot. Patch 0019 also stores `uid:gid` in the Mac file's `trusted.kiri.owner` extended attribute (covering both `chown` and gid-only `chown(-1, gid)` / `chgrp`, symlink `lchown`, and cross-directory `mv`/`ln`), and marks the direct parent directory with a `+` suffix (`+` or `uid:gid+`) in the same attribute so un-chowned directories mark their non-directory children loaded during `LOOKUP`/`READDIRPLUS` with zero per-file `FUSE_GETXATTR` round-trips and intact RCU path walks. `trusted.*` needs `CAP_SYS_ADMIN` in the VM, strict parsing rejects malformed trailing values, `listxattr` hides the attribute in both size-query and listing passes, privileged `setxattr`/`removexattr` keeps the cached inode in sync, and volumes without extended attributes keep the owner in memory, as before)
+- Caused: none known
+- Caused by: #902 (patch 0009 kept the owner in guest memory only)
+- Check: `bind-chown-kept-on-mac`, `bind-chown-owner-attr`, `bind-chown-after-evict`, `bind-chown-chmod`, `guest/kernel/patches/0019-virtiofs-chown-kept-on-the-mac.patch`
+
+### #1444 Engine & guest: progress-aware `VmLink` timeouts, non-blocking `Msg::Kill`, crash diagnostics, and `--rm` cleanup on `Event::Lost` (unreleased)
+- Fixes: #1444 (under heavy parallel load on Windows/WSL2, `VmLink` disconnected `kiri-init` silently after 30 s when `long_in_flight` dropped before a queued fast RPC's deadline, when `Exec` exceeded `FAST_CALL_TIMEOUT`, or when an active FIFO burst exceeded 30 s; `Msg::Kill` called blocking `wait_root()` inline on single-threaded `kiri-init`; `Event::Lost` left running `auto_remove` containers in state so attached `docker run --rm` hung forever on `wait?condition=removed`; and Linux/WSL2 logs misreported host-process `kiri-init` as an 8 GiB VM without recording the disconnect or agent exit reason. `VmLink` now tracks `last_progress_ms` on FIFO replies and exits, extends fast RPCs while `kiri-init` is actively draining work, treats `Exec` as `call_long`, records and logs the exact disconnect or `Vm::stop_reason` cause, `kiri-init` defers `Msg::Kill` during volume fills and logs daemon disconnects to stderr, Linux/WSL2 logs real host memory as `host agent ready` / `the host agent stopped unexpectedly`, and `Event::Lost` removes running `auto_remove` containers and wakes `wait(condition="removed")` with exit code 255)
+- Caused: none known
+- Caused by: #948, #1129 (`FAST_CALL_TIMEOUT` + `long_in_flight` still tore down the agent on active FIFO bursts and `long_in_flight` completion races without logging the reason)
+- Check: `crates/kiri/src/daemon/vmlink.rs::fast_call_survives_long_call_drop_race_and_active_fifo_burst`, `crates/kiri/src/daemon/engine.rs::lost_vm_removes_auto_remove_containers_and_wakes_wait_removed`, `crates/kiri-init/src/linux/container.rs::kill_or_defer_does_not_block_while_filling_and_delivers_on_ready`, `crash-rm-unblocks`, `parallel-15-load`
+
+### #1412 macOS: retire `host.docker.internal` relays on guest close against hung upstreams and cap sessions (unreleased)
+- Fixes: #1412 (under sustained parallel `host.docker.internal` proxy traffic with hung upstreams and container churn on macOS 0.3.2, `relay_guest_target_with` in `crates/kiri/src/daemon/ports.rs` polled forever (`timeout_ms = -1`) once `g_eof` or `t_write_closed` fired while the host target never answered or closed, pinning threads and descriptors until `EMFILE` broke `docker exec`, `docker run`, and DNS; `serve_host_bound` and `serve_ssh_agent` had no `tcp_permit` cap, `dial_loopback` had no connect timeout, and guest `Relay::interest` in `crates/kiri-init/src/linux/relay.rs` registered zero-event pollfds that busy-spun on `POLLHUP`, had framed/UDP backpressure spin windows, and kept half-open relays alive after the host fully closed vsock. `relay_guest_target_with` now probes peer-read closure via zero-byte `send()` on `g_eof` / `t_write_closed` and bounds half-closed target idle waits by `TCP_STALL`; `serve_host_bound` and `serve_ssh_agent` enforce `tcp_permit`; `dial_loopback` bounds connects with `EGRESS_CONNECT`; and guest `Relay` omits zero-event pollfds, matches framed/UDP readiness to real buffer room, and polls half-closed peers with a bounded 250 ms recheck in `vm_relays_loop` and `agent::serve_loop`)
+- Caused: none known
+- Caused by: #1093 (PR #1093's #1077 fix introduced non-blocking `relay_guest_target_with` bounding target-EOF idle waits with `POST_TARGET_EOF_GRACE`, but left guest-EOF / target-write-closed waits against a silent target unbounded and ignored full peer closure on `guest_fd`)
+- Check: `crates/kiri/src/daemon/ports.rs::guest_close_against_hung_upstream_retires_relay_promptly`, `crates/kiri-init/src/linux/relay.rs::relay_retires_on_host_full_close_and_never_polls_zero_events`
+
+### #1410 Linux: prevent Ubuntu AppArmor profile stacking (`kiri-default//&unconfined`) on non-root containers (unreleased)
+- Fixes: #1410 (on Linux hosts with `kernel.apparmor_restrict_unprivileged_unconfined=1` such as Ubuntu 26.04 LTS, `kiri-init` wrote `exec kiri-default` before dropping privileges via `setuid`, so `execve` converted the transition into the stacked label `kiri-default//&unconfined` and `kiri-default`'s literal `peer=kiri-default` rules denied intra-container `signal` and `ptrace` for non-root containers, crashing .NET and Go workloads. `kiri-init` now switches `kiri-default` immediately via `changeprofile` while still root for non-root users while keeping deferred `exec` for custom user profiles, and `crates/kiri/src/daemon/apparmor/kiri-default` also permits `peer=kiri-default//&unconfined` for `signal` and `ptrace`)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri-init/src/linux/apparmor.rs::non_root_kiri_default_switches_before_setuid_while_custom_profiles_stay_deferred`, `crates/kiri/src/daemon/apparmor.rs::the_profile_is_kiris_own_and_complete`
+
+### #1369 macOS: bound daemon start-up store probe so a blocked data folder cannot hang launchd (unreleased)
+- Addresses: #1369 (after updating to 0.3.2 on macOS, a LaunchAgent-started daemon hung indefinitely in `Store::read_index`'s `File::open` when the data folder was symlinked to an external APFS volume waiting on kernel/TCC access. `store_before_serving` in `crates/kiri/src/daemon/mod.rs` now records the candidate data folder before marker lookup and runs `Store::default_root`, `Store::open`, and a non-mutating read probe of `images.json` on a worker thread bounded by `STORE_OPEN_TIMEOUT` (15 s) via `wait_bounded`, falling back to `storage::serve_timed_out` which answers `GET /kiri/storage` without filesystem I/O and allows `POST /kiri/storage/retry` without requiring a custom-move marker while keeping mutating `Store::check()` unbounded after the probe succeeds; the LaunchAgent's own macOS TCC access to the external volume is unchanged, so #1369 stays open)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/mod.rs::wait_bounded_gives_up_on_a_stuck_call`, `crates/kiri/src/daemon/storage.rs::timed_out_unavailable_serves_status_without_fs_probe_and_allows_retry_without_marker`
+
+### #1352 macOS: forward wildcard published TCP ports via bridge gateways in the VM (unreleased)
+- Fixes: #1352 (in the macOS VM, `ports.rs` published wildcard `-p` bindings with `host_ip = 127.0.0.1` so only `--network host` loopback redirects were installed; bridged containers dialing `<bridge_gateway>:<host_port>` got `Connection refused`. `vm_published_ports` now preserves `[0, 0, 0, 0]` for wildcard bindings and `[127, 0, 0, 1]` for loopback-only bindings, `build_nat_batch` installs `iifname "kiri*"` prerouting DNAT (excluding `host.docker.internal`, `127.0.0.0/8`, and TCP/53 to preserve gateway embedded DNS, after `--internal` bypass and before egress redirects) plus `oifname "kiri*" ct status dnat` hairpin masquerade (and subnet-scoped hairpin masquerade on Linux hosts, including the `NO_MASQ4` iptables fallback), and `create_veth` enables bridge port hairpin mode)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri-init/src/linux/netlink.rs::vm_wildcard_published_port_installs_bridge_dnat_and_hairpin_masq_while_loopback_stays_output_only`, `crates/kiri-init/src/linux/relay.rs::vm_bridge_gateway_published_port_reaches_container_from_peer_and_self_and_blocks_internal_and_loopback`
+
+### #1319 macOS: grow the balloon only on a PSI stall that shows a real shortage (unreleased)
+- Fixes: #1319 (on a 12 GiB macOS VM running a ~35-container Compose stack, PSI stall events every 30-60 s with 3.5-4.3 GiB MemAvailable each grew `KiriMemoryTarget` by `MEMORY_GROW`, jumped it back to the ceiling, and restarted `SHRINK_COOLDOWN`, so the working-set peak never decayed and the balloon never held more than 576 MiB; `Event::Pressure` in `crates/kiri/src/daemon/engine.rs` now grows only when the event's MemAvailable is under the balloon's headroom and the stall is not the balloon's own reclaim, since the `some 50ms/500ms` PSI trigger also fires on a container limit's reclaim or the shrink's own page-cache reclaim. Inside `SHRINK_SETTLE` (10 s) of a shrink step only a stall under `PRESSURE_CRITICAL_AVAIL` (256 MiB, or half the headroom when that is larger) or a full stall (`mem_stall > 0`) grows, so a guest near the OOM killer still gets memory before the 1 s stats loop next runs; `record_balloon_stats` records each shrink step in `last_shrink` as a monotonic `Instant`, which `settling_after_shrink` reads without a wall clock, and the VM's sleep and loss paths clear it)
+- Caused: none known
+- Caused by: #1148
+- Check: `crates/kiri/src/daemon/engine.rs::pressure_grows_only_when_mem_available_is_under_headroom_and_not_right_after_shrink`, `crates/kiri/src/daemon/engine.rs::pressure_is_shortage_exempts_critical_shortages_from_the_shrink_settle`
+
+### #482 macOS: lower minimum macOS version to 12.3 (Monterey) (unreleased)
+- Fixes: #482 (app bundle and Mach-O deployment target required macOS 14+, and `rosetta_installed()` / debug `setInspectable:` lacked runtime guards for macOS 12; `.cargo/config.toml`, `xtask`, `kiri-vmm`, `ui/mac.rs`, and UI JS helpers now target macOS 12.3)
+- Caused: none known
+- Caused by: -
+- Check: `xtask/src/main.rs::macos_bundle_targets_monterey_on_both_architectures`
+
+### #1289 Engine: a tty exec that closes its standard streams before exiting ends with its own exit code, not SIGHUP (unreleased)
+- Fixes: no issue (a `docker exec -t` whose process closed its stdin, stdout and stderr and went on running, as GNU coreutils' `close_stdout` does on the way out of `rm`, `cp` and the like, ended at once with exit code 129: `crates/kiri-init/src/linux/agent.rs` closed an exec's PTY master on the first `EIO` from it, before the process was reaped, so the kernel hung its terminal up and SIGHUP killed it. `keep_hung_tty` now keeps any unreaped TTY process's master for `TTY_HUP_WAIT`, exec or container init alike, and the reap before deciding runs for execs too, so one that has exited still closes at once with no wait)
+- Caused: none known
+- Caused by: #1022 (closed an exec's PTY on `EIO` at once to remove the 100 ms `TTY_HUP_WAIT` stall at the end of every TTY exec)
+- Check: `exec-tty-closed-stdio-exit`, `crates/kiri-init/src/linux/agent.rs::tty_hup_pauses_only_unreaped_ttys`
+
+### #1215 Engine: `docker info` reports the VM's memory while it sleeps, not 0 (unreleased)
+- Fixes: no issue (`/info` read `MemTotal` only from an awake guest and reported 0 while the VM slept, before its first boot or after the idle sleep, so `docker info` said `Total Memory: 0B` and `minikube start --driver=docker` exited with `RSRC_DOCKER_MEMORY` ("only has 0MiB available"); it now reports the memory the VM boots with, or the host's on Linux)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/api.rs::docker_info_reports_memory_while_the_vm_sleeps`
+
+### #1399 Engine: `docker start -ai` on an exited container delivers early stdin instead of hanging (unreleased)
+- Fixes: #1399 (`docker start -ai` on a previously exited container opens `/attach` and starts streaming stdin before `POST /start` transitions the container back to `Running`; `Engine::input` rejected writes while `!c.live && c.status == Status::Exited` with `BrokenPipe`, dropping all piped stdin and leaving the restarted shell hanging forever (diagnosed by alimony on #1399). `Engine::attach` now records the container's exit generation `c.exits` and threads it into `input_for` / `close_stdin_for`, buffering early stdin (bounded to 8 MiB with Condvar backpressure so large streams like `stdin-200mb` drain smoothly) and EOF when `c.exits` matches the attach generation and returning `BrokenPipe` if that run exits; `Event::Exited`, VM loss, and `fail_start_code` clear any unconsumed early input and `early_close`)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/engine.rs::attach_on_exited_container_buffers_early_stdin_and_rejects_stale_run`, `stdin-restart-exited`
+
+### #1073 (follow-up) Guest kernel: hold cached dentry across `kiri_event` lookup so `fuse_notify_replaced` fires (unreleased)
+- Fixes: #1073 (`kiri_drop_dentry` sets `DCACHE_OP_DELETE` via `fuse_invalidate_entry_cache` when `fc->delete_stale` is true on virtiofs; calling `dput(cached)` before `vfs_path_lookup` unhashed the dentry immediately because inotify pins the inode rather than the dentry, bypassing `fuse_dentry_revalidate` and preventing `fuse_notify_replaced` from raising `IN_ATTRIB`/`IN_DELETE_SELF` on single-file watches. Patch 0018 keeps `cached` referenced across `vfs_path_lookup` and releases it right after; `tests/bind-inotify-rename.sh` also switches BusyBox `inotifyd` from `a` (`IN_ACCESS`) to `e` (`IN_ATTRIB`) and terminates the old watcher on `DELETE_SELF` before re-watching)
+- Caused: none known
+- Caused by: #1349 (patch 0017 relied on `fuse_dentry_revalidate` running on the expired dentry during `kiri_event`, found by running `bind-inotify-rename` live against the rebuilt 6.18.58 arm64 kernel)
+- Check: `bind-inotify-rename`, `guest/kernel/patches/0018-fsnotify-hold-cached-dentry-across-lookup.patch`
+
+### #1073 Guest kernel: replacing a watched file on a macOS bind mount by rename notifies its inotify watch (unreleased)
+- Fixes: #1073 (when an editor on the Mac saved by writing a temp file and renaming it over the target, `/proc/kiri-fsnotify` expired the old dentry and emitted `MODIFY`/`CLOSE_WRITE` only on the replacement inode, leaving single-file inotify watches stuck on the dead old inode forever. `fuse_notify_replaced()` now raises `IN_ATTRIB` and, for directories or `i_nlink <= 1`, `IN_DELETE_SELF` once per inode via `FUSE_I_REPLACED` on `caller_owner` mounts whenever `fuse_dentry_revalidate()` sees a different nodeid, stale inode, or `-ENOENT`, or `fuse_direntplus_link()` sees a replaced/stale entry during `READDIRPLUS`; clears `FUSE_I_REPLACED` on same-inode revalidation; deduplicates `FS_DELETE_SELF` in `kiri_deleted()`; unpins `FUSE_I_CHOWN_PINNED` from #1105 on replaced or Mac-deleted files and directories in both `fuse_notify_replaced()` and `kiri_drop_dentry()`; and invalidates the parent directory's cached readdir snapshot and attributes on host `C`/`D` events in `/proc/kiri-fsnotify`)
+- Caused: `kiri_event` called `dput(cached)` before `vfs_path_lookup`, letting `DCACHE_OP_DELETE` unhash the expired dentry before `fuse_dentry_revalidate` could call `fuse_notify_replaced`, and `tests/bind-inotify-rename.sh` used BusyBox `inotifyd` letter `a` (`IN_ACCESS`) instead of `e` (`IN_ATTRIB`) (found by live macOS VM verification of `bind-inotify-rename` after #1349)
+- Caused by: -
+- Check: `bind-inotify-rename`, `crates/kiri/src/daemon/watch.rs::a_file_replaced_by_safe_write_rename_is_reported_even_at_same_size`, `guest/kernel/patches/0017-virtiofs-inotify-replaced-file.patch`
+
+### #1339 Guest kernel: a virtiofs directory listing returns every entry that stays put exactly once while the directory changes (unreleased)
+- Fixes: #1152 (a listing of a bind-mounted Mac directory returned every entry twice and, found while reproducing it, lost entries that never changed while other entries in the directory were created, renamed or removed. Apple's virtiofs server numbers entries per open handle: it accepts the offset it handed out last, or 0, and starts over on any other offset; offsets also shift as entries come and go. Patch 0009's shared per-inode directory cache was spliced from replies read by different handles at different times, and a handle whose cached position a create/unlink/rename invalidated resumed with an offset the server does not know (the cause was found by phamduchien on #1152). Patch 0016 has a handle take a snapshot of the directory on its first `getdents` and on every `rewinddir`: it reads all of it from the server in one go, each request resuming at the offset the last reply ended with, and serves `getdents` from that copy with cookies of its own, so a listing is one consistent view and `seekdir`/`telldir` work. A snapshot never changes, so the directory's inode keeps the latest one, reference counted and stamped with the directory's mtime and iversion, and the next listing of a directory that has not changed shares it instead of asking the server again. A create, unlink or rename in the directory drops it, as does the inode's eviction and a warm `opendir` whose GETATTR fails; a new mtime from that GETATTR leaves the stamp stale, so the next listing reads the directory again. A handle keeps its own reference for as long as it lists. The snapshot is freed in `fuse_file_put`, not `fuse_file_free`, which only the failed-open paths reach. A snapshot over 4 MiB is served to its handle but not kept on the inode, and a directory over 64 MiB of entries and names (about 2 million entries) is streamed from the server on its handle instead, without the exactly-once guarantee under concurrent change. Mid-snapshot `-ENOENT` is turned into `-EIO` so glibc/musl cannot treat a failed batch as an empty directory. The read of the whole directory runs under the directory's shared `i_rwsem`, so creates and unlinks in a very large directory wait for it. The first request of a listing is READDIRPLUS and now asks for up to a request's worth of entries, so more of their attributes are primed than before)
+- Caused: none known
+- Caused by: #382, #415 (patch 0009's `FOPEN_CACHE_DIR`)
+- Check: `bind-readdir-churn`, `guest/kernel/patches/0016-virtiofs-readdir-snapshot.patch`
+
+### #1160 Guest kernel: a `chown` on a macOS bind mount outlives the file's guest inode (unreleased)
+- Fixes: #1105 (patch 0009 kept an explicit `chown` only on `struct fuse_inode`, which FUSE frees as soon as nothing references it: after `kiri_inject.c` dropped the file's dentry for a change the Mac reported, which `FSEvents` also sends for the container's own writes, or under memory pressure, the next lookup got a new node from Apple's server and so a new inode, owned by the caller: a file chowned and `chmod 600` became readable by other users; a chowned inode with `i_nlink > 0` now holds a reference of its own until its file is deleted in the VM or the share unmounts)
+- Caused: none known
+- Caused by: -
+- Check: `bind-chown-after-evict`, `bind-chown-chmod`, `guest/kernel/patches/0015-virtiofs-chown-outlives-inode.patch`
+
+### #1096 Guest kernel: READDIRPLUS for every readdir batch on virtiofs bind mounts (unreleased)
+- Fixes: #1045 (macOS bind mounts: READDIRPLUS only for the first batch, so stat after readdir costs a LOOKUP per entry; when Apple's virtiofs server returns `-ENOENT` or `-ESTALE` on a `FUSE_READDIRPLUS` batch because a directory entry disappeared mid-batch, retries that batch as plain `FUSE_READDIR` so concurrent Mac churn does not yield empty listings)
+- Caused: none known
+- Caused by: -
+- Check: `bind-readdirplus-every-batch`, `guest/kernel/patches/0014-virtiofs-readdirplus-every-batch.patch`
+
+### #1101 Guest kernel: renamed, deleted or replaced folders on a macOS bind mount leave the container's view at once (unreleased)
+- Fixes: #1044 (`/proc/kiri-fsnotify` dropped or expired the guest's cached name for a file the Mac changed but skipped directories, so a folder renamed, deleted or replaced on the Mac stayed visible under its old name until Apple's one-second cache timeout; the Mac's watcher also sent nothing when another folder took a folder's name)
+- Caused: none known
+- Caused by: -
+- Check: `bind-dir-rename`, `crates/kiri/src/daemon/watch.rs::a_folder_replaced_by_another_is_deleted_and_created`, `guest/kernel/patches/0013-fsnotify-expire-host-changed-directories.patch`
+
+### #1187 Guest kernel: overwriting a file on an exFAT bind mount no longer empties it and fails with ESTALE (unreleased)
+- Fixes: #1185 (opening an existing file with `O_TRUNC` on a macOS bind mount of an exFAT volume truncated the file on `FUSE_OPEN(O_TRUNC)` and then failed with `ENOENT`/`ESTALE`; disables `FUSE_ATOMIC_O_TRUNC` on `caller_owner` mounts so the VFS truncates through the opened handle)
+- Caused: none known
+- Caused by: -
+- Check: `bind-exfat-otrunc`, `guest/kernel/patches/0012-virtiofs-no-atomic-o-trunc.patch`
+
+### #1325 Windows: close named pipe on bridge EOF when client keeps write side open (unreleased)
+- Fixes: #1325 (byte-mode clients on `\\.\pipe\kiri` such as Node.js `net.connect` / Testcontainers hung waiting for EOF after `Connection: close` or `POST /exec/{id}/start` when the client kept its write side open, because `to_client` returned on `Reply::Eof` without cancelling the sibling `serve_shared` pipe reader and `Pipe::drop` called `DisconnectNamedPipe` even on normal close. Cancels the pipe reader with a `writer_done` atomic + bounded `read_within(100ms)` to close the edge-triggered `CancelIoEx` race, and restricts `DisconnectNamedPipe` in `Pipe::drop` to aborted handles so `CloseHandle` delivers all buffered bytes followed by clean EOF)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri-win/src/serve.rs::eof_from_bridge_closes_pipe_when_client_keeps_write_open`
+
 ### #1317 Logs: pace 5,000-line log bursts, yield Win32 script drains, and isolate console layout (unreleased)
 - Fixes: #1317 (streaming 5,000+ container log lines on Windows 11 froze the system and mouse pointer because `detail.rs` flushed every 400 frames with no minimum interval, no byte cap, and no adjacent same-stream coalescing, `kiri-win/src/app.rs::run_jobs` drained up to 512 / 8 MiB of `ExecuteScript` calls in a single `WM_RUN` message without yielding to Win32 input/paint, and `index.html` rendered 5,000 uncontained DOM nodes with per-node `drop.remove()` loops and unbounded single-line buffers. Adds a shared paced/byte-bounded `LogBatcher` (`50 ms` min interval, `128 KiB` max batch, `512 KiB` tail cap) across macOS, Linux, and Windows container and Kubernetes log streams, budgets `EvalQueue::drain_budget` to `8` items / `256 KiB` per `WM_RUN` slice, adds `contain: layout style paint` + `content-visibility: auto` on `.console` rows, splits oversized >8 KiB lines, and trims excess DOM rows in one `Range.deleteContents()` call)
 - Caused: none known
@@ -368,7 +632,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ### #1083 Mac VM: deflate `KiriMemoryTarget` to live usage plus headroom after startup spikes (unreleased)
 - Fixes: #1083 (on macOS VMs running multi-service Compose stacks, `KiriMemoryTarget` stayed pinned at the memory ceiling indefinitely because unfaulted virtual `Committed_AS` added up to 4 GiB on top of `U_live + H(C)` and `ws_peak` grew above `ceiling - H(C)` during startup bursts)
-- Caused: none known
+- Caused: #1319 (PSI stall events with 3.5-4.3 GiB MemAvailable still grew the target by `MEMORY_GROW` and restarted `SHRINK_COOLDOWN` on every event, so `ws_peak` never decayed on a large idle stack; found from @Bigsy's `balloon target` logs)
 - Caused by: #918
 - Check: `crates/kiri/src/daemon/engine.rs::compose_stack_12gib_deflates_to_used_plus_headroom_and_regrows_on_spike`, `crates/kiri/src/daemon/engine.rs::sparse_committed_as_is_clamped_and_does_not_pin_ram`
 
@@ -416,7 +680,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ### #1129 Guest & daemon: stage large container, volume, and layer removals into `.trash` with bounded inline sweep and a background reaper (unreleased)
 - Fixes: #1113 Windows 0.3.0: removing a volume or container with many files restarts the engine after 30 s and kills all running containers
-- Caused: none known
+- Caused: #1444 (`long_in_flight` dropped to 0 before queued fast RPCs completed and `Exec` stayed on `FAST_CALL_TIMEOUT`, silently disconnecting `kiri-init` under heavy parallel container load)
 - Caused by: #948
 - Check: `volume-rm-many-files-exec`, `crates/kiri-init/src/linux/rmtree.rs::async_trash_stages_atomically_closes_fds_reaps_0000_and_stops_cleanly`, `crates/kiri/src/daemon/vmlink.rs::long_call_stretches_concurrent_fast_exec_and_stats_deadlines`
 
@@ -440,9 +704,9 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ### #1122 Refuse container starts and execs whose user or command cannot be found (unreleased)
 - Fixes: #1121 (`docker run` with an unknown user or a missing bare command on `$PATH` and `docker exec -u` with an unknown user or group started a process that wrote the reason to its stderr and exited 127 instead of refusing the request with Docker's API error)
-- Caused: #1131 (`exec_create` waited on `start_gate` before reading `/etc/passwd`, delaying `POST /exec/{id}/start` during a volume fill until a concurrent `docker pause` froze the container and caused `start-stall-exec` in `e2e-linux` to receive `409` on TCP upgrade)
+- Caused: #1131 (`exec_create` waited on `start_gate` before reading `/etc/passwd`, delaying `POST /exec/{id}/start` during a volume fill until a concurrent `docker pause` froze the container and caused `start-stall-exec` in `e2e-linux` to receive `409` on TCP upgrade); `kiri-init` also waited up to 2 s for an exec's status when `docker pause` or `docker commit` froze its container at that moment, and served no other container meanwhile (unreleased)
 - Caused by: -
-- Check: `missing-start-error`, `missing-said-once`, `run-user-unknown`, `run-user-unknown-said-once`, `init-missing-127`, `exec-user-unknown`, `exec-user-unknown-exit`, `exec-user-unknown-said-once`, `exec-missing-127`, `crates/kiri-init/src/linux/container.rs::a_refused_start_is_the_reason_alone`, `crates/kiri-init/src/linux/container.rs::an_exec_status_pipe_says_why_it_was_refused`, `crates/kiri-init/src/linux/container.rs::a_command_on_no_path_directory_is_not_found`, `crates/kiri/src/daemon/engine.rs::an_exec_with_an_unknown_user_is_a_bad_request`, `crates/kiri/src/daemon/engine.rs::an_exec_user_is_looked_up_as_docker_looks`
+- Check: `missing-start-error`, `missing-said-once`, `run-user-unknown`, `run-user-unknown-said-once`, `init-missing-127`, `exec-user-unknown`, `exec-user-unknown-exit`, `exec-user-unknown-said-once`, `exec-missing-127`, `crates/kiri-init/src/linux/container.rs::a_refused_start_is_the_reason_alone`, `crates/kiri-init/src/linux/container.rs::an_exec_status_pipe_says_why_it_was_refused`, `crates/kiri-init/src/linux/container.rs::a_command_on_no_path_directory_is_not_found`, `crates/kiri/src/daemon/engine.rs::an_exec_with_an_unknown_user_is_a_bad_request`, `crates/kiri/src/daemon/engine.rs::an_exec_user_is_looked_up_as_docker_looks`, `exec-frozen-no-stall`, `crates/kiri-init/src/linux/container.rs::an_exec_into_a_frozen_container_is_not_waited_for`
 
 ### #1120 Clear a container's CPU quota on update (unreleased)
 - Fixes: the CPU quota reset in #129 (`docker update --cpu-quota=-1` left the previous quota in `cpu.max`)
@@ -512,7 +776,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ### #1093 Builder & daemon: proxy relay in HTTP clients, buildx plugin discovery, atomic `/etc` writes, and vsock half-close fix (unreleased)
 - Fixes: #1034 (generated per-container `/etc` files were written in place instead of atomically via `create_new` + `rename` without following symlinks), #1065 (`kiri build` BuildKit fallback missed `docker-buildx` installed under `cliPluginsExtraDirs`, system plugin directories, or Kiri's bundled `cli-plugins` folder), #1077 (`host.docker.internal`, outbound egress, and SSH agent vsock relays hung waiting for guest EOF when the host closed first on macOS `Virtualization.framework`, and `VsockStream::drop` did not call `VZVirtioSocketConnection::close` on the VM queue), #1086 (Forge, updater, tools, scanner, and `buildfetch` HTTP clients ignored Kiri's configured proxy and Windows WSL loopback proxy relay)
-- Caused: none known
+- Caused: #1412 (non-blocking `relay_guest_target_with` bounded target-EOF idle waits with `POST_TARGET_EOF_GRACE` but left guest-EOF and target-write-closed waits against a silent target unbounded and ignored full peer closure on `guest_fd`)
 - Caused by: -
 - Check: `host-internal-server-close`, `crates/kiri/src/daemon/hostetc.rs`, `crates/kiri/src/forge_mgr.rs`, `crates/kiri/src/kiribuild.rs`, `crates/kiri-vmm/src/apple.rs`
 
@@ -674,7 +938,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ### #382, #415 Guest kernel: persist explicit `chown` ownership on virtiofs inodes and enable close-to-open page/dir caching with 1 MiB read-ahead (unreleased)
 - Fixes: #382 `chown` on macOS bind mounts returns 0 without updating file owner, breaking subsequent `chmod` (`initdb`, PostgreSQL, npm) as that user; #415 Slow small-file read throughput on macOS virtiofs bind mounts
-- Caused: none known
+- Caused: #1152 (patch 0009's `FOPEN_CACHE_DIR` on Apple's virtiofs server: a directory listing in a container lost entries that never changed, or returned them twice, while other entries in the directory were created, renamed or removed; fixed by patch 0016); #1043, #1441 (unconditional `fuse_do_getattr()` on warm `open()`/`opendir()` added an extra round trip per open even when FSEvents kept metadata fresh)
 - Caused by: -
 - Check: `bind-chown-chmod`
 

@@ -1,0 +1,489 @@
+# Header: virtiofs directory listings no longer drop or repeat entries while
+# the directory changes, and a directory that has not changed is listed from
+# a shared copy in memory.
+#
+# Apple's virtiofs server (caller_owner mounts) numbers READDIR entries per
+# open handle: it accepts the offset it handed out last, or 0 to start over,
+# and starts from the top on any other offset. Offsets also shift when
+# entries are added or removed. Patch 0009 turned on FOPEN_CACHE_DIR there,
+# so one directory cache per inode was spliced together from replies that
+# different handles read at different times, and a handle whose cached
+# position was invalidated by a create/unlink/rename in the directory resumed
+# with an offset the server does not know. A full listing under churn in the
+# same directory missed entries that never changed, or listed them twice
+# (#1152).
+#
+# The first getdents on a handle (and every rewinddir) now takes a snapshot of
+# the directory: it reads all of it from the server in one go on that handle,
+# each request resuming at the offset the last reply ended with, and keeps the
+# entries in memory (up to 64 MiB; a bigger directory is streamed from the
+# server on that handle instead). The handle serves getdents from the snapshot
+# with cookies of its own (the index of the next entry), so a listing is one
+# consistent view, seekdir/telldir work, and entries not added or removed
+# during the listing come back exactly once.
+#
+# A snapshot never changes once it is made, so it is shared: the directory's
+# inode keeps the latest one (reference counted, up to 4 MiB), stamped with
+# the mtime and iversion the directory had before it was read. A handle that
+# starts a listing while the stamp still matches takes a reference instead of
+# asking the server again, which is what the directory cache this replaces
+# was for. A warm opendir still revalidates with a GETATTR (patch 0009), so
+# a change made on the Mac shows in the mtime; every create, unlink and
+# rename here drops the inode's snapshot (fuse_invalidate_dir_cache), and so
+# does the inode's eviction; a handle keeps its own reference for as long as
+# it lists, so none of that touches a listing under way. The snapshot is
+# freed with the handle in fuse_file_put (not fuse_file_free, which only the
+# failed-open paths reach). FOPEN_CACHE_DIR is no longer set on these mounts.
+diff --git a/fs/fuse/dir.c b/fs/fuse/dir.c
+index cc49c7a..72ed25d 100644
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
+@@ -1840,10 +1840,15 @@ static int fuse_dir_open(struct inode *inode, struct file *file)
+ 			nonseekable_open(inode, file);
+ 		if (!(ff->open_flags & FOPEN_KEEP_CACHE)) {
+ 			invalidate_inode_pages2(inode->i_mapping);
+-		} else if (fc->caller_owner && (ff->open_flags & FOPEN_CACHE_DIR)) {
++		} else if (fc->caller_owner) {
+ 			struct fuse_inode *fi = get_fuse_inode(inode);
+ 
+-			if (READ_ONCE(fi->rdc.cached) &&
++			/*
++			 * A listing kept from before: the GETATTR brings the
++			 * directory's mtime, which says whether the host has
++			 * changed it, and fails if the host removed it.
++			 */
++			if (READ_ONCE(fi->rdc.snap) &&
+ 			    fuse_do_getattr(&nop_mnt_idmap, inode, NULL, NULL))
+ 				fuse_invalidate_dir_cache(inode);
+ 		}
+@@ -2524,6 +2529,7 @@ void fuse_init_dir(struct inode *inode)
+ 	fi->rdc.size = 0;
+ 	fi->rdc.pos = 0;
+ 	fi->rdc.version = 0;
++	fi->rdc.snap = NULL;
+ }
+ 
+ static int fuse_symlink_read_folio(struct file *null, struct folio *folio)
+diff --git a/fs/fuse/file.c b/fs/fuse/file.c
+index 616892b..2da577d 100644
+--- a/fs/fuse/file.c
++++ b/fs/fuse/file.c
+@@ -121,6 +121,8 @@ static void fuse_file_put(struct fuse_file *ff, bool sync)
+ 						   GFP_KERNEL | __GFP_NOFAIL))
+ 				fuse_release_end(args, -ENOTCONN);
+ 		}
++		/* a directory handle's listing (the inode may keep its own) */
++		fuse_dir_snap_put(ff->readdir.snap);
+ 		kfree(ff);
+ 	}
+ }
+@@ -161,8 +163,6 @@ struct fuse_file *fuse_file_open(struct fuse_mount *fm, u64 nodeid,
+ 			if (fc->caller_owner &&
+ 			    !(ff->open_flags & FOPEN_DIRECT_IO)) {
+ 				ff->open_flags |= FOPEN_KEEP_CACHE;
+-				if (isdir)
+-					ff->open_flags |= FOPEN_CACHE_DIR;
+ 			}
+ 		} else if (err != -ENOSYS) {
+ 			fuse_file_free(ff);
+diff --git a/fs/fuse/fuse_i.h b/fs/fuse/fuse_i.h
+index e75b016..578c501 100644
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -107,6 +107,8 @@ struct fuse_backing {
+ 	struct rcu_head rcu;
+ };
+ 
++struct fuse_dir_snap;
++
+ /** FUSE inode */
+ struct fuse_inode {
+ 	/** Inode data */
+@@ -189,6 +191,13 @@ struct fuse_inode {
+ 			/* iversion of directory when cache was started */
+ 			u64 iversion;
+ 
++			/*
++			 * The latest snapshot of the listing (caller_owner),
++			 * shared by the handles that start one while the
++			 * directory is as it was.
++			 */
++			struct fuse_dir_snap *snap;
++
+ 			/* protects above fields */
+ 			spinlock_t lock;
+ 		} rdc;
+@@ -283,6 +292,11 @@ struct fuse_file {
+ 		/* Version of cache we are reading */
+ 		u64 version;
+ 
++		/* Listing taken when this handle started reading (caller_owner) */
++		struct fuse_dir_snap *snap;
++
++		/* Listing too big to hold: stream from the server instead */
++		bool snap_off;
+ 	} readdir;
+ 
+ 	/** RB node to be linked on fuse_conn->polled_files */
+@@ -1460,6 +1474,7 @@ int fuse_set_acl(struct mnt_idmap *, struct dentry *dentry,
+ 
+ /* readdir.c */
+ int fuse_readdir(struct file *file, struct dir_context *ctx);
++void fuse_dir_snap_put(struct fuse_dir_snap *snap);
+ void fuse_invalidate_dir_cache(struct inode *inode);
+ 
+ /**
+diff --git a/fs/fuse/inode.c b/fs/fuse/inode.c
+index b2f480a..7b6aaeb 100644
+--- a/fs/fuse/inode.c
++++ b/fs/fuse/inode.c
+@@ -167,6 +167,8 @@ static void fuse_evict_inode(struct inode *inode)
+ 
+ 	truncate_inode_pages_final(&inode->i_data);
+ 	clear_inode(inode);
++	if (S_ISDIR(inode->i_mode))
++		fuse_invalidate_dir_cache(inode);
+ 	if (inode->i_sb->s_flags & SB_ACTIVE) {
+ 		struct fuse_conn *fc = get_fuse_conn(inode);
+ 
+diff --git a/fs/fuse/readdir.c b/fs/fuse/readdir.c
+index d5a3a2d..4c7cbf5 100644
+--- a/fs/fuse/readdir.c
++++ b/fs/fuse/readdir.c
+@@ -496,12 +496,17 @@ static void fuse_rdc_reset(struct inode *inode)
+ void fuse_invalidate_dir_cache(struct inode *inode)
+ {
+ 	struct fuse_inode *fi = get_fuse_inode(inode);
++	struct fuse_dir_snap *snap;
+ 
+ 	if (!S_ISDIR(inode->i_mode))
+ 		return;
+ 	spin_lock(&fi->rdc.lock);
+ 	fuse_rdc_reset(inode);
++	snap = fi->rdc.snap;
++	fi->rdc.snap = NULL;
+ 	spin_unlock(&fi->rdc.lock);
++	/* Handles still reading it keep their own reference. */
++	fuse_dir_snap_put(snap);
+ }
+ 
+ #define UNCACHED 1
+@@ -648,6 +653,297 @@ retry_locked:
+ 	return res == FOUND_SOME ? 0 : UNCACHED;
+ }
+ 
++/*
++ * Listings of a caller_owner (Apple virtiofs) directory.
++ *
++ * Apple's server numbers entries per open handle: it takes an offset only if
++ * it is the one it handed out last (or 0 to start over), and any other
++ * offset starts the listing again from the top. The offsets also move when
++ * entries are added or removed. So an offset is no mark that holds from one
++ * request to the next, and still less from one handle or one cached page to
++ * another. The shared directory cache above, which splices a listing out of
++ * pieces that different handles read at different times, and a listing
++ * continued with an offset the server does not know, both gave a stream in
++ * which entries that never changed went missing or came twice.
++ *
++ * So the first getdents on a handle (and every rewinddir) takes a snapshot of
++ * the directory: it reads the whole of it from the server in one go, on that
++ * handle, each request resuming at the offset the last reply ended with, and
++ * keeps the entries in memory. The handle then serves getdents from the
++ * snapshot, with cookies of its own (the index of the next entry): what it
++ * returns is one consistent view, however the directory changes meanwhile,
++ * and seekdir and telldir work. Entries added or removed after the snapshot
++ * was taken do not show up in that listing, which POSIX allows.
++ *
++ * A snapshot never changes once it is made, so it can be shared. The
++ * directory's inode keeps the latest one (rdc.snap), stamped with the mtime
++ * and the iversion the directory had before it was read, and a handle that
++ * starts a listing while those still match takes a reference to it instead of
++ * asking the server again: that is what the directory cache this replaces
++ * was for. Every handle holds its reference for as long as it lists, so a
++ * change that drops the inode's snapshot (fuse_invalidate_dir_cache, from
++ * every create, unlink and rename here, and from a warm opendir that finds
++ * the directory gone) does not touch a listing under way. A change made on
++ * the Mac shows in the mtime that opendir's GETATTR brings, and the stamp
++ * no longer matches.
++ *
++ * What an inode keeps lives and dies with the inode, as the other things
++ * hung on an inode do: it is dropped by the next change, and by the inode
++ * being evicted, which the kernel does when it is short of memory. Only a
++ * snapshot of at most FUSE_DIR_SNAP_KEEP_MAX bytes is kept; a bigger
++ * directory's listing is served to its handle, which holds it alone until it
++ * closes, and is read again by the next one.
++ */
++#define FUSE_DIR_SNAP_MAX	(64UL << 20)	/* bytes of entries and names */
++#define FUSE_DIR_SNAP_KEEP_MAX	(4UL << 20)	/* the most an inode keeps */
++
++struct fuse_dir_snap_ent {
++	u64 ino;
++	u32 name_off;
++	u16 namelen;
++	u8 type;
++};
++
++struct fuse_dir_snap {
++	refcount_t ref;
++	/* what the directory was like before this was read */
++	u64 iversion;
++	struct timespec64 mtime;
++	size_t bytes;
++
++	struct fuse_dir_snap_ent *ents;
++	char *names;
++	size_t nents, ents_cap;
++	size_t names_len, names_cap;
++};
++
++struct fuse_dir_snap_ctx {
++	struct dir_context ctx;
++	struct fuse_dir_snap *snap;
++	bool full;	/* over FUSE_DIR_SNAP_MAX */
++	bool nomem;
++};
++
++void fuse_dir_snap_put(struct fuse_dir_snap *snap)
++{
++	if (!snap || !refcount_dec_and_test(&snap->ref))
++		return;
++	kvfree(snap->ents);
++	kvfree(snap->names);
++	kfree(snap);
++}
++
++static bool fuse_dir_snap_add(struct dir_context *ctx, const char *name,
++			      int namelen, loff_t off, u64 ino, unsigned type)
++{
++	struct fuse_dir_snap_ctx *sc =
++		container_of(ctx, struct fuse_dir_snap_ctx, ctx);
++	struct fuse_dir_snap *s = sc->snap;
++	void *p;
++
++	if ((s->nents + 1) * sizeof(*s->ents) + s->names_len + namelen >
++	    FUSE_DIR_SNAP_MAX)
++		goto full;
++	if (s->nents == s->ents_cap) {
++		size_t cap = s->ents_cap ? s->ents_cap * 2 : 256;
++
++		p = kvrealloc(s->ents, cap * sizeof(*s->ents),
++			      GFP_KERNEL_ACCOUNT);
++		if (!p)
++			goto nomem;
++		s->ents = p;
++		s->ents_cap = cap;
++	}
++	if (s->names_len + namelen > s->names_cap) {
++		size_t cap = max_t(size_t, s->names_cap * 2, 8192);
++
++		cap = max_t(size_t, cap, s->names_len + namelen);
++		p = kvrealloc(s->names, cap, GFP_KERNEL_ACCOUNT);
++		if (!p)
++			goto nomem;
++		s->names = p;
++		s->names_cap = cap;
++	}
++	memcpy(s->names + s->names_len, name, namelen);
++	s->ents[s->nents++] = (struct fuse_dir_snap_ent) {
++		.ino = ino,
++		.name_off = s->names_len,
++		.namelen = namelen,
++		.type = type,
++	};
++	s->names_len += namelen;
++	return true;
++full:
++	sc->full = true;
++	return false;
++nomem:
++	sc->nomem = true;
++	return false;
++}
++
++/*
++ * p[0..n) in an allocation of n bytes, and p freed; p itself if there is no
++ * memory for the copy. (kvrealloc does not give back what a smaller size
++ * leaves over, so it cannot do this.)
++ */
++static void *fuse_dir_snap_fit(void *p, size_t n)
++{
++	void *q = kvmalloc(n, GFP_KERNEL_ACCOUNT);
++
++	if (!q)
++		return p;
++	memcpy(q, p, n);
++	kvfree(p);
++	return q;
++}
++
++/* Read the whole directory from the server into a new snapshot. */
++static struct fuse_dir_snap *fuse_dir_snap_take(struct file *file)
++{
++	struct fuse_dir_snap_ctx sc = {
++		.ctx = { .actor = fuse_dir_snap_add, .count = INT_MAX },
++	};
++	loff_t prev;
++	int err;
++
++	sc.snap = kzalloc(sizeof(*sc.snap), GFP_KERNEL_ACCOUNT);
++	if (!sc.snap)
++		return ERR_PTR(-ENOMEM);
++	refcount_set(&sc.snap->ref, 1);
++
++	do {
++		prev = sc.ctx.pos;
++		err = fuse_readdir_uncached(file, &sc.ctx);
++		if (!err && sc.nomem)
++			err = -ENOMEM;
++		if (!err && sc.full)
++			err = -EFBIG;
++		/* Never let a mid-snapshot ENOENT look like an empty dir to libc. */
++		if (err == -ENOENT && prev != 0)
++			err = -EIO;
++		if (err) {
++			fuse_dir_snap_put(sc.snap);
++			return ERR_PTR(err);
++		}
++		/* No new entry: the server has reached the end. */
++	} while (sc.ctx.pos != prev);
++
++	/* Give back what doubling the arrays left over. */
++	if (sc.snap->nents) {
++		struct fuse_dir_snap *s = sc.snap;
++		void *p = fuse_dir_snap_fit(s->ents,
++					    s->nents * sizeof(*s->ents));
++
++		if (p != s->ents) {
++			s->ents = p;
++			s->ents_cap = s->nents;
++		}
++		p = fuse_dir_snap_fit(s->names, s->names_len);
++		if (p != s->names) {
++			s->names = p;
++			s->names_cap = s->names_len;
++		}
++	}
++	/* what it really holds */
++	sc.snap->bytes = sizeof(*sc.snap) +
++			 sc.snap->ents_cap * sizeof(*sc.snap->ents) +
++			 sc.snap->names_cap;
++
++	return sc.snap;
++}
++
++/* Whether a snapshot still describes the directory. */
++static bool fuse_dir_snap_fresh(struct fuse_dir_snap *s, struct inode *inode,
++				u64 iversion, const struct timespec64 *mtime)
++{
++	return s->iversion == iversion &&
++	       timespec64_equal(&s->mtime, mtime) &&
++	       inode_peek_iversion(inode) == iversion;
++}
++
++/*
++ * A snapshot of the directory, with a reference for the caller: the one the
++ * inode keeps if the directory has not changed since it was read, else a new
++ * one, which the inode keeps from then on if it is not too big and the
++ * directory did not change while it was being read.
++ */
++static struct fuse_dir_snap *fuse_dir_snap_get(struct file *file)
++{
++	struct inode *inode = file_inode(file);
++	struct fuse_conn *fc = get_fuse_conn(inode);
++	struct fuse_inode *fi = get_fuse_inode(inode);
++	struct fuse_dir_snap *s, *old = NULL;
++	struct timespec64 mtime, cur;
++	u64 iversion;
++	int err;
++
++	/* As the directory cache did: a mtime that is not stale. */
++	if (fc->auto_inval_data) {
++		err = fuse_update_attributes(inode, file, STATX_MTIME);
++		if (err)
++			return ERR_PTR(err);
++	}
++	mtime = inode_get_mtime(inode);
++	iversion = inode_query_iversion(inode);
++
++	spin_lock(&fi->rdc.lock);
++	s = fi->rdc.snap;
++	if (s && fuse_dir_snap_fresh(s, inode, iversion, &mtime)) {
++		refcount_inc(&s->ref);
++		spin_unlock(&fi->rdc.lock);
++		return s;
++	}
++	spin_unlock(&fi->rdc.lock);
++
++	/* The stamp is what the directory was like before it was read. */
++	s = fuse_dir_snap_take(file);
++	if (IS_ERR(s))
++		return s;
++	s->iversion = iversion;
++	s->mtime = mtime;
++
++	/* Keep it, unless it is big or the directory moved on meanwhile. */
++	spin_lock(&fi->rdc.lock);
++	cur = inode_get_mtime(inode);
++	if (s->bytes <= FUSE_DIR_SNAP_KEEP_MAX &&
++	    fuse_dir_snap_fresh(s, inode, iversion, &cur)) {
++		refcount_inc(&s->ref);	/* the inode's */
++		old = fi->rdc.snap;
++		fi->rdc.snap = s;
++	}
++	spin_unlock(&fi->rdc.lock);
++	fuse_dir_snap_put(old);
++
++	return s;
++}
++
++static int fuse_readdir_snap(struct file *file, struct dir_context *ctx)
++{
++	struct fuse_file *ff = file->private_data;
++	struct fuse_dir_snap *s = ff->readdir.snap;
++	loff_t i;
++
++	/* opendir, rewinddir, or a seek where this handle has no copy */
++	if (!s || !ctx->pos) {
++		struct fuse_dir_snap *new = fuse_dir_snap_get(file);
++
++		if (IS_ERR(new))
++			return PTR_ERR(new);
++		fuse_dir_snap_put(s);
++		ff->readdir.snap = s = new;
++	}
++
++	for (i = ctx->pos; i < s->nents; i++) {
++		struct fuse_dir_snap_ent *e = &s->ents[i];
++
++		if (!dir_emit(ctx, s->names + e->name_off, e->namelen, e->ino,
++			      e->type | FILLDIR_FLAG_NOINTR))
++			break;
++		ctx->pos = i + 1;
++	}
++	return 0;
++}
++
+ int fuse_readdir(struct file *file, struct dir_context *ctx)
+ {
+ 	struct fuse_file *ff = file->private_data;
+@@ -657,6 +950,20 @@ int fuse_readdir(struct file *file, struct dir_context *ctx)
+ 	if (fuse_is_bad(inode))
+ 		return -EIO;
+ 
++	if (get_fuse_conn(inode)->caller_owner && !ff->readdir.snap_off) {
++		err = fuse_readdir_snap(file, ctx);
++		if (err != -EFBIG)
++			return err;
++		/*
++		 * Too many entries to hold: stream them from the server on
++		 * this handle, starting over from the top.
++		 */
++		ff->readdir.snap_off = true;
++		fuse_dir_snap_put(ff->readdir.snap);
++		ff->readdir.snap = NULL;
++		ctx->pos = 0;
++	}
++
+ 	err = UNCACHED;
+ 	if (ff->open_flags & FOPEN_CACHE_DIR)
+ 		err = fuse_readdir_cached(file, ctx);

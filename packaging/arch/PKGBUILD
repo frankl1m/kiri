@@ -1,5 +1,5 @@
 pkgname=kiri-ui
-pkgver=0.2.2
+pkgver=0.3.3
 pkgrel=1
 pkgdesc='Desktop window for the Kiri container runtime'
 arch=('x86_64' 'aarch64')
@@ -13,7 +13,7 @@ optdepends=(
   'polkit: graphical password prompt for engine setup'
 )
 source=("https://github.com/libracoder/kiri/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('aaa88911bdfc8e83253cefc9cfd884c3d0aa55ee9dc1f67a19b94564dde6fbbf')
+sha256sums=('6347e5606b9a363c8bd73d660578f4af7f7ca1fb22cdd843baeee7b59a7b7775')
 
 prepare() {
   cd "kiri-${pkgver}"

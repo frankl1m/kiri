@@ -8,11 +8,13 @@
 const R = [];
 const t = (name, fn) => { try { fn(); R.push("PASS " + name); } catch (e) { R.push("FAIL " + name + ": " + e.message); } };
 const eq = (a, b, m) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(m + ": got " + JSON.stringify(a) + " want " + JSON.stringify(b)); };
+// Ages a minute or more: the tables show them to the second under a minute,
+// so one made "now" changed its text when a slow run crossed a second.
 const now = Math.floor(Date.now() / 1000);
 const C = (id, project, service, i, state = "running") => ({ Id: id, ImageID: `sha256:${i % 300}`, Names: [`/${project}-${service}-1`], Image: `${service}:dev`, State: state,
-  Status: state === "running" ? "Up 1 hour" : "Exited (0)", Created: now - i * 60, Ports: [], Labels: { "com.docker.compose.project": project, "com.docker.compose.service": service } });
+  Status: state === "running" ? "Up 1 hour" : "Exited (0)", Created: now - (i + 1) * 60, Ports: [], Labels: { "com.docker.compose.project": project, "com.docker.compose.service": service } });
 let ctrs = []; for (let p = 0; p < 12; p++) for (let s = 0; s < 6; s++) ctrs.push(C(`c${p}-${s}`, `proj${p}`, `svc${s}`, p * 6 + s));
-const imgs = Array.from({ length: 300 }, (_, i) => ({ Id: `sha256:${i}`, RepoTags: [`repo${i}:latest`], Size: 1e7 * (i % 50 + 1), Created: now - i * 3600, Containers: 0 }));
+const imgs = Array.from({ length: 300 }, (_, i) => ({ Id: `sha256:${i}`, RepoTags: [`repo${i}:latest`], Size: 1e7 * (i % 50 + 1), Created: now - (i + 1) * 3600, Containers: 0 }));
 const lists = () => kiri.on({ type: "lists", containers: ctrs, images: imgs, volumes: [{ Name: "v1", Driver: "local", Mountpoint: "/v/1" }], networks: [] });
 const svc = (name) => ({ name, image: name + ":dev", build: "", ports: [], volumes: [], depends: [], networks: ["default"], kinds: [] });
 const projects = () => kiri.on({ type: "composeprojects", logos: {}, projects: Array.from({ length: 12 }, (_, p) => { const m = ctrs.filter((c) => c.Labels["com.docker.compose.project"] === `proj${p}`);

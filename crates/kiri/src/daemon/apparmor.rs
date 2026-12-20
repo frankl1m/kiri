@@ -424,7 +424,19 @@ mod tests {
     fn the_profile_is_kiris_own_and_complete() {
         assert!(PROFILE_TEXT.contains("profile kiri-default flags=(attach_disconnected, mediate_deleted) {"));
         assert!(!PROFILE_TEXT.contains("#include"), "no includes: it must not depend on the host's policy files");
-        for rule in ["deny mount,", "deny umount,", "deny pivot_root,", "deny /proc/{kcore,kmem,mem,sysrq-trigger} rwklx,", "deny /sys/kernel/security/** rwklx,", "deny /sys/fs/cgroup/**release_agent w,", "signal (receive) peer=unconfined,"] {
+        for rule in [
+            "deny mount,",
+            "deny umount,",
+            "deny pivot_root,",
+            "deny /proc/{kcore,kmem,mem,sysrq-trigger} rwklx,",
+            "deny /sys/kernel/security/** rwklx,",
+            "deny /sys/fs/cgroup/**release_agent w,",
+            "signal (receive) peer=unconfined,",
+            "signal (send, receive) peer=kiri-default,",
+            "signal (send, receive) peer=kiri-default//&unconfined,",
+            "ptrace (trace, read, tracedby, readby) peer=kiri-default,",
+            "ptrace (trace, read, tracedby, readby) peer=kiri-default//&unconfined,",
+        ] {
             assert!(PROFILE_TEXT.contains(rule), "{rule}");
         }
     }

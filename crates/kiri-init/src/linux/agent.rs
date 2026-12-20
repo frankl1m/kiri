@@ -100,6 +100,7 @@ fn leave(procs: &mut HashMap<libc::pid_t, Proc>, host_process: bool) {
         }
     }
     super::rmtree::stop_trash_reaper();
+    super::layers::stop_measuring();
 }
 
 fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::DaemonExe>, procs: &mut HashMap<libc::pid_t, Proc>) -> io::Result<()> {
@@ -258,6 +259,10 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
         let mut timeout = dhcp.as_ref().map_or(-1, Dhcp::timeout_ms);
         if hung {
             let wait = TTY_HUP_WAIT.as_millis() as i32;
+            timeout = if timeout < 0 { wait } else { timeout.min(wait) };
+        }
+        if relays.iter().any(super::relay::Relay::is_half_closed) {
+            let wait = super::relay::HALF_CLOSED_POLL_MS;
             timeout = if timeout < 0 { wait } else { timeout.min(wait) };
         }
         let wait = dns.timeout_ms();
@@ -442,14 +447,15 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                 debug_assert!(queued, "read length was capped to outbox output_room");
             } else if got < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EIO) {
                 // Output fds are read before `sigfd`: reap first so an exited
-                // child closes at once instead of waiting `TTY_HUP_WAIT`. Only
-                // a live container init (such as systemd reopening /dev/console)
-                // can reopen its terminal; an exec's unnamed pts slave cannot.
-                if p.run.tty && p.run.container.is_none() && p.exited.is_none() {
+                // child closes at once instead of waiting `TTY_HUP_WAIT`. One
+                // still running keeps its terminal: a container init (such as
+                // systemd) may reopen /dev/console, and an exec that closed its
+                // standard streams before exiting would die of SIGHUP.
+                if p.run.tty && p.exited.is_none() {
                     reap(procs);
                 }
                 let p = procs.get_mut(&pid).expect("owner found it");
-                if keep_hung_tty(p.run.tty, p.run.container.is_some(), p.exited.is_some()) {
+                if keep_hung_tty(p.run.tty, p.exited.is_some()) {
                     p.tty_hup = Some(std::time::Instant::now());
                 } else {
                     if stream == Stream::Stdout {
@@ -470,6 +476,9 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
             }
         }
 
+        for r in &mut relays {
+            r.poll_peer_close();
+        }
         relays.retain(|r| !r.dead);
 
         // After the replies that arrived with this wake-up were read, so one
@@ -500,9 +509,11 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
 
         if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             if !read_frame(&mut conn, &mut frame)? {
-                // The host went away: on a Linux host, the daemon died. Its
-                // containers do not outlive it (there is no live restore).
+                // The host went away: on a Linux host, the daemon died or
+                // closed the control link. Log so guest-console.log is never
+                // blank on an unexpected disconnect (#1444).
                 if host_process {
+                    eprintln!("kiri-init: control connection closed by daemon; stopping {} container(s)", procs.len());
                     stop_containers(procs);
                 }
                 return Ok(());
@@ -683,15 +694,10 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                 }
                 Ok(Msg::Kill { id, signal }) => {
                     if let Some(p) = procs.values_mut().find(|p| p.run.id == id && p.exited.is_none()) {
-                        // A child still filling a new volume finishes first
-                        // (see `Process::wait_root`); one that ended before
-                        // its root was ready has failed its start, and is
-                        // torn down by `settle_roots`, not signalled.
-                        if p.run.wait_root() != Root::Ended {
-                            // SAFETY: signalling a child we started and have not
-                            // reaped, so its pid can't belong to another process.
-                            unsafe { libc::kill(p.run.pid, signal as libc::c_int) };
-                        }
+                        // Never block single-threaded kiri-init waiting for a
+                        // volume fill here: defer the signal until `settle_roots`
+                        // sees `Root::Ready` (#1444).
+                        p.run.kill_or_defer(signal as libc::c_int);
                     }
                     continue; // no reply: the exit, if any, is reported as Exited
                 }
@@ -734,8 +740,8 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                     // or on loopback (127.0.0.1) so `--network host` containers
                     // reach published ports via the host relay even without eth0.
                     let gateway = dhcp.as_ref().and_then(|d| d.lease.as_ref()).map(|l| l.gateway);
-                    let loopback = p.host_ip == super::netlink::LOOPBACK;
-                    if !host_process && (p.udp || (!loopback && gateway.is_none())) {
+                    let vm_local = p.host_ip == super::netlink::LOOPBACK || p.host_ip == [0; 4];
+                    if !host_process && (p.udp || (!vm_local && gateway.is_none())) {
                         Msg::Error("published ports are relayed on this platform").encode(&mut out);
                     } else {
                         let d = super::netlink::Dnat { udp: p.udp, host_ip: p.host_ip, host_port: p.host_port, to_ip: p.to_ip, to_port: p.to_port };
@@ -1241,11 +1247,17 @@ fn settle_roots(procs: &mut HashMap<libc::pid_t, Proc>, dns: &mut super::dns::Dn
     for (pid, p) in procs.iter_mut().filter(|(_, p)| !p.run.entered()) {
         match p.run.root() {
             Root::Ended => ended.push(*pid),
-            // Its start was cancelled while it filled a volume: the fill is
-            // done, so it goes now (see `Process::cancel`).
-            Root::Ready if p.run.take_cancel() && p.exited.is_none() => {
-                // SAFETY: SIGKILL to our own child, not reaped yet.
-                unsafe { libc::kill(p.run.pid, libc::SIGKILL) };
+            // Its start was cancelled or signalled while it filled a volume:
+            // the fill is done, so deliver now without having stalled the loop.
+            Root::Ready if p.exited.is_none() => {
+                if p.run.take_cancel() {
+                    let _ = p.run.take_pending_kill();
+                    // SAFETY: SIGKILL to our own child, not reaped yet.
+                    unsafe { libc::kill(p.run.pid, libc::SIGKILL) };
+                } else if let Some(sig) = p.run.take_pending_kill() {
+                    // SAFETY: signal to our own child, not reaped yet.
+                    unsafe { libc::kill(p.run.pid, sig) };
+                }
             }
             _ => {}
         }
@@ -1635,6 +1647,7 @@ fn reap(procs: &mut HashMap<libc::pid_t, Proc>) {
         super::copy::exited(pid);
         super::relay::exited(pid);
         super::rmtree::exited(pid);
+        super::layers::measurer_exited(pid);
         if let Some(p) = procs.get_mut(&pid) {
             // A build step's ssh agent relays last as long as its process.
             super::stepssh::forget(&p.run.id);
@@ -1648,10 +1661,15 @@ fn reap(procs: &mut HashMap<libc::pid_t, Proc>) {
     }
 }
 
-/// Whether a PTY returning `EIO` should stay open briefly (`TTY_HUP_WAIT`):
-/// only a live container PID 1 (`!is_exec && !exited`) can reopen `/dev/console`.
-fn keep_hung_tty(run_tty: bool, is_exec: bool, exited: bool) -> bool {
-    run_tty && !is_exec && !exited
+/// Whether a PTY returning `EIO` should stay open briefly (`TTY_HUP_WAIT`)
+/// rather than close: while its process has not been reaped. A live
+/// container PID 1 can reopen `/dev/console`; and an exec that closed its
+/// standard streams on the way out (GNU coreutils' `close_stdout`) is still
+/// running, so closing the master would hang its terminal up and kill it
+/// with SIGHUP (exit code 129). Once reaped it closes at once, so a finished
+/// exec never waits.
+fn keep_hung_tty(run_tty: bool, exited: bool) -> bool {
+    run_tty && !exited
 }
 
 /// Whether polling a process's PTY output should pause for `TTY_HUP_WAIT`.
@@ -2213,13 +2231,12 @@ mod veth_tests {
     }
 
     #[test]
-    fn tty_hup_only_pauses_live_container_init_never_execs_or_exited_procs() {
+    fn tty_hup_pauses_only_unreaped_ttys() {
         let recent = Some(std::time::Instant::now());
         let expired = Some(std::time::Instant::now() - super::TTY_HUP_WAIT - std::time::Duration::from_millis(5));
-        assert!(super::keep_hung_tty(true, false, false), "live container init may reopen /dev/console");
-        assert!(!super::keep_hung_tty(true, true, false), "exec pts cannot be reopened and must close on EIO");
-        assert!(!super::keep_hung_tty(true, false, true), "exited init must close immediately");
-        assert!(!super::keep_hung_tty(false, false, false), "pipes are not ttys");
+        assert!(super::keep_hung_tty(true, false), "a live process keeps its terminal: init may reopen /dev/console, an exec still exiting would die of SIGHUP");
+        assert!(!super::keep_hung_tty(true, true), "a reaped process closes at once");
+        assert!(!super::keep_hung_tty(false, false), "pipes are not ttys");
 
         assert!(super::polling_paused(false, recent));
         assert!(!super::polling_paused(true, recent), "exited process never waits TTY_HUP_WAIT");

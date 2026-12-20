@@ -101,4 +101,15 @@ t("memory wraps before the slash, never between a number and its unit", () => {
   if (m !== "812\u00a0MB /\u00a08\u00a0GB") throw new Error(JSON.stringify(m));
   pick("en");
 });
+t("clicking the VM card header collapses and expands the card", () => {
+  pick("en"); setVm("running");
+  const fold = $("vm-fold");
+  if (!fold || fold.getAttribute("aria-expanded") !== "true") throw new Error("expected expanded");
+  if (getComputedStyle($("vm-toggle")).display === "none") throw new Error("expected body visible");
+  fold.click();
+  if (!card.classList.contains("folded") || fold.getAttribute("aria-expanded") !== "false") throw new Error("expected folded");
+  if (getComputedStyle($("vm-toggle")).display !== "none") throw new Error("expected body hidden when folded");
+  fold.click();
+  if (card.classList.contains("folded") || fold.getAttribute("aria-expanded") !== "true") throw new Error("expected expanded again");
+});
 report(R);

@@ -52,10 +52,3 @@ What stops Coolify today, found by testing it on Kiri
 - `--pid host`, and `docker builder prune` while the builder is idle.
 - Traefik, Coolify's proxy, can't find a container's port from the image's
   `EXPOSE` ([#492](https://github.com/libracoder/kiri/issues/492)).
-
-## Also coming
-
-**A built-in builder.** Kiri will serve Docker's own build endpoints, so
-buildx uses its docker driver against Kiri as it does against Docker Desktop.
-This brings `host-gateway` support to BuildKit builds, and images load
-straight into Kiri ([#49](https://github.com/libracoder/kiri/issues/49)).

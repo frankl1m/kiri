@@ -143,24 +143,89 @@ fn would_block(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::EAGAIN) | Some(libc::EINPROGRESS))
 }
 
+/// True when `fd`'s peer has closed its read side (full `close()` or
+/// `SHUT_RDWR`, not merely `SHUT_WR`): on Linux `AF_UNIX` and `AF_VSOCK`,
+/// `POLLHUP` fires only on full shutdown and a zero-byte `send` returns
+/// `EPIPE` / `ECONNRESET` (#1412).
+fn peer_closed(fd: RawFd) -> bool {
+    let mut pfd = libc::pollfd { fd, events: 0, revents: 0 };
+    // SAFETY: zero-timeout poll on a descriptor owned by the relay.
+    if unsafe { libc::poll(&mut pfd, 1, 0) } > 0 && pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+        return true;
+    }
+    // SAFETY: zero-length send with MSG_NOSIGNAL on a non-blocking socket we own.
+    let n = unsafe { libc::send(fd, std::ptr::null(), 0, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) };
+    if n >= 0 {
+        return false;
+    }
+    matches!(
+        io::Error::last_os_error().raw_os_error(),
+        Some(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN)
+    )
+}
+
+/// Poll timeout cap (ms) when at least one relay is half-closed so a delayed
+/// full close from the already-EOF peer is detected without polling a
+/// zero-event descriptor (#1412).
+pub const HALF_CLOSED_POLL_MS: libc::c_int = 250;
+
 impl Relay {
+    /// True while exactly one direction of a TCP/vsock relay has reached EOF
+    /// and flushed, so the other peer's delayed full close needs bounded
+    /// re-checking without registering a zero-event pollfd (#1412).
+    pub fn is_half_closed(&self) -> bool {
+        !self.dead && !self.udp && self.target.is_some() && (self.up.shut != self.down.shut)
+    }
+
+    /// Re-checks whether the already-EOF side of a half-closed relay has now
+    /// closed its read half completely (e.g. delayed full close while the
+    /// opposite side is silent) and retires the relay if so (#1412).
+    pub fn poll_peer_close(&mut self) {
+        if !self.is_half_closed() {
+            return;
+        }
+        if self.up.shut && peer_closed(self.host.as_raw_fd()) {
+            self.dead = true;
+        } else if self.down.shut
+            && self.target.as_ref().is_some_and(|t| peer_closed(t.as_raw_fd()))
+        {
+            self.dead = true;
+        }
+    }
+
     /// (fd, events) pairs to poll for this relay.
     pub fn interest(&self, out: &mut Vec<libc::pollfd>) {
-        let host_ev = if self.target.is_none() || (!self.up.eof && self.up.buf.len() < BUF) { libc::POLLIN } else { 0 }
-            | if self.down.buf.is_empty() { 0 } else { libc::POLLOUT };
-        out.push(libc::pollfd { fd: self.host.as_raw_fd(), events: host_ev, revents: 0 });
+        // Suppress host POLLIN while a non-blocking TCP connect is still in
+        // flight: `try_step` returns early on `ENOTCONN` without draining
+        // queued host bytes, so polling host POLLIN then would busy-spin (#1412).
+        let host_ev = if self.target.is_none() || (self.connected && !self.up.eof && self.up.buf.len() < BUF) {
+            libc::POLLIN
+        } else {
+            0
+        } | if self.down.buf.is_empty() { 0 } else { libc::POLLOUT };
+        // Never register a descriptor with `events == 0`: Linux `poll()` always
+        // reports `POLLHUP` regardless of `events`, which busy-spins the loop
+        // at 100% CPU on half-closed streams (#1412).
+        if host_ev != 0 {
+            out.push(libc::pollfd { fd: self.host.as_raw_fd(), events: host_ev, revents: 0 });
+        }
         if let (Some(t), true) = (&self.target, self.udp) {
-            out.push(libc::pollfd { fd: t.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            if self.down.buf.len() + 2 + MAX_DATAGRAM <= BUF * 2 {
+                out.push(libc::pollfd { fd: t.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            }
             return;
         }
         if let Some(t) = &self.target {
+            let down_cap = if self.framed { BUF.saturating_sub(4) } else { BUF };
             let ev = if !self.connected {
                 libc::POLLOUT
             } else {
-                (if !self.down.eof && self.down.buf.len() < BUF { libc::POLLIN } else { 0 })
+                (if !self.down.eof && self.down.buf.len() < down_cap { libc::POLLIN } else { 0 })
                     | if self.up.buf.is_empty() { 0 } else { libc::POLLOUT }
             };
-            out.push(libc::pollfd { fd: t.as_raw_fd(), events: ev, revents: 0 });
+            if ev != 0 {
+                out.push(libc::pollfd { fd: t.as_raw_fd(), events: ev, revents: 0 });
+            }
         }
     }
 
@@ -238,6 +303,14 @@ impl Relay {
         let host = self.host.as_raw_fd();
         pump(host, target, &mut self.up, false)?;
         pump(target, host, &mut self.down, self.framed)?;
+        // When either peer has fully closed its socket (e.g. macOS host closing
+        // `VZVirtioSocketConnection` after target EOF, or a container resetting
+        // its connection) and all bytes from that side have drained, nothing
+        // sent back can ever be delivered: retire the relay cleanly instead of
+        // holding both descriptors open (#1412).
+        if (self.up.shut && peer_closed(host)) || (self.down.shut && peer_closed(target)) {
+            self.dead = true;
+        }
         Ok(())
     }
 }
@@ -245,7 +318,8 @@ impl Relay {
 /// Moves bytes from `from` to `to` through `pipe`, passing EOF on as a
 /// half-close once everything read has been written.
 fn pump(from: RawFd, to: RawFd, pipe: &mut Pipe, framed: bool) -> io::Result<()> {
-    if !pipe.eof && pipe.buf.len() < BUF {
+    let cap = if framed { BUF.saturating_sub(4) } else { BUF };
+    if !pipe.eof && pipe.buf.len() < cap {
         let read = if framed { read_frame_into(from, &mut pipe.buf, BUF) } else { read_into(from, &mut pipe.buf, BUF) };
         match read {
             Ok(0) => pipe.eof = true,
@@ -835,13 +909,15 @@ pub fn take_vm_relays_crash() -> bool {
 pub fn start_vm_relays(host_addr: [u8; 4], host_port: u16, egress_port: u16) -> io::Result<VmRelays> {
     let host_listener = listen_host_bound(host_port)?;
     let egress_listener = listen_host_bound(egress_port)?;
-    let worker = start_vm_relays_with(
+    let worker = start_vm_relays_inner(
         host_listener,
         egress_listener,
         host_addr,
         host_port,
+        true,
         || dial_host(HOST_VSOCK_PORT),
         || dial_host(EGRESS_VSOCK_PORT),
+        || super::transport::dial_nonblock(super::icmp_relay::EGRESS_ICMP_PORT),
     )?;
     VM_RELAYS_PID.store(worker.pid, std::sync::atomic::Ordering::Release);
     Ok(worker)
@@ -852,8 +928,31 @@ pub fn start_vm_relays_with(
     egress_listener: OwnedFd,
     host_addr: [u8; 4],
     host_port: u16,
+    dial_host_bound: impl FnMut() -> io::Result<OwnedFd>,
+    dial_egress: impl FnMut() -> io::Result<OwnedFd>,
+) -> io::Result<VmRelays> {
+    start_vm_relays_inner(
+        host_listener,
+        egress_listener,
+        host_addr,
+        host_port,
+        false,
+        dial_host_bound,
+        dial_egress,
+        || Err(io::Error::new(io::ErrorKind::Unsupported, "icmp relay disabled in test")),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_vm_relays_inner(
+    host_listener: OwnedFd,
+    egress_listener: OwnedFd,
+    host_addr: [u8; 4],
+    host_port: u16,
+    enable_icmp: bool,
     mut dial_host_bound: impl FnMut() -> io::Result<OwnedFd>,
     mut dial_egress: impl FnMut() -> io::Result<OwnedFd>,
+    mut dial_icmp: impl FnMut() -> io::Result<(OwnedFd, bool)>,
 ) -> io::Result<VmRelays> {
     let (alive_r, alive_w) = sys::pipe()?;
     let (ready_r, ready_w) = sys::pipe()?;
@@ -887,7 +986,24 @@ pub fn start_vm_relays_with(
                 libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
                 libc::prctl(libc::PR_SET_NAME, c"kiri-relay".as_ptr());
             }
-            vm_relays_loop(&host_listener, &egress_listener, &alive_r, host_addr, host_port, &mut dial_host_bound, &mut dial_egress);
+            let mut icmp = if enable_icmp {
+                super::icmp_relay::IcmpRelay::open(host_addr)
+                    .inspect_err(|e| eprintln!("kiri-relay: ICMP egress relay unavailable: {e}"))
+                    .ok()
+            } else {
+                None
+            };
+            vm_relays_loop(
+                &host_listener,
+                &egress_listener,
+                &alive_r,
+                host_addr,
+                host_port,
+                &mut icmp,
+                &mut dial_host_bound,
+                &mut dial_egress,
+                &mut dial_icmp,
+            );
             // SAFETY: exiting child without running parent destructors.
             unsafe { libc::_exit(0) }
         }
@@ -937,14 +1053,17 @@ fn close_worker_fds(ranges: &[(libc::c_uint, libc::c_uint)]) -> bool {
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn vm_relays_loop(
     host_listener: &OwnedFd,
     egress_listener: &OwnedFd,
     alive: &OwnedFd,
     host_addr: [u8; 4],
     host_port: u16,
+    icmp: &mut Option<super::icmp_relay::IcmpRelay>,
     dial_host_bound: &mut impl FnMut() -> io::Result<OwnedFd>,
     dial_egress: &mut impl FnMut() -> io::Result<OwnedFd>,
+    dial_icmp: &mut impl FnMut() -> io::Result<(OwnedFd, bool)>,
 ) {
     let mut relays: Vec<Relay> = Vec::new();
     let mut fds: Vec<libc::pollfd> = Vec::with_capacity(16);
@@ -953,11 +1072,17 @@ fn vm_relays_loop(
         fds.push(libc::pollfd { fd: alive.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: host_listener.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: egress_listener.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        let icmp_start = fds.len();
+        if let Some(ir) = icmp.as_ref() {
+            ir.interest(&mut fds);
+        }
+        let relays_start = fds.len();
         for r in &relays {
             r.interest(&mut fds);
         }
+        let timeout = if relays.iter().any(Relay::is_half_closed) { HALF_CLOSED_POLL_MS } else { -1 };
         // SAFETY: `fds` is a valid pollfd slice.
-        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if n < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
@@ -981,13 +1106,23 @@ fn vm_relays_loop(
                 }
             }
         }
-        for pfd in &fds[3..] {
+        if let Some(ir) = icmp.as_mut() {
+            for pfd in &fds[icmp_start..relays_start] {
+                if pfd.revents != 0 {
+                    ir.step(pfd.fd, pfd.revents, &mut *dial_icmp);
+                }
+            }
+        }
+        for pfd in &fds[relays_start..] {
             if pfd.revents == 0 {
                 continue;
             }
             if let Some(r) = relays.iter_mut().find(|r| r.owns(pfd.fd)) {
                 r.step();
             }
+        }
+        for r in &mut relays {
+            r.poll_peer_close();
         }
         relays.retain(|r| !r.dead);
     }
@@ -1412,6 +1547,11 @@ mod tests {
                 hstream.read_exact(&mut ping).unwrap();
                 assert_eq!(&ping, b"nfs4");
                 hstream.write_all(b"ok24").unwrap();
+                hstream.shutdown(std::net::Shutdown::Write).unwrap();
+                // Wait briefly before full close so vm_relays_loop enters the
+                // half-closed state with host omitted from interest(), then verify
+                // the bounded poll timeout detects the delayed full close (#1412).
+                std::thread::sleep(std::time::Duration::from_millis(50));
                 drop(hstream);
                 unsafe { libc::_exit(0) };
             }
@@ -1455,7 +1595,24 @@ mod tests {
             assert_eq!(&reply[..8], &[0x80, 0x00, 0x00, 0x14, 0x28, 0xb0, 0xf2, 0x05]);
             drop(nfs);
 
-            // Also verify `host.docker.internal:2049` (`output` -> `:1026`) works while parent blocks.
+            // Also verify `host.docker.internal:2049` (`output` -> `:1026`) works while parent blocks,
+            // AND that a delayed full close from the host after `SHUT_WR` retires the relay inside
+            // the live `vm_relays_loop` poll loop via the 250 ms timer while the client stays
+            // completely silent (#1412).
+            let count_fds = |pid: i32| -> usize {
+                std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap().count()
+            };
+            // Wait briefly for the previous `nfs` relay to close so `baseline_fds` reflects idle worker.
+            let mut baseline_fds = count_fds(worker_pid);
+            for _ in 0..20 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let cur = count_fds(worker_pid);
+                if cur < baseline_fds {
+                    baseline_fds = cur;
+                } else {
+                    break;
+                }
+            }
             let mut host_nfs = std::net::TcpStream::connect_timeout(
                 &std::net::SocketAddr::from((net::HOST_ADDR, 2049)),
                 std::time::Duration::from_secs(2),
@@ -1466,6 +1623,24 @@ mod tests {
             let mut hreply = [0u8; 4];
             host_nfs.read_exact(&mut hreply).unwrap();
             assert_eq!(&hreply, b"ok24");
+            let mut eof_b = [0u8; 1];
+            assert_eq!(host_nfs.read(&mut eof_b).unwrap(), 0, "delayed full host close must deliver EOF");
+            // Keep `host_nfs` completely silent (no writes!): only the 250 ms
+            // `HALF_CLOSED_POLL_MS` timer can wake `vm_relays_loop` to detect the
+            // delayed full host close and retire both relay descriptors.
+            let mut retired = false;
+            for _ in 0..40 {
+                if count_fds(worker_pid) <= baseline_fds {
+                    retired = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert!(
+                retired,
+                "vm_relays_loop must retire half-closed relay silently via timer (baseline={baseline_fds}, now={})",
+                count_fds(worker_pid)
+            );
             drop(host_nfs);
 
             drop(worker);
@@ -1480,6 +1655,400 @@ mod tests {
         let mut status: libc::c_int = 0;
         assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
         let _ = std::fs::remove_dir_all(&sock_dir);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "child failed with status {status}");
+    }
+
+    #[test]
+    fn relay_retires_on_host_full_close_and_never_polls_zero_events() {
+        use std::io::{Read, Write};
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+
+        // 1. Half-close from host (`SHUT_WR` only): relay forwards EOF to target,
+        //    stays alive while target can still send, and omits any zero-event
+        //    pollfd so the poll loop cannot busy-spin on POLLHUP (#1412).
+        {
+            let (mut host_peer, host_fd) = UnixStream::pair().unwrap();
+            let (mut target_peer, target_fd) = UnixStream::pair().unwrap();
+            host_fd.set_nonblocking(true).unwrap();
+            target_fd.set_nonblocking(true).unwrap();
+
+            let mut relay = super::Relay {
+                host: OwnedFd::from(host_fd),
+                target: Some(OwnedFd::from(target_fd)),
+                connected: true,
+                header: Vec::new(),
+                up: super::Pipe::new(),
+                down: super::Pipe::new(),
+                dead: false,
+                udp: false,
+                framed: false,
+            };
+
+            host_peer.write_all(b"banner").unwrap();
+            host_peer.shutdown(Shutdown::Write).unwrap();
+            for _ in 0..4 {
+                relay.step();
+            }
+            assert!(relay.up.shut, "target write half must be shut down after host EOF");
+            assert!(!relay.dead, "write-only host half-close must keep relay alive for client upload");
+
+            let mut interest = Vec::new();
+            relay.interest(&mut interest);
+            assert!(
+                interest.iter().all(|p| p.events != 0),
+                "interest must never push zero-event pollfds: {interest:?}"
+            );
+
+            // Client still reads the banner + EOF and can still send upstream bytes.
+            let mut got = String::new();
+            target_peer.read_to_string(&mut got).unwrap();
+            assert_eq!(got, "banner");
+            target_peer.write_all(b"upload").unwrap();
+            relay.step();
+            let mut up = [0u8; 6];
+            host_peer.read_exact(&mut up).unwrap();
+            assert_eq!(&up, b"upload");
+        }
+
+        // 2. Full close from host (`drop(host_peer)`): once buffered bytes drain
+        //    and target sees EOF, relay retires (`dead = true`) immediately even
+        //    if the container still holds its write side open (#1412).
+        {
+            let (mut host_peer, host_fd) = UnixStream::pair().unwrap();
+            let (mut target_peer, target_fd) = UnixStream::pair().unwrap();
+            host_fd.set_nonblocking(true).unwrap();
+            target_fd.set_nonblocking(true).unwrap();
+
+            let mut relay = super::Relay {
+                host: OwnedFd::from(host_fd),
+                target: Some(OwnedFd::from(target_fd)),
+                connected: true,
+                header: Vec::new(),
+                up: super::Pipe::new(),
+                down: super::Pipe::new(),
+                dead: false,
+                udp: false,
+                framed: false,
+            };
+
+            host_peer.write_all(b"done").unwrap();
+            drop(host_peer);
+            for _ in 0..4 {
+                relay.step();
+                if relay.dead {
+                    break;
+                }
+            }
+            assert!(relay.dead, "full host close must retire relay once response drains");
+            drop(relay);
+            let mut got = String::new();
+            target_peer.read_to_string(&mut got).unwrap();
+            assert_eq!(got, "done");
+        }
+
+        // 3. Delayed full close after half-close (`poll_peer_close` + `is_half_closed`):
+        //    after `SHUT_WR`, host disappears from `interest()`; when host later
+        //    closes completely while target is silent, `poll_peer_close()` retires
+        //    the relay cleanly (#1412).
+        {
+            let (mut host_peer, host_fd) = UnixStream::pair().unwrap();
+            let (_target_peer, target_fd) = UnixStream::pair().unwrap();
+            host_fd.set_nonblocking(true).unwrap();
+            target_fd.set_nonblocking(true).unwrap();
+
+            let mut relay = super::Relay {
+                host: OwnedFd::from(host_fd),
+                target: Some(OwnedFd::from(target_fd)),
+                connected: true,
+                header: Vec::new(),
+                up: super::Pipe::new(),
+                down: super::Pipe::new(),
+                dead: false,
+                udp: false,
+                framed: false,
+            };
+
+            host_peer.write_all(b"hi").unwrap();
+            host_peer.shutdown(Shutdown::Write).unwrap();
+            for _ in 0..4 {
+                relay.step();
+            }
+            assert!(relay.is_half_closed());
+            relay.poll_peer_close();
+            assert!(!relay.dead, "must stay alive while host only half-closed");
+
+            // Now host closes completely while target stays quiet.
+            drop(host_peer);
+            relay.poll_peer_close();
+            assert!(relay.dead, "delayed full host close must retire half-closed relay");
+        }
+
+        // 4. Framed TCP and UDP backpressure: `interest()` must not request POLLIN
+        //    on `target` when `down.buf` lacks room for a frame/datagram (#1412).
+        {
+            let (_h, host_fd) = UnixStream::pair().unwrap();
+            let (_t, target_fd) = UnixStream::pair().unwrap();
+            let mut framed_relay = super::Relay {
+                host: OwnedFd::from(host_fd),
+                target: Some(OwnedFd::from(target_fd)),
+                connected: true,
+                header: Vec::new(),
+                up: super::Pipe::new(),
+                down: super::Pipe::new(),
+                dead: false,
+                udp: false,
+                framed: true,
+            };
+            framed_relay.down.buf.resize(super::BUF - 4, b'x');
+            let mut fds = Vec::new();
+            framed_relay.interest(&mut fds);
+            let target_raw = framed_relay.target.as_ref().unwrap().as_raw_fd();
+            assert!(
+                !fds.iter().any(|p| p.fd == target_raw && p.events & libc::POLLIN != 0),
+                "framed relay with <= 4 bytes left must not poll target POLLIN"
+            );
+
+            let (_h2, host_fd2) = UnixStream::pair().unwrap();
+            let (_t2, target_fd2) = UnixStream::pair().unwrap();
+            let mut udp_relay = super::Relay {
+                host: OwnedFd::from(host_fd2),
+                target: Some(OwnedFd::from(target_fd2)),
+                connected: true,
+                header: Vec::new(),
+                up: super::Pipe::new(),
+                down: super::Pipe::new(),
+                dead: false,
+                udp: true,
+                framed: false,
+            };
+            udp_relay.down.buf.resize(super::BUF * 2 - super::MAX_DATAGRAM, b'y');
+            let mut ufds = Vec::new();
+            udp_relay.interest(&mut ufds);
+            let utarget_raw = udp_relay.target.as_ref().unwrap().as_raw_fd();
+            assert!(
+                !ufds.iter().any(|p| p.fd == utarget_raw && p.events & libc::POLLIN != 0),
+                "UDP relay without room for MAX_DATAGRAM must not poll target POLLIN"
+            );
+        }
+
+        // 5. Pending TCP connect (`target.is_some() && !connected`): must not poll
+        //    host POLLIN while `connect()` is in flight, or queued client bytes
+        //    would busy-spin `try_step` on `ENOTCONN` (#1412).
+        {
+            let (_h, host_fd) = UnixStream::pair().unwrap();
+            let (_t, target_fd) = UnixStream::pair().unwrap();
+            let pending = super::Relay {
+                host: OwnedFd::from(host_fd),
+                target: Some(OwnedFd::from(target_fd)),
+                connected: false,
+                header: Vec::new(),
+                up: super::Pipe::new(),
+                down: super::Pipe::new(),
+                dead: false,
+                udp: false,
+                framed: false,
+            };
+            let mut pfds = Vec::new();
+            pending.interest(&mut pfds);
+            let host_raw = pending.host.as_raw_fd();
+            let target_raw = pending.target.as_ref().unwrap().as_raw_fd();
+            assert!(
+                !pfds.iter().any(|p| p.fd == host_raw && p.events & libc::POLLIN != 0),
+                "pending TCP connect must not poll host POLLIN: {pfds:?}"
+            );
+            assert!(
+                pfds.iter().any(|p| p.fd == target_raw && p.events == libc::POLLOUT),
+                "pending TCP connect must poll target POLLOUT: {pfds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vm_bridge_gateway_published_port_reaches_container_from_peer_and_self_and_blocks_internal_and_loopback() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use super::super::{net, netlink, sys};
+
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+
+        struct Holder {
+            pid: libc::pid_t,
+            _life: OwnedFd,
+            ns: std::fs::File,
+        }
+        impl Drop for Holder {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::kill(self.pid, libc::SIGKILL);
+                    let mut st = 0;
+                    libc::waitpid(self.pid, &mut st, 0);
+                }
+            }
+        }
+
+        let spawn_netns_holder = || -> Holder {
+            let (ready_r, ready_w) = sys::pipe().unwrap();
+            let (life_r, life_w) = sys::pipe().unwrap();
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0);
+            if pid == 0 {
+                drop((ready_r, life_w));
+                unsafe {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                    if libc::unshare(libc::CLONE_NEWNET) != 0 {
+                        libc::_exit(1);
+                    }
+                    let _ = libc::write(ready_w.as_raw_fd(), b"1".as_ptr().cast(), 1);
+                }
+                drop(ready_w);
+                let mut b = [0u8; 1];
+                unsafe { libc::read(life_r.as_raw_fd(), b.as_mut_ptr().cast(), 1) };
+                unsafe { libc::_exit(0) };
+            }
+            drop((ready_w, life_r));
+            let mut b = [0u8; 1];
+            assert_eq!(unsafe { libc::read(ready_r.as_raw_fd(), b.as_mut_ptr().cast(), 1) }, 1);
+            let ns = std::fs::File::open(format!("/proc/{pid}/ns/net")).expect("open child netns");
+            Holder { pid, _life: life_w, ns }
+        };
+
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            sys::close_now(&sys::close_ranges(&[]));
+            unsafe {
+                if libc::unshare(libc::CLONE_NEWNET) != 0 {
+                    libc::_exit(2);
+                }
+            }
+            let mut nl = netlink::Netlink::open(libc::NETLINK_ROUTE).unwrap();
+            netlink::set_up(&mut nl, 1).unwrap();
+            sys::write_file("/proc/sys/net/ipv4/ip_forward", "1").unwrap();
+            let _ = sys::write_file("/proc/sys/net/bridge/bridge-nf-call-iptables", "0");
+
+            let c1 = spawn_netns_holder();
+            let c2 = spawn_netns_holder();
+            let c3 = spawn_netns_holder();
+            let c4 = spawn_netns_holder();
+            let c5 = spawn_netns_holder();
+
+            let mut bridges = net::Bridges::default();
+            net::attach_container(&mut bridges, "kiri0", "kv_gw1", c1.pid, None, [172, 18, 0, 2], 16, [172, 18, 0, 1], None, None, net::Plug::default()).unwrap();
+            net::attach_container(&mut bridges, "kiri0", "kv_gw2", c2.pid, None, [172, 18, 0, 3], 16, [172, 18, 0, 1], None, None, net::Plug::default()).unwrap();
+            let internal_plug = net::Plug { internal: true, ..net::Plug::default() };
+            net::attach_container(&mut bridges, "kiri1", "kv_gw3", c3.pid, None, [172, 19, 0, 2], 16, [172, 19, 0, 1], None, None, internal_plug).unwrap();
+            // Separate `enable_icc=false` bridge: peers cannot reach each other directly at L2.
+            let no_icc_plug = net::Plug { no_icc: true, ..net::Plug::default() };
+            net::attach_container(&mut bridges, "kiri2", "kv_gw4", c4.pid, None, [172, 20, 0, 2], 16, [172, 20, 0, 1], None, None, no_icc_plug).unwrap();
+            net::attach_container(&mut bridges, "kiri2", "kv_gw5", c5.pid, None, [172, 20, 0, 3], 16, [172, 20, 0, 1], None, None, no_icc_plug).unwrap();
+
+            let dnat = [
+                netlink::Dnat { udp: false, host_ip: [0; 4], host_port: 18080, to_ip: [172, 18, 0, 2], to_port: 8080 },
+                netlink::Dnat { udp: false, host_ip: netlink::LOOPBACK, host_port: 18081, to_ip: [172, 18, 0, 2], to_port: 8080 },
+            ];
+            let internal = [netlink::InternalBridge { name: "kiri1".into(), gw4: Some([172, 19, 0, 1]), gw6: None }];
+            netlink::install_nat_full(
+                0,
+                net::HOST_ADDR,
+                net::HOST_RELAY_PORT,
+                true,
+                &dnat,
+                [0; 4],
+                &["kiri0".into(), "kiri1".into(), "kiri2".into()],
+                &internal,
+                None,
+                net::EGRESS_RELAY_PORT,
+                &[],
+                &[],
+                None,
+                &[],
+                true,
+            )
+            .unwrap();
+
+            // Keep listener alive across ALL positive AND negative checks so a broken
+            // DNAT rule cannot falsely pass by hitting an already-closed listener.
+            let listener = netlink::in_netns(&c1.ns, || TcpListener::bind("0.0.0.0:8080")).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let stop_srv = Arc::clone(&stop);
+            let accepted_srv = Arc::clone(&accepted);
+            let srv = std::thread::spawn(move || {
+                while !stop_srv.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut conn, _)) => {
+                            accepted_srv.fetch_add(1, Ordering::SeqCst);
+                            let _ = conn.set_write_timeout(Some(std::time::Duration::from_secs(1)));
+                            let _ = conn.write_all(b"ok");
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            // 1. Peer container on same bridge reaches published port via bridge gateway (#1352).
+            let mut peer = netlink::in_netns(&c2.ns, || {
+                TcpStream::connect_timeout(&std::net::SocketAddr::from(([172, 18, 0, 1], 18080)), std::time::Duration::from_secs(2))
+            })
+            .unwrap();
+            peer.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+            let mut buf = [0u8; 2];
+            peer.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"ok");
+            drop(peer);
+
+            // 2. Self-hairpin: server container reaches its own published port via bridge gateway.
+            let mut myself = netlink::in_netns(&c1.ns, || {
+                TcpStream::connect_timeout(&std::net::SocketAddr::from(([172, 18, 0, 1], 18080)), std::time::Duration::from_secs(2))
+            })
+            .unwrap();
+            myself.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+            let mut buf2 = [0u8; 2];
+            myself.read_exact(&mut buf2).unwrap();
+            assert_eq!(&buf2, b"ok");
+            drop(myself);
+
+            // 3. Loopback-only published port (`127.0.0.1:18081`) is refused on the bridge gateway
+            //    while the server listener is STILL live.
+            let lb_err = netlink::in_netns(&c2.ns, || {
+                TcpStream::connect_timeout(&std::net::SocketAddr::from(([172, 18, 0, 1], 18081)), std::time::Duration::from_secs(2))
+            })
+            .unwrap_err();
+            assert_eq!(lb_err.kind(), std::io::ErrorKind::ConnectionRefused, "loopback-only port must not answer on gateway: {lb_err}");
+
+            // 4. Container on `--internal` bridge cannot reach published port via its gateway
+            //    while the server listener is STILL live.
+            let int_err = netlink::in_netns(&c3.ns, || {
+                TcpStream::connect_timeout(&std::net::SocketAddr::from(([172, 19, 0, 1], 18080)), std::time::Duration::from_secs(2))
+            })
+            .unwrap_err();
+            assert_eq!(int_err.kind(), std::io::ErrorKind::ConnectionRefused, "--internal bridge must not hit published-port DNAT: {int_err}");
+
+            // 5. `enable_icc=false` bridge still isolates peers even with hairpin enabled on ports.
+            let _icc_srv = netlink::in_netns(&c4.ns, || TcpListener::bind("0.0.0.0:9090")).unwrap();
+            let icc_res = netlink::in_netns(&c5.ns, || {
+                TcpStream::connect_timeout(&std::net::SocketAddr::from(([172, 20, 0, 2], 9090)), std::time::Duration::from_millis(250))
+            });
+            assert!(icc_res.is_err(), "enable_icc=false peers must remain isolated even with hairpin_mode=1");
+
+            stop.store(true, Ordering::Relaxed);
+            srv.join().unwrap();
+            assert_eq!(accepted.load(Ordering::SeqCst), 2, "only the two legitimate gateway connects may reach listener");
+
+            drop((c1, c2, c3, c4, c5));
+            unsafe { libc::_exit(0) };
+        }
+        let mut status: libc::c_int = 0;
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
         assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "child failed with status {status}");
     }
 }

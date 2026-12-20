@@ -31,6 +31,7 @@ const lists = {
 const names = () => [...document.querySelectorAll("tr.row .link")].map((a) => a.textContent);
 
 // The list can come before the plugins, or after: either way the plugin's container goes.
+kiri.on({ type: "prefs", prefs: { pluginsEnabled: true } });
 kiri.on(lists);
 kiri.on({ type: "plugins", plugins: [plugin] });
 show("containers"); await tick();

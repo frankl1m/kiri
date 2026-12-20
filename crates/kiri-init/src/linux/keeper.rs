@@ -3449,8 +3449,93 @@ mod tests {
         (call_id, plain)
     }
 
+    const ISOLATED_CTL_ENV: &str = "KIRI_KEEPER_ISOLATED_CTL_TEST";
+    const ISOLATED_CTL_DONE_PREFIX: &str = "KIRI_KEEPER_ISOLATED_CTL_TEST_OK:";
+
+    struct IsolatedCtlGuard {
+        test_fn: &'static str,
+    }
+
+    impl Drop for IsolatedCtlGuard {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                println!("\n{ISOLATED_CTL_DONE_PREFIX}{}", self.test_fn);
+            }
+        }
+    }
+
+    /// Re-execs a `serve_ctl_loop_with` unit test alone in its own child test
+    /// process with `SIGCHLD` reset to `SIG_DFL` and blocked before `exec`.
+    ///
+    /// Isolates process-wide `SIGCHLD` `signalfd` and `waitpid(-1)` reaping
+    /// from sibling tests, and ensures every thread in the child binary
+    /// (including libtest harness and test client threads) inherits `SIGCHLD`
+    /// blocked so child exits always wake `serve_ctl_loop_with`'s `signalfd`.
+    fn enter_isolated_ctl_test(test_fn: &'static str) -> Option<IsolatedCtlGuard> {
+        if std::env::var_os(ISOLATED_CTL_ENV).as_deref() == Some(std::ffi::OsStr::new(test_fn)) {
+            // Confirm the pre_exec SIGCHLD mask survived exec and libtest startup.
+            // SAFETY: querying the calling thread's signal mask into a local sigset_t.
+            unsafe {
+                let mut cur: libc::sigset_t = std::mem::zeroed();
+                assert_eq!(libc::sigprocmask(libc::SIG_BLOCK, std::ptr::null(), &mut cur), 0);
+                assert_eq!(
+                    libc::sigismember(&cur, libc::SIGCHLD),
+                    1,
+                    "SIGCHLD must be blocked on all threads in isolated ctl test {test_fn}",
+                );
+            }
+            return Some(IsolatedCtlGuard { test_fn });
+        }
+
+        let module = module_path!();
+        let rel = module.split_once("::").map_or(module, |(_, rest)| rest);
+        let exact = format!("{rel}::{test_fn}");
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", &exact, "--nocapture", "--test-threads=1"])
+            .env(ISOLATED_CTL_ENV, test_fn);
+        // SAFETY: runs between fork and exec; calls only async-signal-safe
+        // sigemptyset, sigaddset, sigaction, and sigprocmask.
+        unsafe {
+            cmd.pre_exec(|| {
+                let mut dfl: libc::sigaction = std::mem::zeroed();
+                dfl.sa_sigaction = libc::SIG_DFL;
+                libc::sigemptyset(&mut dfl.sa_mask);
+                if libc::sigaction(libc::SIGCHLD, &dfl, std::ptr::null_mut()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGCHLD);
+                if libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let out = cmd.output().expect("spawn isolated keeper ctl test");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "isolated keeper test {exact} failed ({}):\n{stdout}{stderr}",
+            out.status,
+        );
+        let done_marker = format!("{ISOLATED_CTL_DONE_PREFIX}{test_fn}");
+        assert!(
+            stdout.contains("running 1 test")
+                && stdout.contains("1 passed; 0 failed")
+                && stdout.lines().any(|line| line == done_marker),
+            "isolated keeper test {exact} did not run to completion (zero tests selected?):\n{stdout}{stderr}",
+        );
+        None
+    }
+
     #[test]
     fn ctl_loop_slots_readers_attach_refusals_and_nonblocking_controller() {
+        let Some(_iso) = enter_isolated_ctl_test("ctl_loop_slots_readers_attach_refusals_and_nonblocking_controller") else {
+            return;
+        };
         // Keep root short so `<root>/<64-hex>/ctl.sock` stays under Linux SUN_LEN (108 bytes).
         let root = PathBuf::from(format!("/tmp/kk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -3584,6 +3669,9 @@ mod tests {
 
     #[test]
     fn node_wide_messages_are_refused_by_keeper_and_pidfd_avoids_pid_reuse() {
+        let Some(_iso) = enter_isolated_ctl_test("node_wide_messages_are_refused_by_keeper_and_pidfd_avoids_pid_reuse") else {
+            return;
+        };
         // 1. Verify controller message allowlist refuses node-wide operations.
         assert!(is_keeper_controller_msg(&Msg::Attach));
         assert!(is_keeper_controller_msg(&Msg::InventoryQuery));
@@ -3673,6 +3761,9 @@ mod tests {
 
     #[test]
     fn pod_roots_isolation_pod_id_check_procs_index_and_agent_data_guard() {
+        let Some(_iso) = enter_isolated_ctl_test("pod_roots_isolation_pod_id_check_procs_index_and_agent_data_guard") else {
+            return;
+        };
         // Requires root (mount overlay, cgroup2, bind mount). Skip gracefully if unprivileged.
         if effective_uid() != 0 {
             return;
@@ -3867,6 +3958,9 @@ mod tests {
 
     #[test]
     fn keeper_netns_pin_holder_join_and_unpin_on_stop() {
+        let Some(_iso) = enter_isolated_ctl_test("keeper_netns_pin_holder_join_and_unpin_on_stop") else {
+            return;
+        };
         if effective_uid() != 0 {
             return;
         }
@@ -4003,6 +4097,11 @@ mod tests {
 
     #[test]
     fn detached_mode_kills_execs_keeps_containers_flushes_exits_on_resume_and_refuses_unknown_flags() {
+        let Some(_iso) = enter_isolated_ctl_test(
+            "detached_mode_kills_execs_keeps_containers_flushes_exits_on_resume_and_refuses_unknown_flags",
+        ) else {
+            return;
+        };
         if unsafe { libc::geteuid() } != 0 {
             return;
         }

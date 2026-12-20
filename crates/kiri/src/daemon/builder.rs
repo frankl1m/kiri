@@ -180,13 +180,14 @@ fn native_of(settings: &Value) -> bool {
     settings["native"].as_bool().unwrap_or(true)
 }
 
-/// buildkitd.toml, written at each start: the garbage collector's limits.
+/// buildkitd.toml, written at each start: the garbage collector's limits and
+/// isolated bridge networking for OCI `RUN` steps (#1479).
 /// BuildKit 0.17+ `[worker.oci]` keys: `gc = true`, `reservedSpace`,
-/// `maxUsedSpace`, and `minFreeSpace`.
+/// `maxUsedSpace`, `minFreeSpace`, and `networkMode = "bridge"`.
 /// `registries` is the mirror's part (mirror.rs): Kiri's own images for `FROM`.
 fn config_toml(limit: u64, registries: &str) -> String {
     format!(
-        "# Written by Kiri each time its builder starts (Settings: the build cache's size).\n[worker.oci]\n  gc = true\n  reservedSpace = {}\n  maxUsedSpace = {limit}\n  minFreeSpace = \"10%\"\n{registries}",
+        "# Written by Kiri each time its builder starts (Settings: the build cache's size).\n[worker.oci]\n  gc = true\n  networkMode = \"bridge\"\n  reservedSpace = {}\n  maxUsedSpace = {limit}\n  minFreeSpace = \"10%\"\n{registries}",
         limit / 4
     )
 }
@@ -317,6 +318,7 @@ fn ensure_image(engine: &Engine, say: &mut dyn FnMut(&str)) -> Result<kiri_image
     if pulled.name != name {
         let _ = engine.store.remove_image(&pulled.name);
     }
+    crate::diag::info!("builder image pulled", image = IMAGE);
     engine.emit_image("pull", &pulled.config_digest, &name);
     engine
         .image(IMAGE)?
@@ -1839,7 +1841,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = kiri_image::Store::open(&dir).unwrap();
         let cfg = json!({
-            "created": "2026-11-16T00:00:00Z", "architecture": "arm64", "os": "linux",
+            "created": "2026-11-16T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux",
             "config": {"Cmd": ["buildkitd"]},
             "rootfs": {"type": "layers", "diff_ids": []},
         });
@@ -2028,7 +2030,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kiri-builder-before-exec-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = kiri_image::Store::open(&dir).unwrap();
-        let cfg = json!({"created": "2026-11-16T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["sh"]}});
+        let cfg = json!({"created": "2026-11-16T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {"Cmd": ["sh"]}});
         let mut w = store.ingest().unwrap();
         w.write_all(&serde_json::to_vec(&cfg).unwrap()).unwrap();
         let (digest, _) = w.finish().unwrap();
@@ -2417,6 +2419,7 @@ mod tests {
         let toml = config_toml(8 * GB, "");
         assert!(toml.contains("[worker.oci]"), "{toml}");
         assert!(toml.contains("gc = true"), "{toml}");
+        assert!(toml.contains("networkMode = \"bridge\""), "{toml}");
         assert!(toml.contains(&format!("reservedSpace = {}", 2 * GB)), "{toml}");
         assert!(toml.contains(&format!("maxUsedSpace = {}", 8 * GB)), "{toml}");
         assert!(toml.contains("minFreeSpace = \"10%\""), "{toml}");
@@ -2426,13 +2429,22 @@ mod tests {
     }
 
     #[test]
+    fn buildkit_config_sets_oci_worker_bridge_network_mode() {
+        let toml = config_toml(8 * GB, "[registry.\"docker.io\"]\n  http = true\n");
+        let oci_section = toml.split("[registry.").next().unwrap_or("");
+        assert!(oci_section.contains("[worker.oci]"), "{toml}");
+        assert!(oci_section.contains("networkMode = \"bridge\""), "{toml}");
+        assert!(!oci_section.contains("networkMode = \"host\""), "{toml}");
+    }
+
+    #[test]
     fn paused_builder_is_not_unpaused_by_cache_poll_and_orphaned_volume_prunes_safely() {
         let dir = std::env::temp_dir().join(format!("kiri-builder-gc-prune-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let engine = super::super::engine::boot_without_vm(&dir);
         let cfg = json!({
-            "created": "2026-11-16T00:00:00Z", "architecture": "arm64", "os": "linux",
+            "created": "2026-11-16T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux",
             "config": {"Cmd": ["buildkitd"]},
             "rootfs": {"type": "layers", "diff_ids": []},
         });

@@ -47,11 +47,7 @@ pub fn heal_quietly() {
     let plugins = find_windows_cli_plugins(exe.as_deref(), local.as_deref());
     let sys_dirs = windows_system_plugin_dirs();
     let sys_refs: Vec<&Path> = sys_dirs.iter().map(PathBuf::as_path).collect();
-    let desktop = std::env::var_os("ProgramFiles").is_some_and(|p| {
-        Path::new(&p)
-            .join(r"Docker\Docker\Docker Desktop.exe")
-            .is_file()
-    });
+    let desktop = crate::dockerctx::docker_desktop_installed();
     let host = npipe_host(&crate::client::pipe());
     let _ = repair_windows_config(
         &dir,
@@ -102,11 +98,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
     let plugins = find_windows_cli_plugins(exe.as_deref(), local.as_deref());
     let sys_dirs = windows_system_plugin_dirs();
     let sys_refs: Vec<&Path> = sys_dirs.iter().map(PathBuf::as_path).collect();
-    let desktop = std::env::var_os("ProgramFiles").is_some_and(|p| {
-        Path::new(&p)
-            .join(r"Docker\Docker\Docker Desktop.exe")
-            .is_file()
-    });
+    let desktop = crate::dockerctx::docker_desktop_installed();
     #[cfg(windows)]
     let host = npipe_host(&crate::client::pipe());
     #[cfg(not(windows))]

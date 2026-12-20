@@ -1,0 +1,607 @@
+# Header: A chown or chgrp on a macOS bind mount outlives the VM (#1442).
+# Apple's virtiofs server accepts a chown without storing it, so 0009 keeps
+# the owner on the guest inode and 0015 keeps that inode alive in memory only.
+# After a VM restart every chowned file was the caller's again (root saw 0:0),
+# chmod 600 files became readable by other users, and images that fix ownership
+# at start (postgres, paperless-ngx, linuxserver.io) re-chowned their entire
+# bind-mounted tree on every boot.
+#
+# A chown/chgrp now also stores "uid:gid" (or "*:gid" for group-only chgrp,
+# "uid:*" for uid-only) in the Mac file's trusted.kiri.owner extended
+# attribute, and marks the direct parent directory with a "+" suffix ("+",
+# "uid:gid+", "*:gid+", or "uid:*+") in the same attribute. Directories without
+# "+" mark their non-directory children loaded during lookup/READDIRPLUS, so
+# cold walks of un-chowned trees (git repos, node_modules) incur zero per-file
+# GETXATTR round-trips and keep RCU path walks intact. Directories with "+"
+# load each child's trusted.kiri.owner once on first stat, permission check, or
+# setattr (strictly validated; trailing junk is rejected). trusted.* needs
+# CAP_SYS_ADMIN so unprivileged containers cannot forge ownership, setuid/setgid
+# bits are stripped on ownership loaded from xattr so host-written xattrs cannot
+# plant setuid binaries, privileged setxattr/removexattr stays in sync with
+# cached inode state, and listxattr uses a bounce buffer (+19 bytes) in the
+# sized path so size-query-then-read callers (cp -a, tar --xattrs, rsync -X,
+# getfattr -d) never fail with ERANGE while hiding trusted.kiri.owner.
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
+@@ -484,6 +484,9 @@
+ 	err = -EIO;
+ 	if (inode && get_node_id(inode) == FUSE_ROOT_ID)
+ 		goto out_iput;
++
++	if (inode)
++		fuse_chown_inherit_dir(dir, inode);
+ 
+ 	newent = d_splice_alias(inode, entry);
+ 	err = PTR_ERR(newent);
+@@ -761,6 +764,10 @@
+ 		goto out_err;
+ 	}
+ 	kfree(forget);
++	if (flags & O_EXCL)
++		fuse_chown_created(inode);
++	else
++		fuse_chown_inherit_dir(dir, inode);
+ 	d_instantiate(entry, inode);
+ 	entry->d_time = epoch;
+ 	fuse_change_entry_timeout(entry, &outentry);
+@@ -895,6 +902,8 @@
+ 		return ERR_PTR(-ENOMEM);
+ 	}
+ 	kfree(forget);
++	if (args->opcode != FUSE_LINK)
++		fuse_chown_created(inode);
+ 
+ 	d_drop(entry);
+ 	d = d_splice_alias(inode, entry);
+@@ -1145,9 +1154,35 @@
+ 			fuse_update_ctime(d_inode(newent));
+ 
+ 		fuse_dir_changed(olddir);
+-		if (olddir != newdir)
++		if (olddir != newdir) {
+ 			fuse_dir_changed(newdir);
++			if (fm->fc->caller_owner) {
++				struct inode *old_inode = d_inode(oldent);
+ 
++				if (!S_ISDIR(old_inode->i_mode)) {
++					struct fuse_inode *ofi = get_fuse_inode(old_inode);
++
++					fuse_chown_load(old_inode);
++					if (test_bit(FUSE_I_CHOWN_UID, &ofi->state) ||
++					    test_bit(FUSE_I_CHOWN_GID, &ofi->state))
++						fuse_chown_mark_dir(newdir);
++				}
++				if ((flags & RENAME_EXCHANGE) &&
++				    d_really_is_positive(newent)) {
++					struct inode *new_inode = d_inode(newent);
++
++					if (!S_ISDIR(new_inode->i_mode)) {
++						struct fuse_inode *nfi = get_fuse_inode(new_inode);
++
++						fuse_chown_load(new_inode);
++						if (test_bit(FUSE_I_CHOWN_UID, &nfi->state) ||
++						    test_bit(FUSE_I_CHOWN_GID, &nfi->state))
++							fuse_chown_mark_dir(olddir);
++					}
++				}
++			}
++		}
++
+ 		/* newent will end up negative */
+ 		if (!(flags & RENAME_EXCHANGE) && d_really_is_positive(newent))
+ 			fuse_entry_unlinked(newent);
+@@ -1220,8 +1255,17 @@
+ 	args.in_args[1].size = newent->d_name.len + 1;
+ 	args.in_args[1].value = newent->d_name.name;
+ 	err = create_new_nondir(&invalid_mnt_idmap, fm, &args, newdir, newent, inode->i_mode);
+-	if (!err)
++	if (!err) {
+ 		fuse_update_ctime_in_cache(inode);
++		if (fm->fc->caller_owner) {
++			struct fuse_inode *lfi = get_fuse_inode(inode);
++
++			fuse_chown_load(inode);
++			if (test_bit(FUSE_I_CHOWN_UID, &lfi->state) ||
++			    test_bit(FUSE_I_CHOWN_GID, &lfi->state))
++				fuse_chown_mark_dir(newdir);
++		}
++	}
+ 	else if (err == -EINTR)
+ 		fuse_invalidate_attr(inode);
+ 
+@@ -1420,6 +1464,8 @@
+ 	u32 cache_mask = fuse_get_cache_mask(inode);
+ 
+ 
++	fuse_chown_load(inode);
++
+ 	/* FUSE only supports basic stats and possibly btime */
+ 	request_mask &= STATX_BASIC_STATS | STATX_BTIME;
+ retry:
+@@ -1742,6 +1788,11 @@
+ 	}
+ 
+ 	if (fc->default_permissions) {
++		if (!fuse_chown_loaded(inode)) {
++			if (mask & MAY_NOT_BLOCK)
++				return -ECHILD;
++			fuse_chown_load(inode);
++		}
+ 		err = fc->caller_owner ?
+ 			fuse_caller_permission(idmap, inode, mask) :
+ 			generic_permission(idmap, inode, mask);
+@@ -2188,6 +2239,10 @@
+ 	bool fault_blocked = false;
+ 	u64 attr_version;
+ 
++	if (fc->caller_owner &&
++	    (attr->ia_valid & (ATTR_UID | ATTR_GID) || !(attr->ia_valid & ATTR_FORCE)))
++		fuse_chown_load(inode);
++
+ 	if (!fc->default_permissions)
+ 		attr->ia_valid |= ATTR_FORCE;
+ 	else if (fc->caller_owner && !(attr->ia_valid & ATTR_FORCE)) {
+@@ -2390,8 +2445,18 @@
+ out:
+ 	if (fault_blocked)
+ 		filemap_invalidate_unlock(mapping);
+-	if (set_uid || set_gid)
++	if (set_uid || set_gid) {
++		clear_bit(FUSE_I_CHOWN_FROM_XATTR, &fi->state);
++		set_bit(FUSE_I_CHOWN_LOADED, &fi->state);
++		fuse_chown_store(inode);
++		if (!S_ISDIR(inode->i_mode)) {
++			struct dentry *parent = dget_parent(dentry);
++
++			fuse_chown_mark_dir(d_inode(parent));
++			dput(parent);
++		}
+ 		fuse_chown_pin(inode);
++	}
+ 
+ 	return 0;
+ 
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -253,6 +253,14 @@
+ 	FUSE_I_CHOWN_PINNED,
+ 	/* Host replaced or removed this file; DELETE_SELF already raised (#1073) */
+ 	FUSE_I_REPLACED,
++	/* Owner kept on the Mac was looked up (or skipped when dir has none) */
++	FUSE_I_CHOWN_LOADED,
++	/* Host file or directory has a trusted.kiri.owner xattr */
++	FUSE_I_CHOWN_XATTR,
++	/* Directory has at least one direct non-dir child with persisted chown */
++	FUSE_I_DIR_HAS_CHOWN,
++	/* Ownership was loaded from host xattr; strip S_ISUID/S_ISGID (#1442) */
++	FUSE_I_CHOWN_FROM_XATTR,
+ };
+ 
+ struct fuse_conn;
+@@ -1389,6 +1397,35 @@
+ void fuse_chown_pin(struct inode *inode);
+ void fuse_chown_unpin(struct inode *inode);
+ void fuse_chown_unpin_all(struct super_block *sb);
++
++/*
++ * A chown on a caller_owner mount is also kept on the Mac, as this extended
++ * attribute ("uid:gid", "*:gid", "uid:*", or "+" / "<owner>+" on a directory
++ * that has chowned direct children), so it outlives the VM without probing
++ * every file in un-chowned directories. trusted.* needs CAP_SYS_ADMIN, so an
++ * unprivileged container can't name its own owner.
++ */
++#define FUSE_CHOWN_XATTR "trusted.kiri.owner"
++void fuse_chown_store(struct inode *inode);
++void fuse_chown_load(struct inode *inode);
++void fuse_chown_mark_dir(struct inode *dir);
++void fuse_chown_inherit_dir(struct inode *dir, struct inode *inode);
++void fuse_chown_xattr_changed(struct dentry *dentry, struct inode *inode,
++			      bool is_set);
++
++/* A file this VM just made exclusively on the Mac has no owner kept there yet. */
++static inline void fuse_chown_created(struct inode *inode)
++{
++	if (get_fuse_conn(inode)->caller_owner &&
++	    READ_ONCE(get_fuse_inode(inode)->nlookup) == 1)
++		set_bit(FUSE_I_CHOWN_LOADED, &get_fuse_inode(inode)->state);
++}
++
++static inline bool fuse_chown_loaded(struct inode *inode)
++{
++	return !get_fuse_conn(inode)->caller_owner ||
++	       test_bit(FUSE_I_CHOWN_LOADED, &get_fuse_inode(inode)->state);
++}
+ void fuse_notify_replaced(struct inode *inode, struct dentry *entry);
+ 
+ void fuse_flush_writepages(struct inode *inode);
+--- a/fs/fuse/inode.c
++++ b/fs/fuse/inode.c
+@@ -176,6 +176,249 @@
+ 		ihold(inode);
+ }
+ 
++static bool fuse_parse_u32_slice(const char *s, size_t len, u32 *out)
++{
++	u64 acc = 0;
++	size_t i;
++
++	if (!len || len > 10)
++		return false;
++	for (i = 0; i < len; i++) {
++		if (s[i] < '0' || s[i] > '9')
++			return false;
++		acc = acc * 10 + (s[i] - '0');
++		if (acc > U32_MAX)
++			return false;
++	}
++	*out = (u32)acc;
++	return true;
++}
++
++static bool fuse_parse_chown_xattr(const char *val, size_t len, bool is_dir,
++				   bool *has_uid, u32 *uid,
++				   bool *has_gid, u32 *gid,
++				   bool *dir_has_chown)
++{
++	const char *colon;
++	size_t ulen, glen;
++
++	*has_uid = false;
++	*has_gid = false;
++	*dir_has_chown = false;
++	if (!len)
++		return false;
++	if (is_dir && val[len - 1] == '+') {
++		*dir_has_chown = true;
++		len--;
++		if (!len)
++			return true;
++	}
++	colon = memchr(val, ':', len);
++	if (!colon)
++		return false;
++	ulen = colon - val;
++	glen = (val + len) - (colon + 1);
++	if (ulen == 1 && val[0] == '*') {
++		*has_uid = false;
++	} else if (fuse_parse_u32_slice(val, ulen, uid)) {
++		*has_uid = true;
++	} else {
++		return false;
++	}
++	if (glen == 1 && colon[1] == '*') {
++		*has_gid = false;
++	} else if (fuse_parse_u32_slice(colon + 1, glen, gid)) {
++		*has_gid = true;
++	} else {
++		return false;
++	}
++	return *has_uid || *has_gid;
++}
++
++/*
++ * Keeps the recorded owner (and directory child marker) on the Mac. Without
++ * extended attributes there (exFAT, some network volumes) the owner stays in
++ * the VM only, as before.
++ */
++void fuse_chown_store(struct inode *inode)
++{
++	struct fuse_conn *fc = get_fuse_conn(inode);
++	struct fuse_inode *fi = get_fuse_inode(inode);
++	bool is_dir = S_ISDIR(inode->i_mode);
++	bool has_children = is_dir && test_bit(FUSE_I_DIR_HAS_CHOWN, &fi->state);
++	kuid_t kuid;
++	kgid_t kgid;
++	bool has_uid, has_gid;
++	char val[24];
++	int len;
++
++	if (!fc->caller_owner)
++		return;
++	has_uid = fuse_inode_chown_uid(fi, &kuid);
++	has_gid = fuse_inode_chown_gid(fi, &kgid);
++	if (!has_uid && !has_gid && !has_children)
++		return;
++	if (has_uid && has_gid)
++		len = snprintf(val, sizeof(val), has_children ? "%u:%u+" : "%u:%u",
++			       from_kuid(fc->user_ns, kuid),
++			       from_kgid(fc->user_ns, kgid));
++	else if (has_uid)
++		len = snprintf(val, sizeof(val), has_children ? "%u:*+" : "%u:*",
++			       from_kuid(fc->user_ns, kuid));
++	else if (has_gid)
++		len = snprintf(val, sizeof(val), has_children ? "*:%u+" : "*:%u",
++			       from_kgid(fc->user_ns, kgid));
++	else
++		len = snprintf(val, sizeof(val), "+");
++	if (!fuse_setxattr(inode, FUSE_CHOWN_XATTR, val, len, 0, 0))
++		set_bit(FUSE_I_CHOWN_XATTR, &fi->state);
++}
++
++/*
++ * Reads the owner a chown kept on the Mac, once per inode: after a VM
++ * restart, or when the server's node for the file is new, the guest inode
++ * holds no owner of its own. Files in directories without a chowned-children
++ * marker skip this lookup entirely via fuse_chown_inherit_dir().
++ */
++void fuse_chown_load(struct inode *inode)
++{
++	struct fuse_conn *fc = get_fuse_conn(inode);
++	struct fuse_inode *fi = get_fuse_inode(inode);
++	bool is_dir = S_ISDIR(inode->i_mode);
++	bool has_uid = false, has_gid = false, dir_has_chown = false;
++	u32 uid = 0, gid = 0;
++	kuid_t kuid = INVALID_UID;
++	kgid_t kgid = INVALID_GID;
++	char val[24];
++	ssize_t len;
++
++	if (fuse_chown_loaded(inode))
++		return;
++	if (fc->no_getxattr) {
++		set_bit(FUSE_I_CHOWN_LOADED, &fi->state);
++		return;
++	}
++	if (!is_dir && test_bit(FUSE_I_CHOWN_UID, &fi->state) &&
++	    test_bit(FUSE_I_CHOWN_GID, &fi->state)) {
++		set_bit(FUSE_I_CHOWN_LOADED, &fi->state);
++		return;
++	}
++	len = fuse_getxattr(inode, FUSE_CHOWN_XATTR, val, sizeof(val) - 1);
++	/* Try again on the next use. */
++	if (len == -EINTR || len == -ENOMEM)
++		return;
++	if (len == -ERANGE) {
++		set_bit(FUSE_I_CHOWN_XATTR, &fi->state);
++		set_bit(FUSE_I_CHOWN_LOADED, &fi->state);
++		return;
++	}
++	if (len > 0) {
++		set_bit(FUSE_I_CHOWN_XATTR, &fi->state);
++		if (fuse_parse_chown_xattr(val, len, is_dir, &has_uid, &uid,
++					   &has_gid, &gid, &dir_has_chown)) {
++			if (dir_has_chown)
++				set_bit(FUSE_I_DIR_HAS_CHOWN, &fi->state);
++			if (has_uid || has_gid) {
++				bool applied = false;
++
++				if (has_uid)
++					kuid = make_kuid(fc->user_ns, uid);
++				if (has_gid)
++					kgid = make_kgid(fc->user_ns, gid);
++				spin_lock(&fi->lock);
++				if (has_uid && uid_valid(kuid) &&
++				    !test_bit(FUSE_I_CHOWN_UID, &fi->state)) {
++					WRITE_ONCE(fi->chown_uid, kuid);
++					smp_wmb();
++					set_bit(FUSE_I_CHOWN_UID, &fi->state);
++					inode->i_uid = kuid;
++					applied = true;
++				}
++				if (has_gid && gid_valid(kgid) &&
++				    !test_bit(FUSE_I_CHOWN_GID, &fi->state)) {
++					WRITE_ONCE(fi->chown_gid, kgid);
++					smp_wmb();
++					set_bit(FUSE_I_CHOWN_GID, &fi->state);
++					inode->i_gid = kgid;
++					applied = true;
++				}
++				if (applied) {
++					set_bit(FUSE_I_CHOWN_FROM_XATTR, &fi->state);
++					inode->i_mode &= ~(S_ISUID | S_ISGID);
++					fi->orig_i_mode &= ~(S_ISUID | S_ISGID);
++				}
++				spin_unlock(&fi->lock);
++			}
++		}
++	}
++	set_bit(FUSE_I_CHOWN_LOADED, &fi->state);
++}
++
++void fuse_chown_mark_dir(struct inode *dir)
++{
++	struct fuse_conn *fc = get_fuse_conn(dir);
++	struct fuse_inode *fi = get_fuse_inode(dir);
++
++	if (!fc->caller_owner || !S_ISDIR(dir->i_mode) ||
++	    test_bit(FUSE_I_DIR_HAS_CHOWN, &fi->state))
++		return;
++	if (!test_bit(FUSE_I_CHOWN_LOADED, &fi->state))
++		fuse_chown_load(dir);
++	if (!test_and_set_bit(FUSE_I_DIR_HAS_CHOWN, &fi->state))
++		fuse_chown_store(dir);
++}
++
++void fuse_chown_inherit_dir(struct inode *dir, struct inode *inode)
++{
++	struct fuse_conn *fc = get_fuse_conn(dir);
++	struct fuse_inode *dfi = get_fuse_inode(dir);
++	struct fuse_inode *fi = get_fuse_inode(inode);
++
++	if (!fc->caller_owner || S_ISDIR(inode->i_mode) ||
++	    test_bit(FUSE_I_CHOWN_LOADED, &fi->state))
++		return;
++	if (!test_bit(FUSE_I_CHOWN_LOADED, &dfi->state))
++		fuse_chown_load(dir);
++	if (!test_bit(FUSE_I_DIR_HAS_CHOWN, &dfi->state) &&
++	    !test_bit(FUSE_I_CHOWN_UID, &fi->state) &&
++	    !test_bit(FUSE_I_CHOWN_GID, &fi->state))
++		set_bit(FUSE_I_CHOWN_LOADED, &fi->state);
++}
++
++void fuse_chown_xattr_changed(struct dentry *dentry, struct inode *inode,
++			      bool is_set)
++{
++	struct fuse_inode *fi = get_fuse_inode(inode);
++
++	spin_lock(&fi->lock);
++	clear_bit(FUSE_I_CHOWN_UID, &fi->state);
++	clear_bit(FUSE_I_CHOWN_GID, &fi->state);
++	clear_bit(FUSE_I_CHOWN_XATTR, &fi->state);
++	clear_bit(FUSE_I_DIR_HAS_CHOWN, &fi->state);
++	clear_bit(FUSE_I_CHOWN_FROM_XATTR, &fi->state);
++	clear_bit(FUSE_I_CHOWN_LOADED, &fi->state);
++	spin_unlock(&fi->lock);
++
++	if (is_set) {
++		fuse_chown_load(inode);
++		if (test_bit(FUSE_I_CHOWN_UID, &fi->state) ||
++		    test_bit(FUSE_I_CHOWN_GID, &fi->state)) {
++			if (!S_ISDIR(inode->i_mode) && dentry) {
++				struct dentry *parent = dget_parent(dentry);
++
++				fuse_chown_mark_dir(d_inode(parent));
++				dput(parent);
++			}
++			fuse_chown_pin(inode);
++		} else {
++			fuse_chown_unpin(inode);
++		}
++	} else {
++		set_bit(FUSE_I_CHOWN_LOADED, &fi->state);
++		fuse_chown_unpin(inode);
++	}
++}
++
+ /* The caller holds a reference of its own. */
+ void fuse_chown_unpin(struct inode *inode)
+ {
+@@ -357,6 +598,10 @@
+ 	fi->orig_i_mode = inode->i_mode;
+ 	if (!fc->default_permissions || fc->caller_owner)
+ 		inode->i_mode &= ~S_ISVTX;
++	if (fc->caller_owner && test_bit(FUSE_I_CHOWN_FROM_XATTR, &fi->state)) {
++		inode->i_mode &= ~(S_ISUID | S_ISGID);
++		fi->orig_i_mode &= ~(S_ISUID | S_ISGID);
++	}
+ 
+ 	fi->orig_ino = attr->ino;
+ 
+--- a/fs/fuse/readdir.c
++++ b/fs/fuse/readdir.c
+@@ -266,6 +266,7 @@
+ 			return PTR_ERR(dentry);
+ 		}
+ 	}
++	fuse_chown_inherit_dir(dir, inode);
+ 	if (fc->readdirplus_auto)
+ 		set_bit(FUSE_I_INIT_RDPLUS, &get_fuse_inode(inode)->state);
+ 	dentry->d_time = epoch;
+--- a/fs/fuse/xattr.c
++++ b/fs/fuse/xattr.c
+@@ -106,6 +106,25 @@
+ 	return origsize;
+ }
+ 
++/* Kiri's owner attribute is not the container's: tools that copy every
++ * attribute (cp -a, tar --xattrs, rsync -X) would fail to set it elsewhere. */
++static ssize_t fuse_hide_chown_xattr(char *list, size_t size)
++{
++	size_t len = sizeof(FUSE_CHOWN_XATTR);
++	char *p = list;
++
++	while (p < list + size) {
++		size_t this = strnlen(p, list + size - p) + 1;
++
++		if (this == len && !memcmp(p, FUSE_CHOWN_XATTR, len)) {
++			memmove(p, p + len, list + size - p - len);
++			return size - len;
++		}
++		p += this;
++	}
++	return size;
++}
++
+ ssize_t fuse_listxattr(struct dentry *entry, char *list, size_t size)
+ {
+ 	struct inode *inode = d_inode(entry);
+@@ -113,6 +132,8 @@
+ 	FUSE_ARGS(args);
+ 	struct fuse_getxattr_in inarg;
+ 	struct fuse_getxattr_out outarg;
++	char *bounce = NULL;
++	size_t req_size = size;
+ 	ssize_t ret;
+ 
+ 	if (fuse_is_bad(inode))
+@@ -124,8 +145,16 @@
+ 	if (fm->fc->no_listxattr)
+ 		return -EOPNOTSUPP;
+ 
++	if (size && fm->fc->caller_owner) {
++		req_size = min_t(size_t, size + sizeof(FUSE_CHOWN_XATTR),
++				 XATTR_LIST_MAX);
++		bounce = kvmalloc(req_size, GFP_KERNEL);
++		if (!bounce)
++			return -ENOMEM;
++	}
++
+ 	memset(&inarg, 0, sizeof(inarg));
+-	inarg.size = size;
++	inarg.size = req_size;
+ 	args.opcode = FUSE_LISTXATTR;
+ 	args.nodeid = get_node_id(inode);
+ 	args.in_numargs = 1;
+@@ -135,17 +164,34 @@
+ 	args.out_numargs = 1;
+ 	if (size) {
+ 		args.out_argvar = true;
+-		args.out_args[0].size = size;
+-		args.out_args[0].value = list;
++		args.out_args[0].size = req_size;
++		args.out_args[0].value = bounce ? bounce : list;
+ 	} else {
+ 		args.out_args[0].size = sizeof(outarg);
+ 		args.out_args[0].value = &outarg;
+ 	}
+ 	ret = fuse_simple_request(fm, &args);
+ 	if (!ret && !size)
+ 		ret = min_t(size_t, outarg.size, XATTR_LIST_MAX);
+-	if (ret > 0 && size)
+-		ret = fuse_verify_xattr_list(list, ret);
++	if (ret > 0 && size) {
++		char *dst = bounce ? bounce : list;
++
++		ret = fuse_verify_xattr_list(dst, ret);
++		if (ret > 0 && bounce) {
++			ret = fuse_hide_chown_xattr(bounce, ret);
++			if (ret > (ssize_t)size)
++				ret = -ERANGE;
++			else if (ret > 0)
++				memcpy(list, bounce, ret);
++		}
++	} else if (ret > 0 && !size && fm->fc->caller_owner) {
++		fuse_chown_load(inode);
++		if (test_bit(FUSE_I_CHOWN_XATTR,
++			     &get_fuse_inode(inode)->state) &&
++		    ret >= sizeof(FUSE_CHOWN_XATTR))
++			ret -= sizeof(FUSE_CHOWN_XATTR);
++	}
++	kvfree(bounce);
+ 	if (ret == -ENOSYS) {
+ 		fm->fc->no_listxattr = 1;
+ 		ret = -EOPNOTSUPP;
+@@ -195,13 +244,21 @@
+ 			  const char *name, const void *value, size_t size,
+ 			  int flags)
+ {
++	int err;
++
+ 	if (fuse_is_bad(inode))
+ 		return -EIO;
+ 
+ 	if (!value)
+-		return fuse_removexattr(inode, name);
++		err = fuse_removexattr(inode, name);
++	else
++		err = fuse_setxattr(inode, name, value, size, flags, 0);
+ 
+-	return fuse_setxattr(inode, name, value, size, flags, 0);
++	if (!err && get_fuse_conn(inode)->caller_owner &&
++	    !strcmp(name, FUSE_CHOWN_XATTR))
++		fuse_chown_xattr_changed(dentry, inode, value != NULL);
++
++	return err;
+ }
+ 
+ static const struct xattr_handler fuse_xattr_handler = {

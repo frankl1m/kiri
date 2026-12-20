@@ -125,6 +125,7 @@ pub fn import(store: &Store, archive: impl Read) -> io::Result<Imported> {
                 media_type: crate::archive::layer_media_type(&store.blob_path(&digest)?)?.into(),
                 diff_id: None,
                 unpacked_bytes: None,
+                source: None,
             });
         }
         let manifest = oci::synthesise(store, &config, &layers)?;
@@ -362,6 +363,7 @@ mod tests {
             media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into(),
             diff_id: None,
             unpacked_bytes: None,
+            source: None,
         }];
         let man = oci::synthesise(&store, &cfg, &layers).unwrap();
         let desc = Descriptor { media_type: oci::OCI_MANIFEST.into(), digest: man.clone(), size: store.blob_size(&man).unwrap() as i64, ..Default::default() };

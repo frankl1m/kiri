@@ -364,9 +364,57 @@ if ([IO.Path]::GetFullPath($Bundle).TrimEnd('\') -ne [IO.Path]::GetFullPath($dir
     }
   }
 }
+# kiri-forge.exe and kfg.exe are multicall copies of kiri.exe. `kiri setup`
+# (ensure_windows_forge_exe) makes them hard links of it, and Copy-Item onto a
+# hard link of its own source fails ("being used by another process" in
+# Windows PowerShell 5.1), which ended step 4 with "installing the Docker tools
+# failed" (#1293). Remove the destination first so the copy is always fresh.
+# BEGIN Copy-Multicall
+function Copy-Multicall([string]$Source, [string]$Destination) {
+  $srcFull = [IO.Path]::GetFullPath($Source)
+  $dstFull = [IO.Path]::GetFullPath($Destination)
+  if ($srcFull -ieq $dstFull) {
+    throw "Copy-Multicall source and destination are the same path: $dstFull"
+  }
+  $srcItem = Get-Item -LiteralPath $srcFull -Force
+  if ($srcItem.PSIsContainer -or ($srcItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw "Copy-Multicall source is not a regular file: $srcFull"
+  }
+  $dstItem = Get-Item -LiteralPath $dstFull -Force -ErrorAction SilentlyContinue
+  if ($null -ne $dstItem) {
+    if ($dstItem.PSIsContainer -or ($dstItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      throw "Copy-Multicall destination is not a regular file: $dstFull"
+    }
+  }
+  $parent = Split-Path -Parent $dstFull
+  $tmp = Join-Path $parent (".$([IO.Path]::GetFileName($dstFull)).tmp.$PID.$([guid]::NewGuid().ToString('N'))")
+  $clearedRo = $false
+  try {
+    Copy-Item -LiteralPath $srcFull -Destination $tmp -Force
+    if ($null -ne $dstItem) {
+      if ($dstItem.Attributes -band [IO.FileAttributes]::ReadOnly) {
+        $dstItem.Attributes = $dstItem.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly)
+        $clearedRo = $true
+      }
+      [IO.File]::Replace($tmp, $dstFull, [NullString]::Value, $true)
+      $clearedRo = $false
+    } else {
+      [IO.File]::Move($tmp, $dstFull)
+    }
+  } finally {
+    if ($clearedRo) {
+      $cur = Get-Item -LiteralPath $dstFull -Force -ErrorAction SilentlyContinue
+      if ($null -ne $cur) { $cur.Attributes = $cur.Attributes -bor [IO.FileAttributes]::ReadOnly }
+    }
+    if (Test-Path -LiteralPath $tmp) {
+      Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+# END Copy-Multicall
 Copy-Item (Join-Path $Bundle "bin\docker.exe"), (Join-Path $Bundle "bin\kiri.exe") $bin -Force
-Copy-Item (Join-Path $bin "kiri.exe") (Join-Path $bin "kiri-forge.exe") -Force
-Copy-Item (Join-Path $bin "kiri.exe") (Join-Path $bin "kfg.exe") -Force
+Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "kiri-forge.exe")
+Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "kfg.exe")
 Copy-Item (Join-Path $Bundle "bin\cli-plugins\*.exe") $plugins -Force
 Set-KiriPath $true
 Set-KiriPlugins $true
@@ -381,8 +429,14 @@ $s.Save()
 Start-Process $exe -ArgumentList "--distro", $Distro
 
 $docker = (Get-Command docker.exe).Source
+# Removing the current context resets the saved one to default: put it back
+# after. Read from the file, as DOCKER_CONTEXT and DOCKER_HOST change what
+# `docker context show` says.
+$saved = Join-Path $(if ($env:DOCKER_CONFIG) { $env:DOCKER_CONFIG } else { "$env:USERPROFILE\.docker" }) "config.json"
+$was = if (Test-Path -LiteralPath $saved) { try { (Get-Content -LiteralPath $saved -Raw | ConvertFrom-Json).currentContext } catch { $null } }
 & $docker context rm -f kiri 2>$null | Out-Null
 & $docker context create kiri --description "Kiri (WSL2)" --docker "host=npipe:////./pipe/kiri" | Out-Null
+if ($was) { & $docker context use $was 2>$null | Out-Null }
 # docker build: BuildKit in a Kiri container, loading what it builds into
 # Kiri (kiri-win makes it too, if this finds the engine not up yet).
 & $docker buildx inspect kiri-build 2>$null | Out-Null
@@ -392,7 +446,7 @@ if ($LASTEXITCODE -ne 0) { & $docker buildx create --name kiri-build --driver do
 # kiri-win makes the `kiri` one a copy of Kiri's, and which builder plain
 # `docker build` uses beside Docker Desktop is asked in its window
 # (crates/kiri/src/buildwith.rs).
-$desktop = Test-Path (Join-Path $env:ProgramFiles "Docker\Docker\Docker Desktop.exe")
+$desktop = (Test-Path (Join-Path $env:ProgramFiles "Docker\Docker\Docker Desktop.exe")) -or (Test-Path (Join-Path $env:LOCALAPPDATA "Programs\DockerDesktop\Docker Desktop.exe"))
 if ($Default -or -not $desktop) {
   & $docker context use kiri | Out-Null
   Write-Host "Kiri is docker's default engine: docker run --rm alpine echo hello"

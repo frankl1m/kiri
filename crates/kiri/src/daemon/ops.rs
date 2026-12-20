@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::api::{Next, copy_error, error, filters, guest_frame, reply};
+use super::api::{Next, copy_error, error, filters, guest_frame, parse_platform_query, reply};
 use super::caller::Caller;
 use super::engine::{Engine, Error, Status};
 use super::http::{self, Request};
@@ -50,7 +50,7 @@ pub fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixS
             }
             if let Some(rest) = p.strip_prefix("/images/") {
                 if let (Some(name), "GET") = (rest.strip_suffix("/history"), m) {
-                    return Some(reply(w, history(engine, name), 200));
+                    return Some(reply(w, history(req, engine, name), 200));
                 }
                 return None;
             }
@@ -710,8 +710,11 @@ fn volume_sizes_with_ttl(engine: &Engine, ttl: Duration) -> Result<Value, Error>
 
 /// `docker history`: the config's history, newest first, with each
 /// layer-making step's size.
-fn history(engine: &Engine, name: &str) -> Result<Value, Error> {
-    let (i, _blob_pins) = engine.image_pinned(name)?.ok_or_else(|| Error::NotFound(format!("No such image: {name}")))?;
+fn history(req: &Request, engine: &Engine, name: &str) -> Result<Value, Error> {
+    let platform = parse_platform_query(req)?;
+    let (i, _blob_pins) = engine
+        .image_pinned_for_platform(name, platform.as_ref())?
+        .ok_or_else(|| Error::NotFound(format!("No such image: {name}")))?;
     let cfg: Value = serde_json::from_slice(&engine.store.read_config(&i.config_digest)?).unwrap_or(Value::Null);
     let mut layers = i.layers.iter();
     let mut rows: Vec<Value> = cfg["history"]
@@ -1623,5 +1626,155 @@ mod stats_tests {
                 "periods": 4, "throttled_periods": 2, "throttled_time": 1_000_000,
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::{Error, Request, history};
+    use serde_json::json;
+
+    #[test]
+    fn history_honours_platform_query() {
+        let root =
+            std::env::temp_dir().join(format!("kiri-history-platform-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = super::super::engine::boot_without_vm(&root);
+
+        let add_image = |name: &str, arch: &str, variant: Option<&str>, index_digest: Option<&str>, created_by: &str| {
+            let mut cfg = json!({
+                "architecture": arch,
+                "os": "linux",
+                "config": {},
+                "rootfs": {"type": "layers", "diff_ids": []},
+                "history": [{"created": "2026-12-20T00:00:00Z", "created_by": created_by, "empty_layer": true}]
+            });
+            if let Some(variant) = variant {
+                cfg["variant"] = json!(variant);
+            }
+            let bytes = serde_json::to_vec(&cfg).unwrap();
+            let digest = engine.store.put_blob(&bytes).unwrap();
+            let mut img = kiri_image::archive::from_config(
+                name.into(),
+                &digest,
+                &cfg,
+                Vec::new(),
+            );
+            img.index_digest = index_digest.map(str::to_owned);
+            engine.store.put_image(img).unwrap();
+            digest
+        };
+
+        let shared_index = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let amd64_digest = add_image("demo/history:amd64", "amd64", None, Some(shared_index), "amd64 layer");
+        add_image("demo/history:armv7", "arm", Some("v7"), None, "armv7 layer");
+        add_image("demo/history:arm64", "arm64", Some("v8"), Some(shared_index), "arm64 layer");
+
+        let req = |query: &[(&str, &str)]| {
+            Request::internal("GET", "/images/demo/history/history", query, Vec::new())
+        };
+        let created_by = |name: &str, query: &[(&str, &str)]| {
+            history(&req(query), &engine, name).unwrap()[0]["CreatedBy"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        assert_eq!(created_by("demo/history:amd64", &[]), "amd64 layer");
+        assert_eq!(
+            created_by("demo/history:amd64", &[("platform", "linux/amd64")]),
+            "amd64 layer"
+        );
+        assert_eq!(
+            created_by(
+                "demo/history:amd64",
+                &[("platform", r#"{"architecture":"amd64","os":"linux"}"#)]
+            ),
+            "amd64 layer"
+        );
+        assert!(matches!(
+            history(
+                &req(&[("platform", "linux/arm64")]),
+                &engine,
+                "demo/history:amd64"
+            ),
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            history(
+                &req(&[("platform", "linux/amd64")]),
+                &engine,
+                "demo/history:missing"
+            ),
+            Err(Error::NotFound(_))
+        ));
+
+        for query in [
+            vec![("platform", "/")],
+            vec![("platform", r#"{"architecture":"amd64""#)],
+            vec![("platform", "linux/amd64"), ("platform", "linux/arm64")],
+            vec![("platform", ""), ("platform", "linux/amd64")],
+            vec![("platform", r#"["linux/amd64","linux/arm64"]"#)],
+            vec![("platform", "[]")],
+        ] {
+            assert!(
+                matches!(
+                    history(&req(&query), &engine, "demo/history:amd64"),
+                    Err(Error::BadRequest(_))
+                ),
+                "{query:?}"
+            );
+        }
+
+        let short_id = &amd64_digest.strip_prefix("sha256:").unwrap()[..12];
+        assert_eq!(
+            created_by(short_id, &[("platform", "linux/amd64")]),
+            "amd64 layer"
+        );
+        assert!(matches!(
+            history(&req(&[("platform", "linux/arm64")]), &engine, short_id),
+            Err(Error::NotFound(_))
+        ));
+        assert_eq!(
+            created_by(&amd64_digest, &[("platform", "linux/amd64")]),
+            "amd64 layer"
+        );
+        assert!(matches!(
+            history(&req(&[("platform", "linux/arm64")]), &engine, &amd64_digest),
+            Err(Error::NotFound(_))
+        ));
+        // When two local images share an OCI index digest, platform selection picks the matching one.
+        assert_eq!(
+            created_by(shared_index, &[("platform", "linux/amd64")]),
+            "amd64 layer"
+        );
+        assert_eq!(
+            created_by(shared_index, &[("platform", "linux/arm64")]),
+            "arm64 layer"
+        );
+
+        assert_eq!(
+            created_by("demo/history:armv7", &[("platform", "linux/arm")]),
+            "armv7 layer"
+        );
+        assert_eq!(
+            created_by("demo/history:armv7", &[("platform", "linux/arm/v7")]),
+            "armv7 layer"
+        );
+        assert!(matches!(
+            history(
+                &req(&[("platform", "linux/arm/v6")]),
+                &engine,
+                "demo/history:armv7"
+            ),
+            Err(Error::NotFound(_))
+        ));
+        assert_eq!(
+            created_by("demo/history:arm64", &[("platform", "linux/arm64/v8")]),
+            "arm64 layer"
+        );
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

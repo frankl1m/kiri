@@ -64,7 +64,7 @@ pub(crate) enum Cmd {
     RemoveImage(String),
     /// An image, and the environment the Run popover asked for.
     Run(String, Vec<String>),
-    Container { action: String, id: String },
+    Container { action: String, id: String, name: String },
     RemoveVolume(String),
     RemoveNetwork(String),
     About,
@@ -354,10 +354,11 @@ fn engine(rx: &Receiver<Cmd>, tx: Sender<Cmd>) {
                     send(Cmd::Refresh);
                 });
             }
-            Ok(Cmd::Container { action, id }) => {
+            Ok(Cmd::Container { action, id, name }) => {
                 let (method, path) = match action.as_str() {
                     "remove" => ("DELETE", format!("/containers/{id}?force=1&v=1")),
                     a @ ("start" | "stop" | "restart" | "pause" | "unpause") => ("POST", format!("/containers/{id}/{a}")),
+                    "rename" => ("POST", format!("/containers/{id}/rename?name={}", path_escape(&name))),
                     _ => continue,
                 };
                 crate::win::spawn_logged("kiri-container", move || {
@@ -585,16 +586,41 @@ fn handle_plugin_cmd(action: String, id: String, value: Value) {
         "prompt" => {
             let req = value["req"].as_str().unwrap_or("").to_owned();
             let path = value["path"].as_str().unwrap_or("").to_owned();
-            let ev = match client::request("POST", "/kiri/plugins/prompt", Some(&value)) {
-                Ok(r) if r.ok() => json!({ "type": "plugin-prompt", "req": req, "plugin": r.json()["plugin"], "path": path }),
+            let dir_id = if path.is_empty() {
+                value["id"].as_str().filter(|s| !s.is_empty()).unwrap_or(&id).to_owned()
+            } else {
+                String::new()
+            };
+            if path.is_empty() && !valid_plugin_id(&dir_id) {
+                emit(json!({ "type": "plugin-prompt", "req": req, "error": "invalid plugin id" }).to_string());
+                return;
+            }
+            let mut body = value.clone();
+            if path.is_empty() {
+                body["id"] = json!(dir_id);
+            }
+            let ev = match client::request("POST", "/kiri/plugins/prompt", Some(&body)) {
+                Ok(r) if r.ok() => json!({ "type": "plugin-prompt", "req": req, "plugin": r.json()["plugin"], "path": path, "id": dir_id }),
                 Ok(r) => json!({ "type": "plugin-prompt", "req": req, "error": r.error() }),
                 Err(e) => json!({ "type": "plugin-prompt", "req": req, "error": e.to_string() }),
             };
             emit(ev.to_string());
         }
         "install" => {
-            if let Ok(r) = client::request("POST", "/kiri/plugins/install", Some(&value)) && !r.ok() {
-                emit(notice("error", &r.error()));
+            let mut body = value;
+            let path = body["path"].as_str().unwrap_or("");
+            if path.is_empty() {
+                let dir_id = body["id"].as_str().filter(|s| !s.is_empty()).unwrap_or(&id).to_owned();
+                if !valid_plugin_id(&dir_id) {
+                    emit(notice("error", "invalid plugin id"));
+                    return;
+                }
+                body["id"] = json!(dir_id);
+            }
+            match client::request("POST", "/kiri/plugins/install", Some(&body)) {
+                Ok(r) if r.ok() => {}
+                Ok(r) => emit(notice("error", &r.error())),
+                Err(e) => emit(notice("error", &e.to_string())),
             }
         }
         "open" => {
@@ -1327,7 +1353,7 @@ fn current_external_plugin_mask() -> u8 {
     let plugins = crate::dockerctx::find_windows_cli_plugins(exe.as_deref(), local.as_deref());
     let sys_dirs = crate::dockerctx::windows_system_plugin_dirs();
     let sys_refs: Vec<&std::path::Path> = sys_dirs.iter().map(std::path::PathBuf::as_path).collect();
-    let desktop = std::env::var_os("ProgramFiles").is_some_and(|p| std::path::Path::new(&p).join(r"Docker\Docker\Docker Desktop.exe").is_file());
+    let desktop = crate::dockerctx::docker_desktop_installed();
     crate::dockerctx::windows_external_plugin_mask(&sys_refs, plugins.as_deref(), local.as_deref(), desktop)
 }
 
@@ -1415,7 +1441,7 @@ pub fn heal_docker_config(pipe: &str) {
     let plugins = crate::dockerctx::find_windows_cli_plugins(exe.as_deref(), local.as_deref());
     let sys_dirs = crate::dockerctx::windows_system_plugin_dirs();
     let sys_refs: Vec<&std::path::Path> = sys_dirs.iter().map(std::path::PathBuf::as_path).collect();
-    let desktop = std::env::var_os("ProgramFiles").is_some_and(|p| std::path::Path::new(&p).join(r"Docker\Docker\Docker Desktop.exe").is_file());
+    let desktop = crate::dockerctx::docker_desktop_installed();
     LAST_EXTERNAL_PLUGINS.store(
         crate::dockerctx::windows_external_plugin_mask(&sys_refs, plugins.as_deref(), local.as_deref(), desktop),
         Ordering::Release,
@@ -1757,7 +1783,7 @@ fn set_pref(name: &str, value: Value) {
         emit(json!({"type": "prefs", "prefs": prefs()}).to_string());
         return;
     }
-    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "starAsked" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "forgeOutClosed" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit") {
+    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "starAsked" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "forgeOutClosed" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed") {
         return;
     }
     let Some(path) = prefs_path() else { return };
@@ -2134,6 +2160,12 @@ fn ready_background() {
     });
 }
 
+/// The link number a page command names. `sharing` numbers links from 1, so
+/// a missing, zero, or unparseable id is refused instead of turning into link 0.
+fn link_id(s: &str) -> Option<u64> {
+    s.trim().parse::<u64>().ok().filter(|n| *n > 0)
+}
+
 /// Handles one message from the page, on the window's thread: quick things
 /// here, the rest on the engine thread or a thread of their own.
 pub fn on_message(msg: &str) {
@@ -2171,7 +2203,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
             let env = c.value.as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
             send(Cmd::Run(c.name, env));
         }
-        "container" => send(Cmd::Container { action: c.action, id: c.id }),
+        "container" => send(Cmd::Container { action: c.action, id: c.id, name: c.name }),
         "ports" => send(Cmd::Ports { id: c.id, ports: c.ports }),
         "env" => {
             let env = c.value.as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
@@ -2239,7 +2271,11 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         "share" => sharing::open_cmd(c.name, &c.value),
         // A Kubernetes service or pod: value {ip, port, label, name?, auth?}.
         "k8sshare" => sharing::open_k8s_cmd(c.name, &c.value),
-        "sharelock" => sharing::set_auth(c.id.parse().unwrap_or(0), c.value.as_str().map(str::to_owned)),
+        "sharelock" => {
+            if let Some(id) = link_id(&c.id) {
+                sharing::set_auth(id, c.value.as_str().map(str::to_owned));
+            }
+        }
         "shareusage" => sharing::usage(),
         // The account's live tunnels from every computer, and closing one this window didn't open.
         "sharetunnels" => sharing::tunnels(),
@@ -2249,8 +2285,16 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         }
         "sharestop" => sharing::stop_tunnel(c.name),
         "sharebrowse" => sharing::browse_tunnel(&c.name),
-        "unshare" => sharing::close(c.id.parse().unwrap_or(0)),
-        "shareopen" => sharing::browse(c.id.parse().unwrap_or(0)),
+        "unshare" => {
+            if let Some(id) = link_id(&c.id) {
+                sharing::close(id);
+            }
+        }
+        "shareopen" => {
+            if let Some(id) = link_id(&c.id) {
+                sharing::browse(id);
+            }
+        }
         "sharelogin" => sharing::sign_in(),
         "sharecancel" => sharing::cancel_sign_in(),
         "sharelogout" => sharing::sign_out(),
@@ -2302,7 +2346,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         "logins" | "login" | "logout" => logins::handle(&c.cmd, c.name, &c.value, emit, || Ok(())),
         "weblogin" | "webloginopen" | "webloginmfa" | "webloginsso" | "weblogincancel" | "awsprofiles" => weblogin::handle(&c.cmd, c.name, &c.value, emit, || Ok(()), crate::term::captured),
         // Compose: projects, a project's file, what Apply would do, Apply, logs.
-        "composeprojects" | "composefile" | "composeplan" | "composeapply" | "composelogs" | "composeforget" | "composecancel" | "composerestore" | "composeaction" => compose::handle(&c.cmd, c.name, &c.value, compose_cli, compose_store, emit),
+        _ if compose::is_compose_cmd(&c.cmd) => compose::handle(&c.cmd, c.name, &c.value, compose_cli, compose_store, emit),
         // Open a compose file…: Windows' own dialog, on the window's thread;
         // the path it gives stays here, the page gets the project.
         "composeopen" => crate::app::pick_file(&tr("Open a compose file"), &[(tr("Compose files"), compose::FILE_NAMES.join(";")), (tr("YAML files"), "*.yaml;*.yml".to_owned())], |path| compose::picked(path, compose_cli, compose_store, emit)),
@@ -2665,8 +2709,101 @@ fn parse_windows_proxy_reg(out: &str) -> Value {
     json!({"http": http, "https": https, "no_proxy": no_proxy, "pac": field("AutoConfigURL").is_some()})
 }
 
-/// Tells the daemon what Windows' proxy is. A proxy on Windows' own
-/// 127.0.0.1 (Windows' or one set in Settings → Network) is reached through
+/// Windows' own IPv4 networks and VPNs, for Settings -> Network -> Container
+/// addresses (the daemon in WSL2 sees only the distro's): each connected
+/// adapter's network, skipping loopback, link-local, zero-prefix entries, and
+/// WSL's own adapter, whose network the daemon keeps clear of already.
+/// `[{"name": "Wi-Fi", "net": "192.168.1.0/24"}]`; a VPN's adapter is named
+/// `VPN (...)`.
+fn windows_networks() -> Value {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IF_TYPE_PPP, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    // Asked again with the size it says, as the adapters may change between calls.
+    let mut size: u32 = 16 * 1024;
+    let mut buf: Vec<u64> = Vec::new();
+    let mut ok = false;
+    for _ in 0..3 {
+        buf = vec![0u64; (size as usize).div_ceil(8)];
+        // SAFETY: buf is `size` bytes, 8-aligned, as GetAdaptersAddresses wants.
+        let r = unsafe { GetAdaptersAddresses(u32::from(AF_INET), flags, std::ptr::null(), buf.as_mut_ptr().cast(), &mut size) };
+        match r {
+            0 => {
+                ok = true;
+                break;
+            }
+            111 => continue, // ERROR_BUFFER_OVERFLOW: size is the size needed
+            _ => return json!([]),
+        }
+    }
+    if !ok {
+        return json!([]);
+    }
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: Vec<(u32, u8)> = Vec::new();
+    let mut p = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    // SAFETY: each non-null `p` is an entry of the list GetAdaptersAddresses wrote into buf.
+    while let Some(a) = unsafe { p.as_ref() } {
+        p = a.Next;
+        if a.OperStatus != IfOperStatusUp || a.IfType == IF_TYPE_SOFTWARE_LOOPBACK {
+            continue;
+        }
+        let name = if a.FriendlyName.is_null() {
+            String::new()
+        } else {
+            // SAFETY: FriendlyName is a NUL-terminated UTF-16 string in buf.
+            let len = (0..).take_while(|&i| unsafe { *a.FriendlyName.add(i) } != 0).count();
+            String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(a.FriendlyName, len) })
+        };
+        if name.starts_with("vEthernet (WSL") {
+            continue;
+        }
+        let name = if a.IfType == IF_TYPE_PPP || a.IfType == IF_TYPE_TUNNEL {
+            if name.is_empty() { "VPN".to_owned() } else { format!("VPN ({name})") }
+        } else {
+            name
+        };
+        let mut u = a.FirstUnicastAddress;
+        // SAFETY: each non-null `u` is an entry of the adapter's address list in buf.
+        while let Some(ua) = unsafe { u.as_ref() } {
+            u = ua.Next;
+            if (ua.Address.iSockaddrLength as usize) < std::mem::size_of::<SOCKADDR_IN>() {
+                continue;
+            }
+            // SAFETY: length checked above; an AF_INET sockaddr is a SOCKADDR_IN.
+            let Some(sa) = (unsafe { ua.Address.lpSockaddr.as_ref() }) else {
+                continue;
+            };
+            if sa.sa_family != AF_INET {
+                continue;
+            }
+            let Some(sin) = (unsafe { ua.Address.lpSockaddr.cast::<SOCKADDR_IN>().as_ref() }) else {
+                continue;
+            };
+            let addr = u32::from_be(unsafe { sin.sin_addr.S_un.S_addr });
+            // On Windows, 255 (`IP_PREFIX_LENGTH_UNSPECIFIED`) means unknown prefix.
+            let bits = ua.OnLinkPrefixLength;
+            let first = addr.to_be_bytes();
+            if bits == 0 || bits > 32 || first[0] == 127 || (first[0] == 169 && first[1] == 254) {
+                continue;
+            }
+            let net = addr & (u32::MAX << (32 - u32::from(bits)));
+            if seen.contains(&(net, bits)) {
+                continue;
+            }
+            seen.push((net, bits));
+            let n = net.to_be_bytes();
+            out.push(json!({"name": name, "net": format!("{}.{}.{}.{}/{bits}", n[0], n[1], n[2], n[3])}));
+        }
+    }
+    Value::Array(out)
+}
+
+/// Tells the daemon what Windows' proxy is, and Windows' networks. A proxy on Windows' own
+/// 127.0.0.1 (Windows' or one set in Settings -> Network) is reached through
 /// the relay (relay.rs), and the daemon gets its ports too. Sent every
 /// minute, so marked as the window's own: it never keeps the VM awake.
 pub(crate) fn send_windows_proxy() {
@@ -2684,6 +2821,7 @@ fn push_windows_proxy(mut body: Value, relay_ports: impl FnOnce(&[u16]) -> std::
     targets.dedup();
     let relay = relay_ports(&targets);
     body["relay"] = relay.iter().map(|(t, l)| (t.to_string(), json!(l))).collect::<serde_json::Map<_, _>>().into();
+    body["networks"] = windows_networks();
     let _ = client::request_with("PUT", "/kiri/proxy/system", Some(&body), true);
 }
 
@@ -2814,7 +2952,7 @@ fn proxy(set: Option<Value>) {
             Ok(()) => {
                 // A custom proxy on Windows' loopback needs the relay too.
                 send_windows_proxy();
-                emit(notice("ok", &tr("Proxy settings saved")));
+                emit(notice("ok", &tr("Network settings saved")));
             }
             Err(e) => emit(notice("error", &trf("Could not save the proxy settings: {error}", &[("error", &e)]))),
         }
@@ -3118,6 +3256,32 @@ mod plugin_open_tests {
         }
         for bad in ["", "intranet", "localhost", "app.localhost", "box.local", "svc.internal", "router.lan", "x.home.arpa", "127.0.0.1", "*.example.com", "-a.example.com"] {
             assert!(!public_plugin_host(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn windows_share_commands_need_a_real_link_number() {
+        use super::link_id;
+        assert_eq!(link_id("1"), Some(1));
+        assert_eq!(link_id(" 42 "), Some(42));
+        assert_eq!(link_id("0"), None, "sharing numbers links from 1");
+        assert_eq!(link_id(""), None);
+        assert_eq!(link_id("one"), None);
+        assert_eq!(link_id("-1"), None);
+    }
+
+    #[test]
+    fn windows_networks_skips_loopback_link_local_and_wsl_adapters() {
+        let nets = super::windows_networks();
+        let list = nets.as_array().expect("windows_networks returns an array");
+        for entry in list {
+            let name = entry["name"].as_str().expect("name string");
+            let net = entry["net"].as_str().expect("net string");
+            assert!(!name.starts_with("vEthernet (WSL"), "WSL adapter leaked: {name}");
+            let (ip, bits) = net.split_once('/').expect("cidr");
+            let bits: u8 = bits.parse().expect("prefix length");
+            assert!((1..=32).contains(&bits), "invalid prefix in {net}");
+            assert!(!ip.starts_with("127.") && !ip.starts_with("169.254."), "loopback/link-local leaked: {net}");
         }
     }
 }

@@ -580,8 +580,10 @@ pub fn save_with_pack(
             None => by_config.push((i, if i.name.starts_with("sha256:") { vec![] } else { vec![i.name.clone()] })),
         }
     }
-    // Store digest -> (saved layer digest, optional repacked diff_id).
-    let mut sent: HashMap<String, (String, Option<String>)> = HashMap::new();
+    // Store digest -> the layer as saved (its digest, size and media type;
+    // `diff_id` set only when it was rebuilt from the guest).
+    let mut sent: HashMap<String, Layer> = HashMap::new();
+    let mut index = Vec::new();
     let blob = |d: &str| format!("blobs/sha256/{}", d.strip_prefix("sha256:").unwrap_or(d));
     let tar_header = |size: u64| {
         let mut h = tar::Header::new_ustar();
@@ -624,7 +626,9 @@ pub fn save_with_pack(
                     append_file(&mut tar, blob(&out.layer.digest), &out.path)?;
                     written.push(out.layer.digest.clone());
                 }
-                sent.insert(l.digest.clone(), (out.layer.digest.clone(), None));
+                let mut saved = out.layer.clone();
+                saved.diff_id = None;
+                sent.insert(l.digest.clone(), saved);
             } else if let Some(pack_fn) = pack
                 && l.diff_id.is_some()
             {
@@ -633,10 +637,7 @@ pub fn save_with_pack(
                     append_file(&mut tar, blob(&out.layer.digest), &out.path)?;
                     written.push(out.layer.digest.clone());
                 }
-                sent.insert(
-                    l.digest.clone(),
-                    (out.layer.digest.clone(), out.layer.diff_id.clone()),
-                );
+                sent.insert(l.digest.clone(), out.layer.clone());
             } else {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
@@ -648,7 +649,7 @@ pub fn save_with_pack(
         let replacements: Vec<Option<String>> = image
             .layers
             .iter()
-            .map(|l| sent[&l.digest].1.clone())
+            .map(|l| sent[&l.digest].diff_id.clone())
             .collect();
         let rewritten = if replacements.iter().any(Option::is_some) {
             let orig_cfg = store.read_config(&image.config_digest)?;
@@ -656,33 +657,91 @@ pub fn save_with_pack(
         } else {
             None
         };
-        let cfg_digest = if let Some((new_digest, new_bytes)) = rewritten {
+        let (cfg_digest, cfg_size) = if let Some((new_digest, new_bytes)) = rewritten {
             if !written.contains(&new_digest) {
                 append_bytes(&mut tar, blob(&new_digest), &new_bytes)?;
                 written.push(new_digest.clone());
             }
-            new_digest
+            (new_digest, new_bytes.len() as u64)
         } else {
+            let path = store.verified_blob_path(&image.config_digest)?;
             if !written.contains(&image.config_digest) {
-                append_file(
-                    &mut tar,
-                    blob(&image.config_digest),
-                    &store.verified_blob_path(&image.config_digest)?,
-                )?;
+                append_file(&mut tar, blob(&image.config_digest), &path)?;
                 written.push(image.config_digest.clone());
             }
-            image.config_digest.clone()
+            (image.config_digest.clone(), std::fs::metadata(&path)?.len())
         };
+        let saved: Vec<&Layer> = image.layers.iter().map(|l| &sent[&l.digest]).collect();
+
+        // The OCI layout Docker 25 and later write beside manifest.json: the
+        // registry's own manifest when the image is saved as pulled, so its
+        // digest is the one the registry gave, else one made for it.
+        let as_pulled = cfg_digest == image.config_digest && image.layers.iter().zip(&saved).all(|(l, s)| l.digest == s.digest);
+        let (manifest_bytes, manifest_type) = match image.repo_digest().filter(|_| as_pulled).and_then(|_| pulled_manifest(store, &image.digest)) {
+            Some(found) => found,
+            None => made_manifest(&cfg_digest, cfg_size, &saved)?,
+        };
+        let manifest_digest = crate::store::sha256_digest(&manifest_bytes);
+        if !written.contains(&manifest_digest) {
+            append_bytes(&mut tar, blob(&manifest_digest), &manifest_bytes)?;
+            written.push(manifest_digest.clone());
+        }
+        let descriptor = json!({"mediaType": manifest_type, "digest": manifest_digest, "size": manifest_bytes.len()});
+        if tags.is_empty() {
+            index.push(descriptor.clone());
+        }
+        for t in tags.iter() {
+            let mut d = descriptor.clone();
+            if let Ok(r) = crate::Reference::parse(t) {
+                d["annotations"] = json!({"io.containerd.image.name": r.full(), "org.opencontainers.image.ref.name": r.reference});
+            }
+            index.push(d);
+        }
 
         manifest.push(json!({
             "Config": blob(&cfg_digest),
             "RepoTags": tags.iter().map(|t| tagged(t)).collect::<Vec<_>>(),
-            "Layers": image.layers.iter().map(|l| blob(&sent[&l.digest].0)).collect::<Vec<_>>(),
+            "Layers": saved.iter().map(|s| blob(&s.digest)).collect::<Vec<_>>(),
         }));
     }
+    let index = json!({"schemaVersion": 2, "mediaType": OCI_INDEX, "manifests": index});
+    append_bytes(&mut tar, "index.json".to_owned(), &serde_json::to_vec(&index).map_err(io::Error::other)?)?;
     let bytes = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
     append_bytes(&mut tar, "manifest.json".to_owned(), &bytes)?;
+    append_bytes(&mut tar, "oci-layout".to_owned(), br#"{"imageLayoutVersion":"1.0.0"}"#)?;
     tar.into_inner()?.flush()
+}
+
+const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
+const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+
+/// The manifest a pull kept for the image, and its media type, when it is a
+/// single-platform manifest still in the store.
+fn pulled_manifest(store: &Store, digest: &str) -> Option<(Vec<u8>, String)> {
+    let bytes = store.read_config(digest).ok()?;
+    let doc: Value = serde_json::from_slice(&bytes).ok()?;
+    if !(doc["config"].is_object() && doc["layers"].is_array()) {
+        return None;
+    }
+    let media_type = doc["mediaType"].as_str().unwrap_or(OCI_MANIFEST).to_owned();
+    Some((bytes, media_type))
+}
+
+/// An OCI manifest for a config and the layers as saved, Docker's layer
+/// media types given their OCI names.
+fn made_manifest(config: &str, config_size: u64, layers: &[&Layer]) -> io::Result<(Vec<u8>, String)> {
+    let oci_layer = |t: &str| match t {
+        "application/vnd.docker.image.rootfs.diff.tar.gzip" => "application/vnd.oci.image.layer.v1.tar+gzip".to_owned(),
+        "application/vnd.docker.image.rootfs.diff.tar" => "application/vnd.oci.image.layer.v1.tar".to_owned(),
+        other => other.to_owned(),
+    };
+    let doc = json!({
+        "schemaVersion": 2,
+        "mediaType": OCI_MANIFEST,
+        "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": config, "size": config_size},
+        "layers": layers.iter().map(|l| json!({"mediaType": oci_layer(&l.media_type), "digest": l.digest, "size": l.size})).collect::<Vec<_>>(),
+    });
+    Ok((serde_json::to_vec(&doc).map_err(io::Error::other)?, OCI_MANIFEST.to_owned()))
 }
 
 /// `alpine` → `alpine:latest`, as RepoTags spell it.
@@ -729,6 +788,7 @@ pub fn from_config(name: String, config_digest: &str, config: &Value, layers: Ve
     // A config that names no architecture was made for this machine.
     let host = crate::registry::Platform::host_linux();
     let arch = config["architecture"].as_str().unwrap_or(&host.architecture);
+    let platform = crate::registry::format_platform_spec(os, arch, config["variant"].as_str());
     Image { mirror: None,
         name,
         // Loaded images have no registry manifest; the config names them.
@@ -737,7 +797,7 @@ pub fn from_config(name: String, config_digest: &str, config: &Value, layers: Ve
         config_digest: config_digest.to_owned(),
         size: layers.iter().map(|l| l.size).sum(),
         layers,
-        platform: format!("{os}/{arch}"),
+        platform,
         created: text(&config["created"]),
         pulled_at: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
         config: RunConfig {

@@ -9,6 +9,7 @@ directory (and `installer/windows`) does.
 | Linux (Debian, Ubuntu) | `kiri-lite_<v>_amd64.deb`, `_arm64.deb` | `packaging/linux/build.sh` | engine only |
 | Linux (Debian, Ubuntu) | `kiri-ui_<v>_amd64.deb` | `packaging/linux/build.sh` | optional desktop window (`kiri ui`, x86-64) |
 | Linux (Fedora, RHEL, openSUSE) | `kiri-<v>-1.x86_64.rpm`, `.aarch64.rpm`, `kiri-lite-…rpm`, `kiri-ui-…rpm` | `packaging/linux/build.sh` | same three packages |
+| Linux (AppImage) | `Kiri-<v>-x86_64.AppImage`, `.AppImage.zsync` | `packaging/linux/appimage.sh` | portable bundle (engine + CLI + window, x86-64) |
 | Windows | `Kiri-<v>-x86_64.msi` | `cargo xtask msi` | engine for WSL2, `kiri-win.exe`, docker CLI, Compose, buildx |
 | Windows on Arm | `Kiri-<v>-arm64.msi` | `cargo xtask msi --arch arm64` | the same, arm64 throughout (docker CLI built from source) |
 | macOS | `Kiri.app` in `Kiri-<v>-arm64.dmg` (`-x86_64` for Intel), `Kiri-<v>-<arch>.tar.gz`, Kiri Lite | `cargo xtask release` | app + CLI tools (DMG for cask, `.tar.gz` for Homebrew formula); Lite downloads the tools |
@@ -76,8 +77,13 @@ distro). What the packages do:
   GTK 3, and WebKitGTK 4.1), its app menu launcher, and icons. `kiri ui`
   launches it when installed, explains which GTK/WebKitGTK shared libraries are
   missing if uninstalled manually, or tells users how to install `kiri-ui` when
-  absent. `linux-build.sh` builds the window for its own machine's architecture
-  when `libwebkit2gtk-4.1-dev` is present.
+  absent. `linux-build.sh` builds the window and AppImage (`.AppImage` and
+  `.AppImage.zsync`) for its own machine's architecture when
+  `libwebkit2gtk-4.1-dev` is present.
+- The AppImage includes `kiri`, `kiri-init`, `kiri-window`, `kiri-forge`, and
+  the bundled CLI tools. `kiri host-access` (invoked via `pkexec` on first
+  launch) installs the headless service and CLI into `/usr/local` unless a
+  `.deb` or `.rpm` already provides `/lib/systemd/system/kiri.service`.
 - Upgrading the package restarts a running engine on the new version, as
   the Mac and Windows apps do after an update: running containers stop, and
   those with a restart policy start again.

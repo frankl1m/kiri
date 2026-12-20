@@ -28,11 +28,16 @@ profile kiri-default flags=(attach_disconnected, mediate_deleted) {
   # Processes outside any profile (the engine, the host's administrator) may
   # signal container processes. Container processes may signal and trace
   # one another, as shells, ps and debuggers inside one container need.
+  # Also allow the stacked label (`kiri-default//&unconfined`) for kernels
+  # with `kernel.apparmor_restrict_unprivileged_unconfined=1` (Ubuntu 24.04+/26.04)
+  # when a transition is converted to stacking (#1410).
   # Toward anything else only the existence check (signal 0) is allowed.
   signal (receive) peer=unconfined,
   signal (send, receive) peer=kiri-default,
+  signal (send, receive) peer=kiri-default//&unconfined,
   signal (send) set=("exists"),
   ptrace (trace, read, tracedby, readby) peer=kiri-default,
+  ptrace (trace, read, tracedby, readby) peer=kiri-default//&unconfined,
 
   # The mount table stays as the engine left it.
   deny mount,

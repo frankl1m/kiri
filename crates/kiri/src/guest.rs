@@ -147,9 +147,17 @@ pub struct BootOptions {
     /// Whether to attach `VZNATNetworkDeviceAttachment` (`InternetSharing`) on
     /// macOS (`None` reads `KIRI_SHARED_NAT` / `vm.json`'s `shared_nat`).
     pub shared_nat: Option<bool>,
+    /// Whether the macOS VM's network card goes behind Kiri's userspace NAT
+    /// instead, without InternetSharing (`None` reads `KIRI_USERSPACE_NAT` /
+    /// `vm.json`'s `userspace_nat`) (#1467).
+    pub userspace_nat: Option<bool>,
     /// The swap file the guest keeps on the data disk, in MiB; 0 removes
     /// it, and `None` leaves it as it is.
     pub swap_mib: Option<u64>,
+    /// Enable nested virtualization (`/dev/kvm` in the guest) on Apple Silicon
+    /// M3+ / macOS 15+ (`None` defaults to `false`; callers resolve
+    /// `KIRI_NESTED_VIRTUALIZATION` / `vm.json` before constructing `BootOptions`).
+    pub nested_virtualization: Option<bool>,
 }
 
 fn console_output(opts: &BootOptions) -> io::Result<Option<OwnedFd>> {
@@ -258,19 +266,33 @@ impl Guest {
             share: None,
             rosetta_tag: None,
             nat_mac: None,
+            nat_userspace: false,
+            nested_virtualization: false,
         };
         #[cfg(target_os = "macos")]
         let cfg = Self::vm_config(opts)?;
         Self::start(cfg)
     }
 
-    /// The VM: kernel, initramfs, data disk, NAT, the Mac's files, Rosetta.
+    /// The guest kernel's command line.
     #[cfg(target_os = "macos")]
-    fn vm_config(opts: &BootOptions) -> io::Result<Config> {
-        let dir = guest_dir();
+    fn kernel_cmdline(opts: &BootOptions) -> String {
+        Self::kernel_cmdline_for(opts, cfg!(target_arch = "x86_64"))
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn kernel_cmdline_for(opts: &BootOptions, x86_64: bool) -> String {
         // swiotlb=noforce: the VM's virtio devices address all of memory, so
         // the kernel's 64 MB bounce buffer would sit there unused.
         let mut cmdline = String::from("console=hvc0 rdinit=/init panic=-1 rcupdate.rcu_expedited=1 swiotlb=noforce");
+        // tsc=reliable: Linux skips its clocksource watchdog for the TSC
+        // under hypervisors it knows (VMware, Hyper-V), but not under Apple's.
+        // On a busy Intel Mac a stalled vCPU then looks like TSC drift, and the
+        // guest switches to the emulated HPET and stays there, with a VM exit on
+        // every clock read. The Mac's TSC is invariant (constant_tsc, nonstop_tsc).
+        if x86_64 {
+            cmdline.push_str(" tsc=reliable");
+        }
         if !opts.console && opts.console_log.is_none() {
             cmdline.push_str(" quiet loglevel=0");
         } else if !opts.console {
@@ -281,7 +303,17 @@ impl Guest {
         if let Some(mib) = opts.swap_mib.filter(|_| opts.data_disk) {
             cmdline.push_str(&format!(" kiri.swap={mib}"));
         }
-        let shared_nat = opts.shared_nat.unwrap_or_else(crate::daemon::engine::shared_nat);
+        cmdline
+    }
+
+    /// The VM: kernel, initramfs, data disk, NAT, the Mac's files, Rosetta.
+    #[cfg(target_os = "macos")]
+    fn vm_config(opts: &BootOptions) -> io::Result<Config> {
+        let dir = guest_dir();
+        let cmdline = Self::kernel_cmdline(opts);
+        let userspace_nat = opts.userspace_nat.unwrap_or_else(crate::daemon::engine::userspace_nat);
+        let shared_nat = !userspace_nat && opts.shared_nat.unwrap_or_else(crate::daemon::engine::shared_nat);
+        let nested_virtualization = opts.nested_virtualization.unwrap_or(false);
         let cfg = Config {
             cpus: opts.cpus.unwrap_or(2),
             memory_mib: opts.memory_mib.unwrap_or(1024),
@@ -291,10 +323,12 @@ impl Guest {
             console: console_output(opts)?,
             agent_port: kiri_proto::HOST_PORT,
             disk: if opts.data_disk { Some(data_disk(&dir, opts.disk_gb)?) } else { None },
-            nat_mac: if opts.data_disk && shared_nat { Some(mac_address()?) } else { None },
+            nat_mac: if opts.data_disk && (shared_nat || userspace_nat) { Some(mac_address()?) } else { None },
+            nat_userspace: userspace_nat,
             // The Mac's folders a bind mount may name: /mnt/mac in the guest.
             share: opts.data_disk.then(mac_share),
             rosetta_tag: opts.data_disk.then(|| "rosetta".to_owned()),
+            nested_virtualization,
         };
         if !cfg.kernel.is_file() {
             return Err(missing_kernel(&cfg.kernel, std::env::current_exe().ok().as_deref()));
@@ -557,7 +591,7 @@ fn resolve_agent_binary(
 
 /// The agent on a Linux host: `KIRI_AGENT`, else `kiri-init` beside `kiri`.
 #[cfg(target_os = "linux")]
-fn agent_binary() -> PathBuf {
+pub(crate) fn agent_binary() -> PathBuf {
     resolve_agent_binary(
         std::env::var_os("KIRI_AGENT").as_deref(),
         std::env::current_exe().ok().as_deref(),
@@ -754,6 +788,25 @@ pub fn guest_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only an Intel guest gets tsc=reliable: an arm64 kernel does not know
+    /// the word and would hand it to init.
+    #[test]
+    fn an_intel_guest_trusts_the_tsc() {
+        let intel = Guest::kernel_cmdline_for(&BootOptions::default(), true);
+        assert!(intel.split(' ').any(|word| word == "tsc=reliable"), "{intel}");
+        assert!(intel.starts_with("console=hvc0 rdinit=/init "), "{intel}");
+
+        let arm64 = Guest::kernel_cmdline_for(&BootOptions::default(), false);
+        assert!(!arm64.split(' ').any(|word| word == "tsc=reliable"), "{arm64}");
+        assert!(arm64.starts_with("console=hvc0 rdinit=/init "), "{arm64}");
+
+        #[cfg(target_os = "macos")]
+        {
+            let host = Guest::kernel_cmdline(&BootOptions::default());
+            assert_eq!(host.split(' ').any(|word| word == "tsc=reliable"), cfg!(target_arch = "x86_64"), "{host}");
+        }
+    }
 
     /// What the guest is given is the Mac's folders, never the disk they sit
     /// on: a container that reaches the share gets only these.

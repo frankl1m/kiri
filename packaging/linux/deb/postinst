@@ -40,6 +40,44 @@ link_plugins() {
     fi
   done
 }
+# If an AppImage previously installed its unit under /etc/systemd/system/kiri.service
+# pointing at /usr/local/bin/kiri (with standard kiri group, not a custom WSL unit),
+# remove that shadow unit and the AppImage-managed /usr/local copies so the packaged
+# unit and /usr/bin/kiri take over cleanly. Hand-written units and third-party or
+# standalone Kiri Forge binaries are left alone.
+APPIMAGE_REPLACED=0
+APPIMAGE_REENABLE=0
+take_over_from_appimage() {
+  [ -f /etc/systemd/system/kiri.service ] || return 0
+  grep -qx 'ExecStart=/usr/local/bin/kiri daemon' /etc/systemd/system/kiri.service 2>/dev/null || return 0
+  grep -qx 'Environment=KIRI_SOCKET_GROUP=kiri' /etc/systemd/system/kiri.service 2>/dev/null || return 0
+  echo "Kiri: replacing AppImage service (/etc/systemd/system/kiri.service) with packaged service."
+  if [ "$(readlink /etc/systemd/system/multi-user.target.wants/kiri.service 2>/dev/null)" = /etc/systemd/system/kiri.service ]; then
+    APPIMAGE_REENABLE=1
+  fi
+  rm -f /etc/systemd/system/kiri.service
+  rm -f /usr/local/bin/kiri /usr/local/bin/kiri-init
+  # Remove kiri-forge / kfg only when AppImage-owned (symlink to kiri, or identical to packaged binary).
+  if [ "$(readlink /usr/local/bin/kiri-forge 2>/dev/null)" = kiri ] \
+     || { [ -f /usr/bin/kiri-forge ] && cmp -s /usr/local/bin/kiri-forge /usr/bin/kiri-forge 2>/dev/null; }; then
+    rm -f /usr/local/bin/kiri-forge
+    if [ "$(readlink /usr/local/bin/kfg 2>/dev/null)" = kiri-forge ]; then
+      rm -f /usr/local/bin/kfg
+    fi
+  fi
+  # Clean AppImage's bundled docker CLI only when this package ships its own CLI (not kiri-lite).
+  if [ -x /usr/libexec/kiri/docker ]; then
+    for l in /usr/local/bin/docker /usr/local/lib/docker/cli-plugins/docker-compose /usr/local/lib/docker/cli-plugins/docker-buildx; do
+      case "$(readlink "$l" 2>/dev/null)" in /usr/local/lib/kiri/cli/*) rm -f "$l" ;; esac
+    done
+    rm -rf /usr/local/lib/kiri/cli
+    rmdir /usr/local/lib/kiri 2>/dev/null || true
+  fi
+  if [ -f /usr/lib/NetworkManager/conf.d/kiri.conf ] && [ -f /etc/NetworkManager/conf.d/kiri.conf ]; then
+    rm -f /etc/NetworkManager/conf.d/kiri.conf
+  fi
+  APPIMAGE_REPLACED=1
+}
 # A `kiri` that comes before /usr/bin on PATH runs instead of this package's:
 # often an older Kiri from a script or manual install. Not ours to delete.
 stale_kiri() {
@@ -74,32 +112,37 @@ case "$1" in
     if [ -d /run/systemd/system ] && systemctl is-active -q NetworkManager.service; then
       nmcli general reload conf >/dev/null 2>&1 || true
     fi
+    take_over_from_appimage
     # The engine isn't started or enabled here: it starts when someone sets
     # Kiri up (the window's Allow access, or `kiri host-access`, which runs
     # `systemctl enable --now kiri`). Installing alone runs nothing.
     if [ -d /run/systemd/system ]; then
       systemctl daemon-reload || true
-      # An upgrade ($2 is the version it replaced) restarts a running engine
-      # on the new binary, as the Mac and Windows apps do after an update.
-      # In Kubernetes node mode, check keeper protocols first (design.md K11/3p):
+      if [ "$APPIMAGE_REENABLE" = 1 ]; then
+        systemctl reenable kiri.service >/dev/null 2>&1 || true
+      fi
+      # An upgrade ($2 is the version it replaced) or AppImage takeover restarts
+      # a running engine on the new binary, as the Mac and Windows apps do after
+      # an update. In Kubernetes node mode, check keeper protocols first (design.md K11/3p):
       # - same protocol: try-restart (running pods survive in their keepers)
       # - protocol bump: leave the old Kiri running and print drain steps
-      if [ -n "${2:-}" ] && systemctl is-active -q kiri.service; then
+      if { [ -n "${2:-}" ] || [ "$APPIMAGE_REPLACED" = 1 ]; } && systemctl is-active -q kiri.service; then
+        prev="${2:-AppImage}"
         if grep -Eq '^[[:space:]]*node[[:space:]]*=[[:space:]]*true([[:space:]]|#|$)' /etc/kiri/cri.toml 2>/dev/null; then
           if /usr/bin/kiri keeper check >/dev/null 2>&1; then
-            echo "Kiri is upgraded from $2 (node mode, compatible keeper protocol): restarting daemon (pods stay running)."
+            echo "Kiri is upgraded from $prev (node mode, compatible keeper protocol): restarting daemon (pods stay running)."
             rm -f /run/kiri-keeper/upgrade-pending 2>/dev/null || true
             systemctl try-restart kiri.service || echo "  The engine didn't restart: sudo systemctl restart kiri"
           else
-            echo "Kiri is upgraded from $2, but running pod keepers use a different protocol."
+            echo "Kiri is upgraded from $prev, but running pod keepers use a different protocol."
             echo "Leaving the existing Kiri running so pods stay up. Drain this node, then restart keepers:"
             echo "  kubectl drain <node> --ignore-daemonsets"
             echo "  sudo kiri keeper restart"
             mkdir -p /run/kiri-keeper 2>/dev/null || true
-            printf 'upgraded_from=%s\n' "$2" > /run/kiri-keeper/upgrade-pending 2>/dev/null || true
+            printf 'upgraded_from=%s\n' "$prev" > /run/kiri-keeper/upgrade-pending 2>/dev/null || true
           fi
         else
-          echo "Kiri is upgraded from $2: restarting the engine on the new version."
+          echo "Kiri is upgraded from $prev: restarting the engine on the new version."
           systemctl try-restart kiri.service || echo "  The engine didn't restart: sudo systemctl restart kiri"
         fi
       fi

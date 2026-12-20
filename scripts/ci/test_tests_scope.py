@@ -35,6 +35,7 @@ BASE = {
     "crates/kiri/key.rs": "fn key() {}\n",
     "crates/kiri/src/main.rs": """\
 mod shared;
+mod daemon;
 #[cfg(target_os = "macos")]
 mod apple;
 #[cfg(windows)]
@@ -116,6 +117,9 @@ fn with_cfg_attr() {
 fn last() {}
 """,
     "crates/kiri/src/apple.rs": "pub fn a() {}\nmod container;\n",
+    "crates/kiri/src/daemon/mod.rs": 'pub mod vmlink;\n#[cfg(target_os = "macos")]\npub mod mac;\n',
+    "crates/kiri/src/daemon/vmlink.rs": "// vmlink comment\npub fn ping() -> i32 { 1 }\n",
+    "crates/kiri/src/daemon/mac.rs": "pub fn vm() -> i32 { 1 }\n",
     "crates/kiri/src/apple/container.rs": "pub fn c() {}\n",
     "crates/kiri/src/wsl.rs": "pub fn w() {}\n",
     "crates/kiri/src/unixy.rs": "pub fn u() {}\n",
@@ -154,8 +158,10 @@ fn main() {
     "brand/kiri.ico": "ico\n",
     "README.md": "# Kiri\n",
     "guest/kernel/kiri.config": "CONFIG_X=y\n",
+    "guest/kernel/build.sh": "#!/bin/sh\necho build\n",
     "contrib/windows/kiri.ps1": "Write-Host hi\n",
     "tests/e2e.sh": "#!/bin/bash\nt hello\n",
+    "tests/linux-host.sh": "#!/bin/bash\nt hello\n",
     "tests/regressions.tsv": "hello\t#1\tbroke\n",
     "tests/ui/test.py": "print(1)\n",
 }
@@ -417,6 +423,35 @@ class NotRust(unittest.TestCase):
             out, res = run({gate_script: "#!/usr/bin/env python3\n"})
             self.assertTrue(res["scripts"], gate_script)
             self.assertEqual({s for s in ts.SYSTEMS if res[s]}, set(), gate_script)
+
+    def test_kernel_changes_start_kernel_build(self):
+        out, res = run({"guest/kernel/kiri.config": "CONFIG_Y=y\n"})
+        self.assertTrue(res["kernel"])
+        self.assertEqual({s for s in ts.SYSTEMS if res[s]}, set())
+        out, res = run({"guest/kernel/patches/0019-fix.patch": "diff\n"})
+        self.assertTrue(res["kernel"])
+        self.assertTrue(res["scripts"])
+        out, res = run({"guest/kernel/build.sh": "#!/bin/sh\necho ok\n"})
+        self.assertTrue(res["kernel"])
+        self.assertTrue(res["scripts"])
+        out, res = run({"README.md": "# K\n"})
+        self.assertFalse(res["kernel"])
+
+    def test_linux_host_triggers_on_daemon_agent_and_suite(self):
+        out, res = run({"tests/linux-host.sh": "#!/bin/bash\nt hello2\n"})
+        self.assertTrue(res["linux_host_changed"])
+        self.assertTrue(res["suites_changed"])
+        out, res = run({"crates/kiri-init/src/linux/mod.rs": "pub fn main() { 1; }\n"})
+        self.assertTrue(res["linux_host_changed"])
+        out, res = run(edit("crates/kiri/src/daemon/vmlink.rs", "1", "2"))
+        self.assertTrue(res["linux_host_changed"])
+        # Comment-only or macOS-only daemon edits should not trigger linux-host.
+        out, res = run(edit("crates/kiri/src/daemon/vmlink.rs", "// vmlink comment", "// updated comment"))
+        self.assertFalse(res["linux_host_changed"])
+        out, res = run(edit("crates/kiri/src/daemon/mac.rs", "1", "2"))
+        self.assertFalse(res["linux_host_changed"])
+        out, res = run({"README.md": "# K\n"})
+        self.assertFalse(res["linux_host_changed"])
 
 
 if __name__ == "__main__":

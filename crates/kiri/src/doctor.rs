@@ -119,11 +119,13 @@ fn checks() -> Vec<Check> {
     };
     let mut out = engine_checks(&got, &socket, forwarded, local);
     if !forwarded {
+        let socket_url = format!("unix://{socket}");
         let create = format!(
-            "docker context create {c} --docker host=unix://{socket} && docker context use {c}",
+            "docker context create {c} --docker host={socket_url} && docker context use {c}",
             c = CONTEXT.get()
         );
-        out.insert(1, docker(&ours_unix, &create));
+        let pin = format!("export DOCKER_HOST={socket_url}");
+        out.insert(1, docker(&ours_unix, &create, &pin));
     }
     #[cfg(target_os = "macos")]
     out.push(names(crate::daemon::dns::installed()));
@@ -214,6 +216,7 @@ fn engine_checks(
     }
     out.extend(domains(&got[3]));
     out.extend(storage(&got[2]));
+    out.extend(nested_virtualization_check(&got[2]));
     out
 }
 
@@ -317,6 +320,38 @@ fn storage(info: &Answer) -> Option<Check> {
     }
 }
 
+#[cfg(any(unix, test))]
+/// Nested virtualization (`/dev/kvm` inside the macOS VM, #1437): reported when
+/// enabled in `vm.json` / `KIRI_NESTED_VIRTUALIZATION` so unsupported Macs or
+/// pending restarts explain clearly why `/dev/kvm` is absent.
+fn nested_virtualization_check(info: &Answer) -> Option<Check> {
+    let Some(Ok(i)) = info else { return None };
+    let configured = i["KiriNestedVirtualizationConfigured"].as_bool()?;
+    if !configured {
+        return None;
+    }
+    let supported = i["KiriNestedVirtualizationSupported"].as_bool().unwrap_or(false);
+    if !supported {
+        let reason = i["KiriNestedVirtualizationReason"]
+            .as_str()
+            .unwrap_or("requires Apple M3 or newer and macOS 15 or newer");
+        return Some(check(
+            "nested-virt",
+            Status::Warn,
+            format!("enabled in vm.json, but unsupported on this Mac ({reason}); /dev/kvm is unavailable"),
+        ));
+    }
+    if i["KiriVmAwake"] == true {
+        if i["KiriNestedVirtualization"] == true {
+            Some(check("nested-virt", Status::Ok, "enabled (/dev/kvm available with --device /dev/kvm)"))
+        } else {
+            Some(check("nested-virt", Status::Warn, "enabled in vm.json; restart Kiri to enable /dev/kvm"))
+        }
+    } else {
+        Some(check("nested-virt", Status::Ok, "enabled (applies on next VM start)"))
+    }
+}
+
 /// macOS sends `*.kiri.local` lookups to Kiri only with its resolver file.
 #[cfg(any(target_os = "macos", test))]
 fn names(installed: bool) -> Check {
@@ -335,11 +370,16 @@ fn names(installed: bool) -> Check {
 
 /// Whether a docker host is this Kiri's socket: `Some(false)` only when
 /// both are local sockets and resolve to different files (another Kiri,
-/// such as the installed one next to Kiri Dev). On Linux, a root daemon
+/// such as the installed one next to Kiri Dev), or when it is a Windows
+/// named pipe, which a Linux `docker` in WSL sees through the contexts it
+/// shares with Windows but can't use. On Linux, a root daemon
 /// without `KIRI_SOCKET` binds both `/run/kiri/docker.sock` and
 /// `~/.kiri/run/docker.sock`, so both belong to this Kiri.
 #[cfg(unix)]
 fn ours_unix(host: &str) -> Option<bool> {
+    if host.starts_with("npipe:") {
+        return Some(false);
+    }
     let raw = std::path::Path::new(host.strip_prefix("unix://")?);
     let theirs = std::fs::canonicalize(raw).ok()?;
     let ours = std::fs::canonicalize(crate::client::socket().ok()?).ok()?;
@@ -373,7 +413,7 @@ enum Reached {
 
 /// Which engine plain `docker` reaches, asked of docker itself, so a
 /// context, DOCKER_HOST and a packaged wrapper count as they do for the user.
-fn docker(ours: &dyn Fn(&str) -> Option<bool>, create: &str) -> Check {
+fn docker(ours: &dyn Fn(&str) -> Option<bool>, create: &str, pin: &str) -> Check {
     let until = Instant::now() + DOCKER_WAIT;
     let docker = || {
         let mut c = Command::new("docker");
@@ -443,15 +483,23 @@ fn docker(ours: &dyn Fn(&str) -> Option<bool>, create: &str) -> Check {
         .as_ref()
         .map_or((None, None), |(n, h)| (Some(n.as_str()), Some(h.as_str())));
     let host = env_host.as_deref().or(ctx_host);
-    let ours = host.and_then(ours);
-    let have_ours = || {
+    let is_ours = ours;
+    let ours = host.and_then(is_ours);
+    let kiri_host = || {
         run_for(
-            docker().args(["context", "inspect", CONTEXT.get()]),
+            docker().args([
+                "context",
+                "inspect",
+                "--format",
+                "{{.Endpoints.docker.Host}}",
+                CONTEXT.get(),
+            ]),
             Instant::now() + Duration::from_secs(2),
         )
         .ok()
         .flatten()
-        .is_some_and(|r| r.ok)
+        .filter(|r| r.ok)
+        .map(|r| first_line(&text(&r.out)).to_owned())
     };
     let fix = match pinned {
         Some(var) => format!("unset {var}, or point it at Kiri"),
@@ -459,10 +507,20 @@ fn docker(ours: &dyn Fn(&str) -> Option<bool>, create: &str) -> Check {
         None if ours != Some(false) && matches!(reached, Reached::Server(ref n) if n == "Kiri") => {
             String::new()
         }
-        None if have_ours() => format!("docker context use {}", CONTEXT.get()),
-        None => create.to_owned(),
+        None => context_fix(kiri_host().map(|h| is_ours(&h)), create, pin),
     };
     docker_verdict(&reached, &why, name, host, pinned, ours, &fix)
+}
+
+/// What to run when plain `docker` misses Kiri, given whether Kiri's context
+/// exists and points at this Kiri: use it, pin `DOCKER_HOST` when the name is
+/// taken by a host this `docker` can't use, or create it.
+fn context_fix(kiri_context: Option<Option<bool>>, create: &str, pin: &str) -> String {
+    match kiri_context {
+        Some(Some(false)) => pin.to_owned(),
+        Some(_) => format!("docker context use {}", CONTEXT.get()),
+        None => create.to_owned(),
+    }
 }
 
 fn docker_verdict(
@@ -480,7 +538,8 @@ fn docker_verdict(
         (None, None) => "context unknown".into(),
     };
     // Already pointed at Kiri: no answer then is the engine's trouble, not docker's.
-    let at_kiri = ours == Some(true) || (pinned.is_none() && context == Some(CONTEXT.get()));
+    let at_kiri = ours == Some(true)
+        || (pinned.is_none() && context == Some(CONTEXT.get()) && ours != Some(false));
     match reached {
         Reached::Server(n) if n == "Kiri" && ours == Some(false) => check(
             "docker",
@@ -629,15 +688,14 @@ const FORWARD_SCRIPT: &str = r#"export HOME=/var/lib/kiri-daemon KIRI_DOCTOR_FOR
 #[cfg(windows)]
 fn checks() -> Vec<Check> {
     let mut out = engine_from_wsl();
+    // Nothing is told apart here (`ours` is always None), so there's no pin to suggest.
+    let use_context = format!(
+        "docker context use {} (Kiri creates it at start)",
+        CONTEXT.get()
+    );
     out.insert(
         1.min(out.len()),
-        docker(
-            &|_| None,
-            &format!(
-                "docker context use {} (Kiri creates it at start)",
-                CONTEXT.get()
-            ),
-        ),
+        docker(&|_| None, &use_context, &use_context),
     );
     out
 }
@@ -929,6 +987,56 @@ mod tests {
     }
 
     #[test]
+    fn nested_virtualization_doctor_check_covers_configured_unsupported_and_pending() {
+        assert_eq!(nested_virtualization_check(&ok(json!({}))), None);
+        assert_eq!(
+            nested_virtualization_check(&ok(json!({
+                "KiriNestedVirtualizationConfigured": false,
+                "KiriNestedVirtualizationSupported": true,
+            }))),
+            None
+        );
+        let unsupported = nested_virtualization_check(&ok(json!({
+            "KiriNestedVirtualizationConfigured": true,
+            "KiriNestedVirtualizationSupported": false,
+            "KiriNestedVirtualizationReason": "requires Apple M3 or newer and macOS 15 or newer",
+        })))
+        .unwrap();
+        assert_eq!(unsupported.status, Status::Warn);
+        assert!(unsupported.detail.contains("unsupported on this Mac"), "{}", unsupported.detail);
+
+        let pending = nested_virtualization_check(&ok(json!({
+            "KiriNestedVirtualizationConfigured": true,
+            "KiriNestedVirtualizationSupported": true,
+            "KiriVmAwake": true,
+            "KiriNestedVirtualization": false,
+        })))
+        .unwrap();
+        assert_eq!(pending.status, Status::Warn);
+        assert!(pending.detail.contains("restart Kiri"), "{}", pending.detail);
+
+        let active = nested_virtualization_check(&ok(json!({
+            "KiriNestedVirtualizationConfigured": true,
+            "KiriNestedVirtualizationSupported": true,
+            "KiriVmAwake": true,
+            "KiriNestedVirtualization": true,
+        })))
+        .unwrap();
+        assert_eq!(active.status, Status::Ok);
+        assert!(active.detail.contains("/dev/kvm"), "{}", active.detail);
+
+        let asleep = nested_virtualization_check(&ok(json!({
+            "KiriNestedVirtualizationConfigured": true,
+            "KiriNestedVirtualizationSupported": true,
+            "KiriVmAwake": false,
+            "KiriNestedVirtualization": false,
+        })))
+        .unwrap();
+        assert_eq!(asleep.status, Status::Ok);
+        assert!(asleep.detail.contains("next VM start"), "{}", asleep.detail);
+    }
+
+    #[test]
     fn docker_is_ok_only_at_this_kiri_and_its_advice_fits_the_case() {
         let ctx = CONTEXT.get();
         let kiri = Reached::Server("Kiri".into());
@@ -1025,6 +1133,35 @@ mod tests {
             )
             .detail
             .starts_with("`docker` got no answer in 10 s")
+        );
+    }
+
+    #[test]
+    fn wsl_docker_is_not_sent_to_the_windows_named_pipe_context() {
+        let ctx = CONTEXT.get();
+        let pipe = format!("npipe:////./pipe/{ctx}");
+        #[cfg(unix)]
+        assert_eq!(ours_unix(&pipe), Some(false));
+        let (create, pin) = ("create", "export DOCKER_HOST=unix:///run/kiri/docker.sock");
+        assert_eq!(context_fix(Some(Some(false)), create, pin), pin);
+        assert_eq!(
+            context_fix(Some(None), create, pin),
+            format!("docker context use {ctx}")
+        );
+        assert_eq!(context_fix(None, create, pin), create);
+        // Already on that context: it's the context that's wrong, not the engine.
+        let on_pipe = docker_verdict(
+            &Reached::Failed,
+            "Cannot connect",
+            Some(ctx),
+            Some(&pipe),
+            None,
+            Some(false),
+            pin,
+        );
+        assert_eq!(
+            on_pipe.detail,
+            format!("`docker` reaches no engine (context `{ctx}`): Cannot connect; {pin}")
         );
     }
 

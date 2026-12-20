@@ -24,12 +24,12 @@ printf '%s\n' /src/patches/*.patch | sort -r | while IFS= read -r p; do
   patch -p1 -R -s -f --dry-run < "$p" >/dev/null 2>&1 && patch -p1 -R -s < "$p" || true
 done
 for p in /src/patches/*.patch; do
-  patch -p1 -s < "$p"
+  patch -p1 --fuzz=0 -N -s < "$p"
 done
 config=/src/kiri.config
 if [ "$KARCH" = x86_64 ]; then
   config=/tmp/kiri-x86_64.all.config
-  grep -vE '^CONFIG_(ARM|ARM64)_|^CONFIG_(RTC_DRV_PL031|PCI_HOST_GENERIC)=' /src/kiri.config > "$config"
+  grep -vE '^CONFIG_(ARM|ARM64)_|^CONFIG_(RTC_DRV_PL031|PCI_HOST_GENERIC|VIRTUALIZATION|KVM)=' /src/kiri.config > "$config"
   cat /src/kiri-x86_64.config >> "$config"
 fi
 make -s ARCH="$KARCH" CROSS_COMPILE="$cross" allnoconfig KCONFIG_ALLCONFIG="$config"

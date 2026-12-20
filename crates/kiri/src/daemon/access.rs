@@ -2254,11 +2254,9 @@ mod tests {
 
     #[test]
     fn getent_process_handles_status_codes_and_invalid_keys() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("kiri-getent-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let prog = dir.join("fake-getent");
         let touched = dir.join("touched");
         let script = format!(
             "#!/bin/sh\n\
@@ -2283,8 +2281,7 @@ mod tests {
              esac\n",
             touched.display()
         );
-        std::fs::write(&prog, script).unwrap();
-        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let prog = write_test_script(&dir, "fake-getent", &script);
 
         let alice = Account { name: c"alice".to_owned(), uid: 5001, gid: 5001 };
         assert_eq!(getent_account_with(&prog, b"alice").unwrap(), Some(alice));
@@ -2363,6 +2360,15 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, body).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Another test that starts a program just now can hold this file open
+        // for writing until its child execs, and the kernel won't run it until
+        // then ("Text file busy"). Once it has run, it can't happen again.
+        // `--` makes the scripts exit at once.
+        let t0 = Instant::now();
+        while let Err(e) = std::process::Command::new(&path).arg("--").status() {
+            assert!(e.raw_os_error() == Some(libc::ETXTBSY) && t0.elapsed() < Duration::from_secs(10), "{}: {e}", path.display());
+            std::thread::sleep(Duration::from_millis(5));
+        }
         path
     }
 

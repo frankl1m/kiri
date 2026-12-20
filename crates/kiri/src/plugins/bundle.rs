@@ -30,9 +30,8 @@ pub const SIG_FILE: &str = "kiri-plugin.sig";
 /// File extension for distributed Kiri plugin bundles.
 pub const KPKG_EXT: &str = "kpkg";
 
-/// Canonical Plugin Directory feed and hosted root public key URLs.
+/// Canonical Plugin Directory feed URL.
 pub const DIRECTORY_INDEX_URL: &str = "https://runkiri.com/plugins/index.json";
-pub const DIRECTORY_PUBKEY_URL: &str = "https://runkiri.com/.well-known/kiri-plugins.pub";
 
 /// Kiri Directory root Ed25519 public keys pinned in the binary (active + standby).
 pub const DIRECTORY_ROOT_PUBKEYS: &[&str] = &[
@@ -347,9 +346,9 @@ pub(crate) fn catalog_bundle_ref(entry: &serde_json::Value, chip: &str) -> Resul
     Ok((file, text(entry, "sha256")))
 }
 
-/// Download a `.kpkg` bundle by plugin id from the verified official directory
-/// into a temporary file, verifying its size and expected SHA-256 (when listed).
-pub fn download_catalog_bundle(plugin_id: &str) -> Result<PathBuf, String> {
+/// Download a `.kpkg` bundle by plugin id from the verified official directory,
+/// verifying its size and expected SHA-256 (when listed), and return the raw bytes.
+pub fn download_catalog_bundle_bytes(plugin_id: &str) -> Result<Vec<u8>, String> {
     if !super::manifest::valid_id(plugin_id) {
         return Err(format!("invalid plugin id \"{plugin_id}\""));
     }
@@ -395,6 +394,13 @@ pub fn download_catalog_bundle(plugin_id: &str) -> Result<PathBuf, String> {
             return Err(format!("bundle digest mismatch for {plugin_id}: expected {want}, got {got}"));
         }
     }
+    Ok(bytes)
+}
+
+/// Download a `.kpkg` bundle by plugin id from the verified official directory
+/// into a temporary file, verifying its size and expected SHA-256 (when listed).
+pub fn download_catalog_bundle(plugin_id: &str) -> Result<PathBuf, String> {
+    let bytes = download_catalog_bundle_bytes(plugin_id)?;
     let tmp = std::env::temp_dir().join(format!("kiri-catalog-{plugin_id}-{}.{KPKG_EXT}", std::process::id()));
     fs::write(&tmp, &bytes).map_err(|e| format!("failed to write temporary bundle: {e}"))?;
     Ok(tmp)
@@ -462,7 +468,7 @@ pub fn extract_kpkg(kpkg_path: &Path, dst_dir: &Path) -> Result<(), String> {
     let gz = GzDecoder::new(f);
     let mut archive = tar::Archive::new(gz.take(MAX_KPKG_EXTRACTED_BYTES + 1));
 
-    fs::create_dir_all(dst_dir)
+    create_staging_dir_all(dst_dir, Path::new(""))
         .map_err(|e| format!("can't create staging dir: {e}"))?;
 
     let mut file_count = 0usize;
@@ -497,7 +503,7 @@ pub fn extract_kpkg(kpkg_path: &Path, dst_dir: &Path) -> Result<(), String> {
 
         if etype.is_dir() {
             if !rel.as_os_str().is_empty() {
-                fs::create_dir_all(dst_dir.join(&rel))
+                create_staging_dir_all(dst_dir, &rel)
                     .map_err(|e| format!("can't create dir in staging: {e}"))?;
             }
             continue;
@@ -523,10 +529,11 @@ pub fn extract_kpkg(kpkg_path: &Path, dst_dir: &Path) -> Result<(), String> {
         }
 
         let out_path = dst_dir.join(&rel);
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent)
+        if let Some(parent_rel) = rel.parent() && !parent_rel.as_os_str().is_empty() {
+            create_staging_dir_all(dst_dir, parent_rel)
                 .map_err(|e| format!("can't create parent dir: {e}"))?;
         }
+        let executable = entry.header().mode().ok().is_some_and(|m| (m & 0o111) != 0);
         let mut buf = Vec::with_capacity(size.min(1 << 20) as usize);
         let mut limited = (&mut entry).take(MAX_KPKG_EXTRACTED_BYTES - (total_bytes - size) + 1);
         limited
@@ -535,25 +542,63 @@ pub fn extract_kpkg(kpkg_path: &Path, dst_dir: &Path) -> Result<(), String> {
         if (buf.len() as u64) > MAX_KPKG_EXTRACTED_BYTES {
             return Err(".kpkg exceeds 64 MB extracted size limit".into());
         }
-        write_new_file_nofollow(&out_path, &buf)?;
+        write_new_file_nofollow(&out_path, &buf, executable)?;
     }
     Ok(())
 }
 
-fn write_new_file_nofollow(path: &Path, data: &[u8]) -> Result<(), String> {
+/// Create `root` and every directory component of `rel` inside it with explicit
+/// `0755` permissions on Unix so a stricter daemon umask (such as
+/// `kiri.service`'s `UMask=0027`) does not leave container plugin build-context
+/// directories `0750` and untraversable by non-root plugin containers.
+fn create_staging_dir_all(root: &Path, rel: &Path) -> io::Result<()> {
+    fs::create_dir_all(root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(root, fs::Permissions::from_mode(0o755))?;
+    }
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        if let Component::Normal(part) = comp {
+            cur.push(part);
+            fs::create_dir_all(&cur)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&cur, fs::Permissions::from_mode(0o755))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_new_file_nofollow(path: &Path, data: &[u8], executable: bool) -> Result<(), String> {
     use std::io::Write;
     let mut opts = fs::OpenOptions::new();
     opts.create_new(true).write(true);
     #[cfg(unix)]
+    let mode = if executable { 0o755 } else { 0o644 };
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o644).custom_flags(libc::O_NOFOLLOW);
+        opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
     }
     let mut f = opts
         .open(path)
         .map_err(|e| format!("can't create extracted file {}: {e}", path.display()))?;
     f.write_all(data)
         .map_err(|e| format!("can't write extracted file {}: {e}", path.display()))?;
+    // Apply exact mode via fchmod on the open descriptor so a stricter daemon
+    // umask (such as kiri.service's UMask=0027) does not leave files 0640 and
+    // unreadable inside non-root container plugin builds.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("can't set permissions on extracted file {}: {e}", path.display()))?;
+    }
+    let _ = executable;
     Ok(())
 }
 
@@ -813,5 +858,60 @@ mod tests {
         assert!(verify_index_bytes(idx_bytes, &bad_sig_json, &[root_pub.as_str()]).is_err());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_kpkg_sets_world_readable_modes_under_strict_umask_0027() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+
+        const CHILD_ENV: &str = "KIRI_TEST_KPKG_UMASK_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let root = std::env::temp_dir().join(format!("kiri-kpkg-umask-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let src = make_sample_dir(&root, "umask-demo");
+            fs::create_dir_all(src.join("certs")).unwrap();
+            fs::write(src.join("certs/ca-certificates.crt"), b"---BEGIN CERT---\n").unwrap();
+            fs::set_permissions(src.join("certs/ca-certificates.crt"), fs::Permissions::from_mode(0o644)).unwrap();
+            fs::create_dir_all(src.join("bin")).unwrap();
+            fs::write(src.join("bin/run.sh"), b"#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(src.join("bin/run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+
+            let kpkg = root.join("umask-demo-1.0.0.kpkg");
+            pack_dir(&src, Some(&kpkg), None).expect("pack");
+
+            let out = root.join("extracted");
+            extract_kpkg(&kpkg, &out).expect("extract under umask 0027");
+
+            let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&out), 0o755, "staging root must be 0755 under umask 0027");
+            assert_eq!(mode(&out.join("certs")), 0o755, "nested dir must be 0755 under umask 0027");
+            assert_eq!(mode(&out.join("certs/ca-certificates.crt")), 0o644, "non-exec file must be 0644 under umask 0027");
+            assert_eq!(mode(&out.join("bin/run.sh")), 0o755, "exec file must preserve 0755 under umask 0027");
+
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.arg("--exact")
+            .arg("plugins::bundle::tests::extract_kpkg_sets_world_readable_modes_under_strict_umask_0027")
+            .arg("--nocapture")
+            .env(CHILD_ENV, "1");
+        // SAFETY: libc::umask is async-signal-safe and mutates only the child's umask.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::umask(0o027);
+                Ok(())
+            });
+        }
+        let out = cmd.output().expect("spawn umask child");
+        assert!(
+            out.status.success(),
+            "umask 0027 child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

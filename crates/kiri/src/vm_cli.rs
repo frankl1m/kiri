@@ -15,14 +15,19 @@ use crate::client;
 use crate::daemon::engine;
 
 const USAGE: &str = "\
-usage: kiri vm [status]                      VM networking settings and running state
-       kiri vm set --shared-nat on|off       toggle macOS shared NAT (InternetSharing) in vm.json";
+usage: kiri vm [status]                                VM settings and running state
+       kiri vm set [--shared-nat on|off] [--userspace-nat on|off] [--nested-virtualization on|off]
+                                                       configure macOS VM settings in vm.json";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Cmd {
     Help,
     Status,
-    Set { shared_nat: bool },
+    Set {
+        shared_nat: Option<bool>,
+        userspace_nat: Option<bool>,
+        nested_virtualization: Option<bool>,
+    },
 }
 
 fn parse_on_off(flag: &str, v: Option<&str>) -> Result<bool, String> {
@@ -37,19 +42,23 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
         Some("-h" | "--help" | "help") if args.len() == 1 => Ok(Cmd::Help),
         Some("set") => {
             let mut shared_nat = None;
+            let mut userspace_nat = None;
+            let mut nested_virtualization = None;
             let mut it = args[1..].iter().map(String::as_str);
             while let Some(a) = it.next() {
                 let (flag, inline) = a.split_once('=').map_or((a, None), |(f, v)| (f, Some(v)));
                 match flag {
                     "--shared-nat" => shared_nat = Some(parse_on_off(flag, inline.or_else(|| it.next()))?),
+                    "--userspace-nat" => userspace_nat = Some(parse_on_off(flag, inline.or_else(|| it.next()))?),
+                    "--nested-virtualization" => nested_virtualization = Some(parse_on_off(flag, inline.or_else(|| it.next()))?),
                     "-h" | "--help" => return Ok(Cmd::Help),
                     _ => return Err(USAGE.into()),
                 }
             }
-            match shared_nat {
-                Some(v) => Ok(Cmd::Set { shared_nat: v }),
-                None => Err(USAGE.into()),
+            if shared_nat.is_none() && userspace_nat.is_none() && nested_virtualization.is_none() {
+                return Err(USAGE.into());
             }
+            Ok(Cmd::Set { shared_nat, userspace_nat, nested_virtualization })
         }
         _ => Err(USAGE.into()),
     }
@@ -71,9 +80,17 @@ fn read_vm_json(path: &Path) -> io::Result<Value> {
     }
 }
 
-fn save_shared_nat(path: &Path, enabled: bool) -> io::Result<Value> {
+fn save_vm_settings(path: &Path, shared_nat: Option<bool>, userspace_nat: Option<bool>, nested_virtualization: Option<bool>) -> io::Result<Value> {
     let mut cfg = read_vm_json(path)?;
-    cfg["shared_nat"] = json!(enabled);
+    if let Some(enabled) = shared_nat {
+        cfg["shared_nat"] = json!(enabled);
+    }
+    if let Some(enabled) = userspace_nat {
+        cfg["userspace_nat"] = json!(enabled);
+    }
+    if let Some(enabled) = nested_virtualization {
+        cfg["nested_virtualization"] = json!(enabled);
+    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -82,38 +99,97 @@ fn save_shared_nat(path: &Path, enabled: bool) -> io::Result<Value> {
     Ok(cfg)
 }
 
+#[cfg(test)]
+fn save_shared_nat(path: &Path, enabled: bool) -> io::Result<Value> {
+    save_vm_settings(path, Some(enabled), None, None)
+}
+
 /// Saves `shared_nat` in `~/.kiri/vm.json` while preserving other keys (`cpus`,
-/// `memory_mib`, `disk_gb`). Used by Settings → Network.
+/// `memory_mib`, `disk_gb`, `nested_virtualization`). Used by Settings -> Network.
 pub(crate) fn set_shared_nat(enabled: bool) -> io::Result<()> {
     let path = engine::resources_path().ok_or_else(|| io::Error::other("HOME is not set"))?;
-    save_shared_nat(&path, enabled).map(|_| ())
+    save_vm_settings(&path, Some(enabled), None, None).map(|_| ())
 }
 
 fn on_off(b: bool) -> &'static str {
     if b { "on" } else { "off" }
 }
 
-fn format_status(configured: Option<bool>, env_override: Option<bool>, path: &Path, info: Option<&Value>) -> String {
-    let effective = env_override.or(configured).unwrap_or(true);
-    let mut out = format!("shared NAT: {}", on_off(effective));
-    if env_override.is_some() {
+/// `userspace` is `userspace_nat` as `(vm.json, KIRI_USERSPACE_NAT)`.
+#[allow(clippy::too_many_arguments)]
+fn format_status(
+    configured_nat: Option<bool>,
+    env_nat: Option<bool>,
+    userspace: (Option<bool>, Option<bool>),
+    configured_nested: Option<bool>,
+    env_nested: Option<bool>,
+    nested_supported: bool,
+    nested_reason: &str,
+    path: &Path,
+    info: Option<&Value>,
+) -> String {
+    let effective_nat = env_nat.or(configured_nat).unwrap_or(true);
+    let mut out = format!("shared NAT: {}", on_off(effective_nat));
+    if env_nat.is_some() {
         out.push_str(" (set by KIRI_SHARED_NAT)");
-    } else if configured.is_none() {
+    } else if configured_nat.is_none() {
         out.push_str(" (default)");
     }
     out.push('\n');
+
+    let (configured_userspace, env_userspace) = userspace;
+    let effective_userspace = env_userspace.or(configured_userspace).unwrap_or(false);
+    out.push_str(&format!("userspace NAT: {}", on_off(effective_userspace)));
+    if env_userspace.is_some() {
+        out.push_str(" (set by KIRI_USERSPACE_NAT)");
+    } else if configured_userspace.is_none() {
+        out.push_str(" (default)");
+    }
+    if effective_userspace {
+        out.push_str(" - the VM's network card skips shared NAT");
+    }
+    out.push('\n');
+
+    let effective_nested = env_nested.or(configured_nested).unwrap_or(false);
+    out.push_str(&format!("nested virtualization: {}", on_off(effective_nested)));
+    if env_nested.is_some() {
+        out.push_str(" (set by KIRI_NESTED_VIRTUALIZATION)");
+    } else if configured_nested.is_none() {
+        out.push_str(" (default)");
+    }
+    if !nested_supported {
+        out.push_str(&format!(" - unsupported on this Mac ({nested_reason})"));
+    }
+    out.push('\n');
+
     if let Some(info) = info {
         if info["KiriVmAwake"] == true {
             let mode = info["KiriVmUplink"]["mode"].as_str().unwrap_or("");
-            let running_nat = mode != "host-egress";
-            let detail = if running_nat {
+            let running_userspace = info["KiriVmUplink"]["nat"] == "userspace";
+            let running_nat = mode != "host-egress" && !running_userspace;
+            let detail = if running_userspace {
+                "userspace NAT (VZFileHandleNetworkDeviceAttachment)"
+            } else if running_nat {
                 "shared NAT (VZNATNetworkDeviceAttachment)"
             } else {
                 "host egress over vsock (shared NAT off)"
             };
             out.push_str(&format!("running VM: {detail}"));
-            if running_nat != effective {
-                out.push_str(&format!(" — restart Kiri to apply shared NAT {}", on_off(effective)));
+            if running_userspace != effective_userspace {
+                out.push_str(&format!(" - restart Kiri to apply userspace NAT {}", on_off(effective_userspace)));
+            } else if !effective_userspace && running_nat != effective_nat {
+                out.push_str(&format!(" - restart Kiri to apply shared NAT {}", on_off(effective_nat)));
+            }
+            if let Some(running_nested) = info["KiriNestedVirtualization"].as_bool() {
+                if running_nested {
+                    out.push_str(", /dev/kvm enabled");
+                }
+                if nested_supported && running_nested != effective_nested {
+                    out.push_str(&format!(
+                        " - restart Kiri to apply nested virtualization {}",
+                        on_off(effective_nested)
+                    ));
+                }
             }
             out.push('\n');
         } else {
@@ -132,19 +208,63 @@ pub fn run(args: &[String]) -> io::Result<()> {
     }
     let path = engine::resources_path().ok_or_else(|| io::Error::other("HOME is not set"))?;
     let info = client::alive().then(|| client::get_background("/info").ok()).flatten();
-    let env_override = engine::shared_nat_env();
+    let env_nat = engine::shared_nat_env();
+    let env_userspace = engine::userspace_nat_env();
+    let env_nested = engine::nested_virtualization_env();
+    let nested_supported = engine::nested_virtualization_supported();
+    let nested_reason = engine::nested_virtualization_unsupported_reason();
     match cmd {
         Cmd::Help => unreachable!(),
         Cmd::Status => {
-            let configured = read_vm_json(&path).ok().and_then(|v| v["shared_nat"].as_bool());
-            print!("{}", format_status(configured, env_override, &path, info.as_ref()));
+            let cfg = read_vm_json(&path).ok();
+            let configured_nat = cfg.as_ref().and_then(|v| v["shared_nat"].as_bool());
+            let configured_userspace = cfg.as_ref().and_then(|v| v["userspace_nat"].as_bool());
+            let configured_nested = cfg.as_ref().and_then(|v| v["nested_virtualization"].as_bool());
+            print!(
+                "{}",
+                format_status(configured_nat, env_nat, (configured_userspace, env_userspace), configured_nested, env_nested, nested_supported, nested_reason, &path, info.as_ref())
+            );
             Ok(())
         }
-        Cmd::Set { shared_nat } => {
-            save_shared_nat(&path, shared_nat)?;
-            print!("{}", format_status(Some(shared_nat), env_override, &path, info.as_ref()));
-            if env_override.is_some_and(|v| v != shared_nat) {
+        Cmd::Set { shared_nat, userspace_nat, nested_virtualization } => {
+            if userspace_nat.is_some() && !cfg!(target_os = "macos") {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "userspace NAT is only configurable on macOS"));
+            }
+            if nested_virtualization.is_some() && !cfg!(target_os = "macos") {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "nested virtualization is only configurable on macOS; Linux uses /dev/kvm directly",
+                ));
+            }
+            if nested_virtualization == Some(true) && cfg!(target_os = "macos") && !nested_supported {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("nested virtualization is not supported on this Mac ({nested_reason})"),
+                ));
+            }
+            let saved = save_vm_settings(&path, shared_nat, userspace_nat, nested_virtualization)?;
+            print!(
+                "{}",
+                format_status(
+                    saved["shared_nat"].as_bool(),
+                    env_nat,
+                    (saved["userspace_nat"].as_bool(), env_userspace),
+                    saved["nested_virtualization"].as_bool(),
+                    env_nested,
+                    nested_supported,
+                    nested_reason,
+                    &path,
+                    info.as_ref(),
+                )
+            );
+            if let Some(sn) = shared_nat && env_nat.is_some_and(|v| v != sn) {
                 eprintln!("kiri: note: KIRI_SHARED_NAT is set in this environment and takes precedence over vm.json");
+            }
+            if let Some(un) = userspace_nat && env_userspace.is_some_and(|v| v != un) {
+                eprintln!("kiri: note: KIRI_USERSPACE_NAT is set in this environment and takes precedence over vm.json");
+            }
+            if let Some(nv) = nested_virtualization && env_nested.is_some_and(|v| v != nv) {
+                eprintln!("kiri: note: KIRI_NESTED_VIRTUALIZATION is set in this environment and takes precedence over vm.json");
             }
             Ok(())
         }
@@ -167,10 +287,24 @@ mod tests {
         assert_eq!(parse(&args("--help")), Ok(Cmd::Help));
         assert_eq!(parse(&args("-h")), Ok(Cmd::Help));
         assert_eq!(parse(&args("help")), Ok(Cmd::Help));
-        assert_eq!(parse(&args("set --shared-nat off")), Ok(Cmd::Set { shared_nat: false }));
-        assert_eq!(parse(&args("set --shared-nat on")), Ok(Cmd::Set { shared_nat: true }));
-        assert_eq!(parse(&args("set --shared-nat=false")), Ok(Cmd::Set { shared_nat: false }));
-        assert_eq!(parse(&args("set --shared-nat=1")), Ok(Cmd::Set { shared_nat: true }));
+        assert_eq!(parse(&args("set --shared-nat off")), Ok(Cmd::Set { shared_nat: Some(false), userspace_nat: None, nested_virtualization: None }));
+        assert_eq!(parse(&args("set --shared-nat on")), Ok(Cmd::Set { shared_nat: Some(true), userspace_nat: None, nested_virtualization: None }));
+        assert_eq!(parse(&args("set --shared-nat=false")), Ok(Cmd::Set { shared_nat: Some(false), userspace_nat: None, nested_virtualization: None }));
+        assert_eq!(parse(&args("set --shared-nat=1")), Ok(Cmd::Set { shared_nat: Some(true), userspace_nat: None, nested_virtualization: None }));
+        assert_eq!(parse(&args("set --nested-virtualization on")), Ok(Cmd::Set { shared_nat: None, userspace_nat: None, nested_virtualization: Some(true) }));
+        assert_eq!(parse(&args("set --nested-virtualization=off")), Ok(Cmd::Set { shared_nat: None, userspace_nat: None, nested_virtualization: Some(false) }));
+        assert_eq!(
+            parse(&args("set --shared-nat off --nested-virtualization on")),
+            Ok(Cmd::Set { shared_nat: Some(false), userspace_nat: None, nested_virtualization: Some(true) })
+        );
+        assert_eq!(
+            parse(&args("set --userspace-nat on")),
+            Ok(Cmd::Set { shared_nat: None, userspace_nat: Some(true), nested_virtualization: None })
+        );
+        assert_eq!(
+            parse(&args("set --userspace-nat=off")),
+            Ok(Cmd::Set { shared_nat: None, userspace_nat: Some(false), nested_virtualization: None })
+        );
         assert_eq!(parse(&args("set --help")), Ok(Cmd::Help));
     }
 
@@ -178,6 +312,8 @@ mod tests {
     fn rejects_invalid_args() {
         assert_eq!(parse(&args("set --shared-nat")), Err("--shared-nat needs on or off".into()));
         assert_eq!(parse(&args("set --shared-nat maybe")), Err("--shared-nat: expected on or off, got maybe".into()));
+        assert_eq!(parse(&args("set --nested-virtualization")), Err("--nested-virtualization needs on or off".into()));
+        assert_eq!(parse(&args("set --nested-virtualization maybe")), Err("--nested-virtualization: expected on or off, got maybe".into()));
         for bad in ["set", "set --nat off", "status extra", "bogus"] {
             assert!(parse(&args(bad)).unwrap_err().starts_with("usage:"), "{bad}");
         }
@@ -223,28 +359,74 @@ mod tests {
     #[test]
     fn format_status_reflects_defaults_env_and_restart_needed() {
         let path = Path::new("/tmp/vm.json");
-        let def = format_status(None, None, path, None);
+        let reason = "requires Apple M3 or newer and macOS 15 or newer";
+        let def = format_status(None, None, (None, None), None, None, true, reason, path, None);
         assert!(def.contains("shared NAT: on (default)"), "{def}");
+        assert!(def.contains("nested virtualization: off (default)"), "{def}");
+        assert!(def.contains("userspace NAT: off (default)"), "{def}");
 
         let off = format_status(
             Some(false),
             None,
+            (None, None),
+            Some(true),
+            None,
+            true,
+            reason,
             path,
-            Some(&json!({"KiriVmAwake": true, "KiriVmUplink": {"mode": "dhcp"}})),
+            Some(&json!({"KiriVmAwake": true, "KiriVmUplink": {"mode": "dhcp"}, "KiriNestedVirtualization": false})),
         );
         assert!(off.contains("shared NAT: off\n"), "{off}");
         assert!(off.contains("restart Kiri to apply shared NAT off"), "{off}");
+        assert!(off.contains("restart Kiri to apply nested virtualization on"), "{off}");
 
         let aligned = format_status(
             Some(false),
             None,
+            (None, None),
+            Some(true),
+            None,
+            true,
+            reason,
             path,
-            Some(&json!({"KiriVmAwake": true, "KiriVmUplink": {"mode": "host-egress"}})),
+            Some(&json!({"KiriVmAwake": true, "KiriVmUplink": {"mode": "host-egress"}, "KiriNestedVirtualization": true})),
         );
-        assert!(aligned.contains("host egress over vsock (shared NAT off)\n"), "{aligned}");
+        assert!(aligned.contains("host egress over vsock (shared NAT off), /dev/kvm enabled\n"), "{aligned}");
         assert!(!aligned.contains("restart Kiri"), "{aligned}");
 
-        let overridden = format_status(Some(true), Some(false), path, None);
+        // Userspace NAT on, from vm.json; the VM still runs with shared NAT.
+        let userspace = format_status(
+            None,
+            None,
+            (Some(true), None),
+            None,
+            None,
+            true,
+            reason,
+            path,
+            Some(&json!({"KiriVmAwake": true, "KiriVmUplink": {"mode": "dhcp"}})),
+        );
+        assert!(userspace.contains("userspace NAT: on - the VM's network card skips shared NAT\n"), "{userspace}");
+        assert!(userspace.contains("running VM: shared NAT (VZNATNetworkDeviceAttachment) - restart Kiri to apply userspace NAT on"), "{userspace}");
+        let running = format_status(
+            None,
+            None,
+            (None, Some(true)),
+            None,
+            None,
+            true,
+            reason,
+            path,
+            Some(&json!({"KiriVmAwake": true, "KiriVmUplink": {"mode": "dhcp", "nat": "userspace"}})),
+        );
+        assert!(running.contains("userspace NAT: on (set by KIRI_USERSPACE_NAT)"), "{running}");
+        assert!(running.contains("running VM: userspace NAT (VZFileHandleNetworkDeviceAttachment)\n"), "{running}");
+
+        let unsupported = format_status(None, None, (None, None), None, None, false, reason, path, None);
+        assert!(unsupported.contains("unsupported on this Mac (requires Apple M3 or newer and macOS 15 or newer)"), "{unsupported}");
+
+        let overridden = format_status(Some(true), Some(false), (None, None), Some(false), Some(true), true, reason, path, None);
         assert!(overridden.contains("shared NAT: off (set by KIRI_SHARED_NAT)"), "{overridden}");
+        assert!(overridden.contains("nested virtualization: on (set by KIRI_NESTED_VIRTUALIZATION)"), "{overridden}");
     }
 }

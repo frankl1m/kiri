@@ -40,6 +40,7 @@ const P = {
   actPage: 1,           // page on screen when the window holds every line itself (actLocal)
   actSize: 15,          // lines a page
   actSeq: 0,            // number of the last page asked of the engine; only its reply is shown
+  promptReq: 0,         // monotonic id for in-flight directory install prompts
   actWant: null,        // { pid, f, scope, page, size } of that request
   actShown: null,       // { scope, offset, size, total } of the engine page in P.activity
   actLocal: false,      // the last reply was every line, with no total: page and filter here
@@ -54,7 +55,8 @@ const P = {
 
 const plEsc = (s) => esc(String(s ?? ""));
 const ic = (name, cls = "i") => `<svg class="${cls}" viewBox="0 0 256 256" aria-hidden="true"><path d="${PH[name] || PH.plug}"/></svg>`;
-const enabled = () => P.list.filter((p) => p.on);
+const pluginsOn = () => !!(typeof prefs !== "undefined" && prefs.pluginsEnabled === true);
+const enabled = () => (pluginsOn() ? P.list.filter((p) => p.on) : []);
 const ctrOf = (id) => (ui.containers || []).find((c) => c.Id === id || c.Names?.[0] === "/" + id);
 const cname = (c) => (c?.Names?.[0] || c?.Id?.slice(0, 12) || "").replace(/^\//, "");
 
@@ -354,6 +356,11 @@ tr:hover .shs .pick,.shs .pick.on,.shs.open .pick{opacity:1}
 .settings-body > .pane.plx{max-width:760px;gap:18px}
 .settings-body > .pane.plx.wide{max-width:900px}
 .plx-ph{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.plx-ph .plx-ttl{display:flex;align-items:center;gap:6px}
+.plx-beta{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:8px;border:1px solid color-mix(in srgb, var(--sun) 35%, var(--line));background:color-mix(in srgb, var(--sun) 8%, var(--panel));color:var(--muted);font-size:var(--fs-small);line-height:1.45}
+.plx-beta b{color:var(--sun-text);font-weight:600}
+.plx-beta .link{display:inline;padding:0;border:0;background:none;color:var(--blue-light);font:inherit;cursor:pointer;text-decoration:none}
+.plx-beta .link:hover{text-decoration:underline}
 .plx-more{width:26px;height:26px;border:0;border-radius:6px;background:none;color:var(--faint);font:600 var(--fs-head)/1 var(--ui-font);cursor:pointer;flex:none}
 .plx-more:hover{background:var(--row-hover);color:var(--text)}
 .plx .pltop{margin:0}
@@ -792,6 +799,7 @@ function renderSidebar() {
 }
 
 function openPluginsManager(subTab) {
+  if (!pluginsOn()) return;
   if (subTab) P.mgrTab = subTab;
   P.page = null;
   P.set = "__manager__";
@@ -802,6 +810,7 @@ function openPluginsManager(subTab) {
 }
 
 function openPluginPage(key) {
+  if (!pluginsOn()) return;
   dropSecretsExcept(""); // leaving a plugin's Settings for one of its pages
   if (key === "plugins" || key.startsWith("plugins:")) {
     return openPluginsManager(key.split(":")[1] || P.mgrTab || "installed");
@@ -890,7 +899,7 @@ const VF_SEAL = `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1l2 1.2
 const vfTick = (on) => (on ? `<span class="plx-vf" title="Signed by its publisher and checked by Kiri">${VF_SEAL}Verified</span>` : "");
 const toneDot = (tone) => (tone && tone !== "plain" ? `<span class="plx-dot ${toneOf(tone)}"></span>` : "");
 const labelOf = (x) => x?.label || x?.name || x?.id || "";
-const toneOf = (t) => (Object.hasOwn(TONE, t) ? TONE[t] : "");
+const toneOf = (t) => (Object.prototype.hasOwnProperty.call(TONE, t) ? TONE[t] : "");
 
 // What the window hides of a plugin: one switch per place in its settings.
 // Kiri hides it; the plugin isn't asked.
@@ -1049,7 +1058,8 @@ function managerHTML(tab) {
 
   const nothing = !yours.length && !secs.length;
   return `<div class="pane plbody plmgr plx">
-    <div class="plx-ph"><h3>Plugins</h3><button type="button" class="plx-more" data-plxmenu="page" aria-label="More">⋯</button></div>
+    <div class="plx-ph"><div class="plx-ttl"><h3>Plugins</h3><span class="tag beta">Closed beta</span></div><button type="button" class="plx-more" data-plxmenu="page" aria-label="More">⋯</button></div>
+    <div class="plx-beta" role="note"><span><b>Closed beta testing:</b> Plugins are still in testing and may change or break. If you hit an issue, please <button type="button" class="link" data-open-site="${FEEDBACK_URL}?title=${encodeURIComponent("Plugins: ")}">report a problem</button>.</span></div>
     <div class="pltop">
       <div class="plsearch">${SEARCH_SVG}<input type="search" data-plsearch value="${plEsc(P.search || "")}" placeholder="Search plugins"></div>
       <div class="plx-seg" role="group" aria-label="Filter plugins">${filters.map(([k, l]) => `<button type="button" aria-pressed="${f === k}" data-plfilter="${k}">${l}</button>`).join("")}</div>
@@ -1977,6 +1987,10 @@ function decorateSettings() {
   const tabs = document.querySelector(".settings .tabs");
   if (!tabs) return;
   tabs.querySelectorAll(".plside, .plset-sub, [data-plset]").forEach((e) => e.remove());
+  if (!pluginsOn()) {
+    if (P.set) { P.set = null; dropSecretsExcept(""); }
+    return;
+  }
 
   const pluginsActive = !!P.set;
   const mgrHtml = `<button data-plset="__manager__" ${pluginsActive ? 'aria-current="true"' : ""} style="display:flex;align-items:center;gap:9px">${ic("plug")}<span>Plugins</span>${enabled().length ? `<span class="count" style="margin-inline-start:auto;color:var(--faint);font-size:var(--fs-small)">${enabled().length}</span>` : ""}</button>`;
@@ -2026,13 +2040,27 @@ function openDialog(html) {
   s.className = "scrim";
   s.id = "pldlg";
   s.innerHTML = html;
-  s.addEventListener("click", (ev) => { if (ev.target === s || ev.target.closest("[data-plclose]")) s.remove(); });
+  s.addEventListener("click", (ev) => {
+    if (ev.target === s || ev.target.closest("[data-plclose]")) {
+      if (s.querySelector("[data-plloading]")) P.promptReq++;
+      s.remove();
+    }
+  });
   document.body.append(s);
 }
 
-function showInstallPrompt(p, sourcePath) {
+function showInstallLoading(p, req) {
+  openDialog(`<div class="plprompt" role="dialog" aria-modal="true" data-plloading="${req}">
+    <div class="h">${plMark(p, 40)}<div><h3>Fetching ${plEsc(p.name || p.id || "plugin")}…</h3><p>Downloading and verifying bundle from the Kiri Plugin Directory…</p></div></div>
+    <div class="f"><span class="grow"></span><button class="btn" data-plclose>Cancel</button></div>
+  </div>`);
+}
+
+function showInstallPrompt(p, sourcePath, dirId = "") {
   const runs = p.runs === "container" ? "runs in a locked-down container" : p.runs === "wasm" ? "runs as WebAssembly, in a sandbox" : "static plugin";
-  const pub = p.publisher ? `${plEsc(p.publisher)} (unverified)` : "local (unverified)";
+  const verified = !!(p.signed || p.verified);
+  const pub = p.publisher ? `${plEsc(p.publisher)}${verified ? " (verified)" : " (unverified)"}` : "local (unverified)";
+  const canInstall = !!(sourcePath || dirId);
   openDialog(`<div class="plprompt" role="dialog" aria-modal="true">
     <div class="h">${plMark(p, 40)}<div><h3>Install ${plEsc(p.name)}?</h3><p>By ${pub} · ${plEsc(p.version || "")} · ${runs}</p></div></div>
     <div class="lbl">It will be able to</div>
@@ -2040,7 +2068,7 @@ function showInstallPrompt(p, sourcePath) {
     <div class="sep"></div>
     <div class="f"><span class="grow">Never: remove containers, read files, the Docker socket or other plugins.</span>
       <button class="btn" data-plclose>Cancel</button>
-      ${sourcePath ? `<button class="btn primary" data-plinstall="${plEsc(sourcePath)}" data-plsha="${plEsc(p.digest || "")}" data-plclose>Install</button>` : `<button class="btn primary" data-plclose>Done</button>`}
+      ${canInstall ? `<button class="btn primary" data-plinstall="${plEsc(sourcePath)}" data-plid="${plEsc(dirId)}" data-plsha="${plEsc(p.digest || "")}" data-plclose>Install</button>` : `<button class="btn primary" data-plclose>Done</button>`}
     </div></div>`);
 }
 
@@ -2559,7 +2587,16 @@ document.addEventListener("click", (ev) => {
     ev.stopPropagation();
     if (typeof closeMenu === "function") closeMenu();
     const p = P.catalog.find((x) => x.id === el.dataset.plcatprompt);
-    if (p) showInstallPrompt(p, p.path || "");
+    if (!p) return;
+    if (p.path) {
+      showInstallPrompt(p, p.path, "");
+    } else if (p.source === "directory" && p.id) {
+      const req = ++P.promptReq;
+      showInstallLoading(p, req);
+      sendPlugin("prompt", p.id, { id: p.id, req: String(req) });
+    } else {
+      showInstallPrompt(p, "", "");
+    }
     return;
   }
   if ((el = t("[data-pladdmenu]"))) {
@@ -2595,8 +2632,11 @@ document.addEventListener("click", (ev) => {
   }
   if ((el = t("[data-plinstall]"))) {
     ev.stopPropagation();
-    if (!el.dataset.plsha) return showNotice("kiri", "Missing plugin digest — reopen install prompt", "bad");
-    return sendPlugin("install", "", { path: el.dataset.plinstall, sha256: el.dataset.plsha });
+    if (!el.dataset.plsha) return showNotice("kiri", "Missing plugin digest - reopen install prompt", "bad");
+    const path = el.dataset.plinstall || "";
+    const pid = el.dataset.plid || "";
+    const body = path ? { path, sha256: el.dataset.plsha } : { id: pid, sha256: el.dataset.plsha };
+    return sendPlugin("install", pid, body);
   }
   if ((el = t("[data-pltoggle]"))) {
     ev.stopPropagation();
@@ -2633,7 +2673,7 @@ document.addEventListener("click", (ev) => {
     if (typeof closeMenu === "function") closeMenu();
     const id = el.dataset.plmgrmenu, p = P.byId[id];
     if (!p) return;
-    const upd = P.catalog.some((x) => x.id === id && x.path) ? updateFor(p) : "";
+    const upd = P.catalog.some((x) => x.id === id && (x.path || x.source === "directory")) ? updateFor(p) : "";
     showMenu0?.(el, [
       ["Settings", `data-plxopen="${plEsc(id)}" data-plxtabto="settings"`],
       ["Activity", `data-plxopen="${plEsc(id)}" data-plxtabto="activity"`],
@@ -2810,6 +2850,7 @@ function onEvent(e) {
       break;
     }
     case "plugin-notice":
+      if (!pluginsOn()) break;
       if (P.byId[e.id] && !placeOn(P.byId[e.id], "notices")) break;
       showNotice(e.id, e.text, e.tone, e.button);
       break;
@@ -2818,8 +2859,14 @@ function onEvent(e) {
       render();
       break;
     case "plugin-prompt":
-      if (e.error) showNotice("kiri", e.error, "bad");
-      else if (e.plugin) showInstallPrompt(e.plugin, e.path || "");
+      if (!pluginsOn()) break;
+      if (e.req && String(e.req) !== String(P.promptReq)) break;
+      if (e.error) {
+        if ($("pldlg")?.querySelector("[data-plloading]")) $("pldlg").remove();
+        showNotice("kiri", e.error, "bad");
+      } else if (e.plugin) {
+        showInstallPrompt(e.plugin, e.path || "", e.id || "");
+      }
       break;
     case "plugin-activity": {
       if (e.counts && typeof e.counts === "object") P.actCounts = e.counts;
@@ -2882,5 +2929,19 @@ function onEvent(e) {
   }
 }
 
-window.KIRI_PLUGINS = { onEvent, showChecks, showInstallPrompt, state: P };
+function syncEnabled() {
+  if (!pluginsOn()) {
+    P.page = null;
+    P.set = null;
+    P.tab = null;
+    closePanel();
+    dropSecretsExcept("");
+  } else if (!P.catalog.length) {
+    sendPlugin("catalog", "", {});
+  }
+  renderStatusNotes();
+  renderSidebar();
+}
+
+window.KIRI_PLUGINS = { onEvent, showChecks, showInstallPrompt, syncEnabled, state: P };
 })();

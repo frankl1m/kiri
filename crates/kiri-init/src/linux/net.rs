@@ -839,6 +839,11 @@ fn install_nat(nat: Nat) -> io::Result<()> {
     if r.is_ok() {
         let redirect = nat.redirect;
         *NAT.lock().unwrap_or_else(|e| e.into_inner()) = Some(nat);
+        if redirect {
+            if let Err(e) = netlink::install_icmp_bridge_mark(has_active_egress(&egress)) {
+                eprintln!("kiri-init: bridge ICMP ingress mark unavailable: {e}");
+            }
+        }
         if redirect || !internal.is_empty() {
             let nat6 = NAT6.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let _ = refresh_nat6(&nat6.0, &nat6.1);
@@ -962,14 +967,6 @@ pub fn unpublish(dnat: &[netlink::Dnat]) -> io::Result<()> {
     install_nat(Nat { uplink: index, redirect: false, dnat: dnat.to_vec(), gateway: [0; 4] })
 }
 
-/// Raises a numeric sysctl file to at least `min`, ignoring missing entries.
-fn raise_sysctl_min(path: &std::path::Path, min: u64) {
-    let Ok(raw) = std::fs::read_to_string(path) else { return };
-    if raw.trim().parse::<u64>().is_ok_and(|cur| cur < min) {
-        let _ = std::fs::write(path, min.to_string());
-    }
-}
-
 /// Brings the uplink up and returns a DHCP client for it, or None if the VM
 /// has no network card (shared NAT disabled: installs the VM nftables table
 /// and a fallback default route on `lo` so host-network and bridged containers
@@ -985,7 +982,7 @@ pub fn uplink() -> io::Result<Option<Dhcp>> {
     // a user network), and raise `nf_conntrack_max` for sustained load (#509).
     let _ = sys::write_file("/proc/sys/net/bridge/bridge-nf-call-iptables", "0");
     let _ = sys::write_file("/proc/sys/net/bridge/bridge-nf-call-ip6tables", "0");
-    raise_sysctl_min(std::path::Path::new("/proc/sys/net/netfilter/nf_conntrack_max"), 262_144);
+    sys::raise_sysctl_min(std::path::Path::new("/proc/sys/net/netfilter/nf_conntrack_max"), 262_144);
     match netlink::index_of(UPLINK) {
         Ok(index) => {
             let mut nl = Netlink::open(libc::NETLINK_ROUTE)?;
@@ -1023,7 +1020,7 @@ static VM_UPLINK_INDEX: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
 /// redirects stay.
 pub fn publish_vm(dnat: &[netlink::Dnat], gateway: [u8; 4]) -> io::Result<()> {
     let index = *VM_UPLINK_INDEX.get().ok_or_else(|| io::Error::other("no uplink"))?;
-    if index == 0 && dnat.iter().any(|d| d.host_ip != netlink::LOOPBACK) {
+    if index == 0 && dnat.iter().any(|d| d.host_ip != netlink::LOOPBACK && d.host_ip != [0; 4]) {
         return Err(io::Error::other("no uplink"));
     }
     install_nat(Nat { uplink: index, redirect: true, dnat: dnat.to_vec(), gateway })
@@ -1626,6 +1623,11 @@ fn attach_with_ns(
         delete_retired(host);
         netlink::create_veth(host, host_ifname, bridge_index, netns, CONTAINER_MTU, &ifname, mac, no_icc)?;
     }
+    if !no_ipv4 && !internal
+        && let Ok(veth_idx) = netlink::index_of(host_ifname)
+    {
+        super::icmp_relay::register_peer(host_ifname, veth_idx as u32, bridge_index as u32, ip);
+    }
     // Enter the container's network namespace once to resolve the peer index,
     // disable IPv6 link-local when IPv6 is off, and open the inner route socket.
     let (index, mut inner) = netlink::in_netns(netns, || {
@@ -1682,6 +1684,9 @@ pub fn retire(veths: &[String]) {
     if veths.is_empty() {
         return;
     }
+    for v in veths {
+        super::icmp_relay::unregister_peer(v);
+    }
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(veths);
     HAS_RETIRED.store(true, std::sync::atomic::Ordering::Release);
 }
@@ -1699,6 +1704,7 @@ fn delete_retired(nl: &mut Netlink) {
 
 /// Unplugs a container's extra network by its host-side veth.
 pub fn detach(host_ifname: &str) -> io::Result<()> {
+    super::icmp_relay::unregister_peer(host_ifname);
     let mut host = Netlink::open(libc::NETLINK_ROUTE)?;
     netlink::delete_link(&mut host, host_ifname)
 }
@@ -1757,21 +1763,6 @@ mod tests {
         let defaults = vec!["eth0".to_owned(), "tailscale0".to_owned(), "vmbr0".to_owned()];
         assert_eq!(collect_foreign_bridges(&dir, &defaults), vec!["br-1234", "docker0", "virbr0"]);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn raise_sysctl_min_raises_only_below_threshold() {
-        let path = std::env::temp_dir().join(format!("kiri-net-sysctl-{}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        raise_sysctl_min(&path, 262_144);
-        assert!(!path.exists());
-        std::fs::write(&path, "65536\n").unwrap();
-        raise_sysctl_min(&path, 262_144);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "262144");
-        std::fs::write(&path, "524288\n").unwrap();
-        raise_sysctl_min(&path, 262_144);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "524288\n");
-        let _ = std::fs::remove_file(&path);
     }
 
     fn up(veth: &str, v4: bool, v6: bool) -> Uplink {

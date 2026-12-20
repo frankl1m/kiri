@@ -278,7 +278,7 @@ as_plain() { $D tag "$KIRI_REG/$1" "$1" >/dev/null 2>&1 && $D rmi "$KIRI_REG/$1"
 
 section "engine"
 t version-server "Kiri" $D version
-t version-api "1.47" $D version --format '{{.Server.APIVersion}}'
+t version-api "1.48" $D version --format '{{.Server.APIVersion}}'
 # What Testcontainers needs (#222, #121), asked as docker-java asks: a Docker
 # Engine version (Kiri's own beside it), the image's CMD for "Cmd": [], the
 # connection kept after a copy, log follow, one timestamp a line.
@@ -342,6 +342,51 @@ t image-inspect-arch "$($D version -f '{{.Server.Arch}}')" $D image inspect -f '
 t image-inspect-cmd "/bin/sh" $D image inspect -f '{{.Config.Cmd}}' alpine
 # RootFS.Layers are the config's uncompressed diff_ids, not the manifest's compressed blob digests.
 t image-inspect-rootfs-diffid "same" bash -c "cfg=blobs/sha256/\$($D image inspect -f '{{.Id}}' alpine | sed 's/^sha256://'); want=\$($D save alpine | tar -xOf - \"\$cfg\" | tr -d '\n\r ' | sed -n 's/.*\"diff_ids\":\[\"\(sha256:[0-9a-f]*\)\".*/\1/p'); [ -n \"\$want\" ] && [ \"\$($D image inspect -f '{{index .RootFS.Layers 0}}' alpine)\" = \"\$want\" ] && echo same"
+# A pulled layer Kiri dropped once unpacked comes back from its registry for
+# a save: rebuilt from the guest, the saved config and image ID changed (#1424).
+t save-keeps-pulled-config "same" bash -c "f=\$(mktemp); $D save alpine > \$f; cfg=\$(tar -xOf \$f manifest.json | sed -n 's/.*\"Config\":\"blobs\/sha256\/\([0-9a-f]*\)\".*/\1/p'); [ \"sha256:\$cfg\" = \"\$($D image inspect -f '{{.Id}}' alpine)\" ] && tar -tf \$f | grep -qx index.json && tar -tf \$f | grep -qx oci-layout && echo same; rm -f \$f"
+# Locally loaded/built layers have no registry source to re-fetch from: keep
+# their compressed blobs after container create so docker save preserves exact
+# rootfs.diff_ids and config digest (Paketo Buildpacks / Spring Boot, #1478).
+t save-loaded-keeps-diffid "same" bash -c "
+  set -e
+  td=\$(mktemp -d)
+  trap 'rm -rf \"\$td\"; $D rm -f kiri-1478-c >/dev/null 2>&1 || true; $D rmi -f kiri-test/nc-1478:1 >/dev/null 2>&1 || true' EXIT
+  python3 - \"\$td/img.tar\" <<'PY'
+import gzip, hashlib, io, json, sys, tarfile
+lb = io.BytesIO()
+with tarfile.open(fileobj=lb, mode='w', format=tarfile.USTAR_FORMAT) as tf:
+    for name, body in [('b.txt', b'two\n'), ('a.txt', b'one\n')]:
+        ti = tarfile.TarInfo(name)
+        ti.size = len(body); ti.mode = 0o644; ti.mtime = 315532800; ti.uname = 'root'; ti.gname = 'root'
+        tf.addfile(ti, io.BytesIO(body))
+raw = lb.getvalue()
+diff_id = 'sha256:' + hashlib.sha256(raw).hexdigest()
+gz = gzip.compress(raw, mtime=0)
+cfg = json.dumps({'os': 'linux', 'architecture': 'amd64', 'config': {}, 'rootfs': {'type': 'layers', 'diff_ids': [diff_id]}}).encode()
+cfg_h = hashlib.sha256(cfg).hexdigest()
+man = json.dumps([{'Config': f'{cfg_h}.json', 'RepoTags': ['kiri-test/nc-1478:1'], 'Layers': ['layer.tar.gz']}]).encode()
+with tarfile.open(sys.argv[1], 'w') as out:
+    for n, b in [(f'{cfg_h}.json', cfg), ('layer.tar.gz', gz), ('manifest.json', man)]:
+        ti = tarfile.TarInfo(n); ti.size = len(b); ti.mode = 0o644; out.addfile(ti, io.BytesIO(b))
+PY
+  $D load -i \"\$td/img.tar\" >/dev/null
+  want_id=\$($D image inspect -f '{{.Id}}' kiri-test/nc-1478:1)
+  want_diff=\$($D image inspect -f '{{index .RootFS.Layers 0}}' kiri-test/nc-1478:1)
+  $D create --name kiri-1478-c kiri-test/nc-1478:1 /bin/true >/dev/null
+  $D save kiri-test/nc-1478:1 -o \"\$td/saved.tar\"
+  python3 - \"\$td/saved.tar\" \"\$want_id\" \"\$want_diff\" <<'PY'
+import hashlib, json, sys, tarfile
+with tarfile.open(sys.argv[1], 'r') as tf:
+    man = json.loads(tf.extractfile('manifest.json').read())
+    cfg_bytes = tf.extractfile(man[0]['Config']).read()
+cfg_id = 'sha256:' + hashlib.sha256(cfg_bytes).hexdigest()
+diff = json.loads(cfg_bytes)['rootfs']['diff_ids'][0]
+assert cfg_id == sys.argv[2], f'id {cfg_id} != {sys.argv[2]}'
+assert diff == sys.argv[3], f'diff {diff} != {sys.argv[3]}'
+print('same')
+PY
+"
 code pull-missing 1 $D pull "$KIRI_REG/kiri-does-not-exist/nope:none"
 t rmi "Untagged" $D rmi "$KIRI_REG/alpine:3.21"
 code rmi-missing 1 $D rmi "$KIRI_REG/alpine:3.21"
@@ -536,6 +581,30 @@ section "stdin and terminals"
 t stdin-pipe "3" bash -c "printf 'a\nb\nc\n' | $D run -i --rm alpine wc -l"
 t stdin-cat "round trip" bash -c "echo 'round trip' | $D run -i --rm alpine cat"
 t stdin-large "1000000" bash -c "head -c 1000000 /dev/zero | $D run -i --rm alpine wc -c"
+# Restarting an already-exited container with `docker start -ai` sends stdin
+# right behind `/attach` before `/start` makes the container live (#1399).
+t stdin-restart-exited "first:OK second:OK" bash -c "
+  c=kiri-stdin-restart-\$\$
+  trap \"$D rm -f \$c >/dev/null 2>&1 || true; rm -f /tmp/\$c.out\" EXIT
+  $D rm -f \$c >/dev/null 2>&1 || true
+  $D create -i --name \$c alpine sh >/dev/null
+  run_one() {
+    rm -f /tmp/\$c.out
+    (echo 'echo OK' | $D start -ai \$c > /tmp/\$c.out 2>&1) &
+    p=\$!
+    for _ in \$(seq 100); do kill -0 \$p 2>/dev/null || break; sleep 0.1; done
+    if kill -0 \$p 2>/dev/null; then
+      kill -9 \$p 2>/dev/null; wait \$p 2>/dev/null; $D kill \$c >/dev/null 2>&1 || true
+      echo HUNG
+    else
+      wait \$p 2>/dev/null || true
+      tr -d '\r\n' < /tmp/\$c.out
+    fi
+  }
+  r1=\$(run_one)
+  r2=\$(run_one)
+  echo \"first:\$r1 second:\$r2\"
+"
 needs tty t tty-is-pty "/dev/pts/0" bash -c "$PTY $D run -it --rm alpine tty < /dev/null"
 needs tty t tty-term "xterm" bash -c "$PTY $D run -it --rm alpine sh -c 'echo \$TERM' < /dev/null"
 # Type after the shell is up: an interactive shell discards input typed before its first prompt.
@@ -575,6 +644,10 @@ nginx_up web
 t logs "Configuration complete" $D logs web
 t exec "nginx version" $D exec web nginx -v
 code exec-exit 3 $D exec web sh -c 'exit 3'
+# A tty exec that closes its standard streams and goes on running (GNU
+# coreutils' close_stdout does this on the way out) ends with its own exit
+# code, not 129 from a SIGHUP when Kiri closed its terminal under it.
+code exec-tty-closed-stdio-exit 7 $D exec -t web sh -c 'exec 0<&- 1>&- 2>&-; sleep 1; exit 7'
 t exec-env "e-val" $D exec -e E=e-val web sh -c 'echo $E'
 t exec-user "nginx" $D exec -u nginx web id -un
 # An exec whose user names no entry is refused when it is made, as Docker
@@ -587,6 +660,10 @@ code exec-missing-127 127 $D exec web no-such-binary
 t exec-detach-missing-fails "1 Error response from daemon" bash -c "out=\$($D exec -d web no-such-binary 2>&1); rc=\$?; echo \"\$out\" | grep -q 'Error response from daemon' && echo \"\$rc Error response from daemon\" || echo \"\$rc \$out\""
 t exec-workdir "/etc" $D exec -w /etc web pwd
 t exec-workdir-leaked-fd "started 0" bash -c "s=0; for n in \$(seq 3 25); do $D exec -w /proc/self/fd/\$n web true >/dev/null 2>&1 && s=\$((s+1)); done; echo started \$s"
+# An exec never makes its working directory: a missing one fails the exec
+# with ENOENT and the command does not run, as runc exec does (#1461).
+t exec-workdir-missing-fails "no such file or directory" bash -c "$D exec -w /kiri-1461/missing web pwd 2>&1 | tr A-Z a-z"
+t exec-workdir-missing-not-made "failed absent" bash -c "r=failed; $D exec -w /kiri-1461/missing web true >/dev/null 2>&1 && r=ran; echo \"\$r \$($D exec web sh -c 'test -e /kiri-1461 && echo made || echo absent')\""
 t exec-stdin "into exec" bash -c "echo 'into exec' | $D exec -i web cat"
 needs tty t exec-tty "/dev/pts" bash -c "$PTY $D exec -it web tty < /dev/null"
 t exec-sees-pid1 "nginx" $D exec web sh -c 'cat /proc/1/comm'
@@ -652,11 +729,9 @@ t on-failure "2" bash -c "$D run -d --name flaky --restart on-failure:2 alpine s
 t always "true" bash -c "$D run -d --name alw --restart always alpine sh -c 'sleep 0.2' >/dev/null; sleep 1.5; $D inspect -f '{{gt .RestartCount 0}}' alw"
 t stop-ends-always "Exited" bash -c "$D stop alw >/dev/null; sleep 1; $D ps -a --filter name=alw --format '{{.Status}}'"
 code rm-with-restart-refused 125 $D run --rm --restart always alpine true
-# Single-copy layer loss recovery contract: when a host layer blob was already
-# evicted after durable guest unpack, deleting the single unpacked copy from
-# the guest disk makes `docker start` refuse with `Conflict` (`is gone from
-# the engine`) rather than silently reading a vanished host blob, without
-# affecting shared base layers.
+# Locally loaded layers keep their host blobs (#1478), so deleting the unpacked
+# copy from the guest disk lets `docker start` restore the layer from the host
+# blob and succeed without affecting shared base layers.
 RELAYER_PY='import hashlib, io, json, sys, tarfile
 tag, arch, base_diff = sys.argv[1:4]
 def add(tf, name, data):
@@ -675,9 +750,9 @@ with tarfile.open(fileobj=out, mode="w") as tf:
     add(tf, "manifest.json", json.dumps([{"Config": "config.json", "RepoTags": [tag], "Layers": ["base.tar", "top.tar"]}]).encode())
 sys.stdout.buffer.write(out.getvalue())'
 if [ "$SYS" = mac ]; then
-  t start-restores-layer "conflict-ok: " bash -c "set -o pipefail; $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; arch=\$($D version --format '{{.Server.Arch}}'); bdiff=\$($D image inspect -f '{{index .RootFS.Layers 0}}' busybox:1.36); if python3 -c \"\$1\" e2e-relayer-img:1 \"\$arch\" \"\$bdiff\" | $D load -q >/dev/null && $D run --name relayer e2e-relayer-img:1 sh -c 'cat /relayer-marker >/dev/null' && $D run --rm --privileged alpine sh -c 'mkdir -p /m && mount -t ext4 /dev/vda /m && for d in /m/layers/*/; do [ -e \$d/relayer-marker ] && rm -rf \$d \${d%/}.done; done; umount /m'; then out=\$($D start -a relayer 2>&1); rc=\$?; $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; [ \"\$rc\" -ne 0 ] && [[ \"\$out\" == *\"is gone from the engine\"* ]] && echo \"conflict-ok: \$out\" || echo \"unexpected(rc=\$rc): \$out\"; else $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; echo setup-failed; fi" _ "$RELAYER_PY"
+  t start-restores-layer "restored-ok: marker" bash -c "set -o pipefail; $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; arch=\$($D version --format '{{.Server.Arch}}'); bdiff=\$($D image inspect -f '{{index .RootFS.Layers 0}}' busybox:1.36); if python3 -c \"\$1\" e2e-relayer-img:1 \"\$arch\" \"\$bdiff\" | $D load -q >/dev/null && $D run --name relayer e2e-relayer-img:1 sh -c 'cat /relayer-marker' >/dev/null && $D run --rm --privileged alpine sh -c 'mkdir -p /m && mount -t ext4 /dev/vda /m && for d in /m/layers/*/; do [ -e \$d/relayer-marker ] && rm -rf \$d \${d%/}.done; done; umount /m'; then out=\$($D start -a relayer 2>&1); rc=\$?; $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; [ \"\$rc\" -eq 0 ] && echo \"restored-ok: \$out\" || echo \"unexpected(rc=\$rc): \$out\"; else $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; echo setup-failed; fi" _ "$RELAYER_PY"
 else
-  t start-restores-layer "conflict-ok: " bash -c "set -o pipefail; $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; arch=\$($D version --format '{{.Server.Arch}}'); bdiff=\$($D image inspect -f '{{index .RootFS.Layers 0}}' busybox:1.36); if python3 -c \"\$1\" e2e-relayer-img:1 \"\$arch\" \"\$bdiff\" | $D load -q >/dev/null && $D run --name relayer e2e-relayer-img:1 sh -c 'cat /relayer-marker >/dev/null' && $D run --rm --privileged --pid host alpine nsenter -t 1 -m -- sh -c 'for d in /var/lib/kiri/layers/*/; do [ -e \$d/relayer-marker ] && rm -rf \$d \${d%/}.done; done; true'; then out=\$($D start -a relayer 2>&1); rc=\$?; $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; [ \"\$rc\" -ne 0 ] && [[ \"\$out\" == *\"is gone from the engine\"* ]] && echo \"conflict-ok: \$out\" || echo \"unexpected(rc=\$rc): \$out\"; else $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; echo setup-failed; fi" _ "$RELAYER_PY"
+  t start-restores-layer "restored-ok: marker" bash -c "set -o pipefail; $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; arch=\$($D version --format '{{.Server.Arch}}'); bdiff=\$($D image inspect -f '{{index .RootFS.Layers 0}}' busybox:1.36); if python3 -c \"\$1\" e2e-relayer-img:1 \"\$arch\" \"\$bdiff\" | $D load -q >/dev/null && $D run --name relayer e2e-relayer-img:1 sh -c 'cat /relayer-marker' >/dev/null && $D run --rm --privileged --pid host alpine nsenter -t 1 -m -- sh -c 'for d in /var/lib/kiri/layers/*/; do [ -e \$d/relayer-marker ] && rm -rf \$d \${d%/}.done; done; true'; then out=\$($D start -a relayer 2>&1); rc=\$?; $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; [ \"\$rc\" -eq 0 ] && echo \"restored-ok: \$out\" || echo \"unexpected(rc=\$rc): \$out\"; else $D rm -f relayer >/dev/null 2>&1; $D rmi -f e2e-relayer-img:1 >/dev/null 2>&1; echo setup-failed; fi" _ "$RELAYER_PY"
 fi
 
 section "engine Stop and Start"
@@ -771,6 +846,33 @@ code network-dup 1 $D network create appnet
 $D rm -f db svc dnsbad >/dev/null
 t network-rm "appnet" $D network rm appnet
 code network-rm-builtin 1 $D network rm bridge
+# Settings -> Network -> Container addresses: with a pool of its own, a new
+# network's subnet comes from it (a /24 from a /16). The pool is put back after.
+POOL_API="http://d/kiri/addresses"
+OLD_POOL=$(curl -s --unix-socket "$SOCK" "$POOL_API" | python3 -c 'import json,sys; p=json.load(sys.stdin).get("pool",""); print(p if "/" in p else "")' 2>/dev/null || true)
+pool_cleanup() {
+  $D network rm kiri-pool-e2e-1 kiri-pool-e2e-2 >/dev/null 2>&1 || true
+  [ -n "$OLD_POOL" ] && curl -s --unix-socket "$SOCK" -X PUT -d "{\"pool\":\"$OLD_POOL\"}" "$POOL_API" >/dev/null 2>&1 || true
+}
+t pool-default-shown '"default":"172.16.0.0/12"' curl -s --unix-socket "$SOCK" "$POOL_API"
+t pool-not-private "not a private range" curl -s --unix-socket "$SOCK" -X PUT -d '{"pool":"8.8.0.0/16"}' "$POOL_API"
+t pool-not-a-range "Write it like 10.200.0.0/16" curl -s --unix-socket "$SOCK" -X PUT -d '{"pool":"10.213.0.0/25"}' "$POOL_API"
+t pool-set '"pool":"10.213.0.0/16"' curl -s --unix-socket "$SOCK" -X PUT -d '{"pool":"10.213.0.0/16"}' "$POOL_API"
+t pool-network-inside "inside" bash -c "$D network create kiri-pool-e2e-1 >/dev/null && $D network inspect kiri-pool-e2e-1 -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' | python3 -c 'import ipaddress,sys; n=ipaddress.ip_network(sys.stdin.read().strip()); print(\"inside\" if n.prefixlen == 24 and n.subnet_of(ipaddress.ip_network(\"10.213.0.0/16\")) else n)'"
+t pool-network-runs "10.213." $D run --rm --network kiri-pool-e2e-1 alpine ip -4 addr show eth0
+t pool-user-subnet "10.234.0.0/24" bash -c "$D network create --subnet 10.234.0.0/24 kiri-pool-e2e-2 >/dev/null && $D network inspect kiri-pool-e2e-2 -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}'"
+$D network rm kiri-pool-e2e-1 kiri-pool-e2e-2 >/dev/null 2>&1 || true
+if [ -x "$KIRI" ]; then
+  t pool-cli-status "pool:" env KIRI_SOCKET="$SOCK" "$KIRI" addresses
+  t pool-cli-json '"pool":"10.213.0.0/16"' env KIRI_SOCKET="$SOCK" "$KIRI" addresses --json
+  t pool-cli-set "pool:    10.214.0.0/16" env KIRI_SOCKET="$SOCK" "$KIRI" addresses set 10.214.0.0/16
+  code pool-cli-bad 1 env KIRI_SOCKET="$SOCK" "$KIRI" addresses set 8.8.0.0/16
+  t pool-cli-reset "pool:    172.16.0.0/12 (default;" env KIRI_SOCKET="$SOCK" "$KIRI" addresses reset
+fi
+if [ -n "$OLD_POOL" ]; then
+  t pool-restore "\"pool\":\"$OLD_POOL\"" curl -s --unix-socket "$SOCK" -X PUT -d "{\"pool\":\"$OLD_POOL\"}" "$POOL_API"
+fi
+pool_cleanup
 # A network removed while an --init container runs frees its DNS address
 # for the next network on that subnet (#248). Two pad networks (own subnets)
 # keep the next network off the removed one's bridge name, so the new network
@@ -1144,6 +1246,17 @@ s.close()
   kill "$HCLOSE_PID" 2>/dev/null || true
   wait "$HCLOSE_PID" 2>/dev/null || true
 fi
+# More than the kernel's 128 inotify instances for one user, as parallel .NET
+# test hosts need (#1454). On a Linux host the limit is the host's own.
+only mac t inotify-instances "held=1500" $D run --rm alpine sh -c '
+  for _ in $(seq 1500); do inotifyd - /tmp >/dev/null 2>&1 & done
+  sleep 2; echo "held=$(pgrep -x inotifyd | wc -l)"'
+# 100 programs watching 1,000 files each: the kernel's own limit goes by the
+# VM's memory, 64,793 with 8 GB. One that can't watch a file ends.
+only mac t inotify-watches "held=100" $D run --rm alpine sh -c '
+  mkdir /w && cd /w && touch $(seq 1000)
+  for _ in $(seq 100); do inotifyd - $(seq 1000) >/dev/null 2>&1 & done
+  sleep 4; echo "held=$(pgrep -x inotifyd | wc -l)"'
 # A port published on 127.0.0.1 or on every address is in the host's own
 # network, as Docker binds it: a --network host container reaches it at
 # 127.0.0.1 and localhost (::1 first in musl) (#732; a host-network
@@ -1294,6 +1407,20 @@ code bind-mount-missing 125 $D run --rm --mount type=bind,source=/kiri/does/not/
 t bind-v-creates "made 755 755" bash -c "$D run --rm -v $BIND/new/dir:/n alpine true && [ -d $BIND/new/dir ] && perl -e 'print q(made); printf q( %o), (stat)[2] & 07777 for @ARGV' $BIND/new $BIND/new/dir"
 t bind-file "from the mac" $D run --rm -v "$BIND/hello.txt:/etc/greeting" alpine cat /etc/greeting
 code bind-recreate 0 env D="$D" bash "$(dirname "$0")/bind-recreate.sh"
+# A folder renamed, deleted or replaced on the Mac leaves a running
+# container's view at once, not after Apple's one-second cache timeout
+# (guest/kernel/patches/0013, #1044).
+only mac code bind-dir-rename 0 env D="$D" bash "$(dirname "$0")/bind-dir-rename.sh"
+# A listing returns every entry that stays put exactly once while others in the
+# directory change (Apple's virtiofs server numbers entries per open handle).
+only mac code bind-readdir-churn 0 env D="$D" bash "$(dirname "$0")/bind-readdir-churn.sh"
+# Fast bind mount optimizations (no_flush, no_statx, SB_NOSEC/S_NOSEC,
+# FSEvents-backed cache lease) preserve mmap close flush, host edit/dir
+# coherence, and SQLite commit durability (#1043, #1044, #1441).
+only mac code bind-fast-cache 0 env D="$D" bash "$(dirname "$0")/bind-fast-cache.sh"
+# Retiring or deleting an unrelated FSEvents bind root must not evict warm
+# metadata on active mounts, while remounting a retired root stays fresh (#1449).
+only mac code bind-watch-retire 0 env D="$D" bash "$(dirname "$0")/bind-watch-retire.sh"
 # On macOS, Apple's virtiofs server echoes the caller's UID/GID per request
 # and caches inode attributes for 1 s; concurrent root stat/ls or
 # /proc/kiri-fsnotify walks used to overwrite shared i_uid/i_gid to 0 and
@@ -1306,6 +1433,114 @@ only mac t bind-nonroot-ro "ro-ok userns-ok" bash -c "mkdir -p $BIND/ro && print
 # chmod and owner/group/other permission checks, while host edits remain
 # immediately visible across close-to-open page caching (#382, #415).
 only mac t bind-chown-chmod "chown-ok edit-ok" bash -c "mkdir -p $BIND/ch && printf 'v1\n' > $BIND/ch/c && out=\$($D run --rm -v $BIND/ch:/w alpine sh -euc 'adduser -D -u 10001 probe; adduser -D -u 10002 other; echo hi > /w/f; chown 10001:10001 /w/f; [ \"\$(stat -c %u:%g /w/f)\" = 10001:10001 ]; su probe -c \"chmod 600 /w/f\"; [ \"\$(su probe -c \"cat /w/f\")\" = hi ]; su other -c \"cat /w/f\" 2>/dev/null && exit 1 || true; echo sec > /w/g; chmod 640 /w/g; chown 10001 /w/g; [ \"\$(su other -c \"stat -c %u:%g /w/g\")\" = 10001:0 ]; su other -c \"cat /w/g\" 2>/dev/null && exit 1 || true; printf \"chown-ok \"') && cid=\$($D run -d -v $BIND/ch:/w alpine sleep 60) && [ \"\$($D exec \$cid cat /w/c)\" = v1 ] && printf 'v2\n' > $BIND/ch/c && sleep 0.3 && [ \"\$($D exec \$cid cat /w/c)\" = v2 ] && $D rm -f \$cid >/dev/null && rm -rf $BIND/ch && echo \"\${out}edit-ok\""
+# That chown outlives the file's guest inode: dropping the VM's dentry and
+# inode caches, as a change the Mac reports or memory pressure does, keeps the
+# owner and mode in this container and in a later one. A new file made under
+# the same name after a delete is the caller's again (#1105).
+only mac t bind-chown-after-evict "kept=10001:10001/600 other=denied later=10001:10001 new=0:0" env D="$D" BIND="$BIND" bash -c '
+  mkdir -p "$BIND/ev"
+  out=$($D run --rm --privileged -v "$BIND/ev:/w" alpine sh -euc "
+    adduser -D -u 10001 probe; adduser -D -u 10002 other
+    echo hi > /w/f; chown 10001:10001 /w/f; chmod 600 /w/f
+    sync; echo 2 > /proc/sys/vm/drop_caches
+    printf \"kept=%s \" \"\$(stat -c %u:%g/%a /w/f)\"
+    su other -c \"cat /w/f\" >/dev/null 2>&1 && printf \"other=read \" || printf \"other=denied \"")
+  later=$($D run --rm -v "$BIND/ev:/w" alpine stat -c %u:%g /w/f)
+  new=$($D run --rm --privileged -v "$BIND/ev:/w" alpine sh -c "rm /w/f; echo new > /w/f; sync; echo 2 > /proc/sys/vm/drop_caches; stat -c %u:%g /w/f")
+  rm -rf "$BIND/ev"
+  echo "${out}later=$later new=$new"
+'
+# That chown or chgrp outlives the VM: it is kept on the Mac as the file's
+# trusted.kiri.owner attribute (with a "+" marker on its direct parent
+# directory so un-chowned directories pay zero per-file GETXATTRs) and read
+# back after Kiri stops and starts the VM (a new boot_id shows the restart).
+# Covers full chown, gid-only chown(-1, gid) keeping caller-owner uid (*:gid),
+# symlink lchown, and cross-dir rename (guest/kernel/patches/0019, #1442).
+only mac t bind-chown-kept-on-mac "mac=10001:10001 restarted=yes after=10001:10001/600 other=denied chgrp_root=0:10001/644 chgrp_other=10002:10001/644 chgrp_w=ok link=10005:10005 moved=10004:10004" env D="$D" BIND="$BIND" SQ="$SOCK" bash -c '
+  POST="curl -s -o /dev/null --unix-socket $SQ -X POST"
+  mkdir -p "$BIND/km/a" "$BIND/km/b"
+  b1=$($D run --rm -v "$BIND/km:/w" python:3.13-alpine python3 -c "
+import os
+open(\"/w/f\", \"w\").write(\"hi\n\"); os.chown(\"/w/f\", 10001, 10001); os.chmod(\"/w/f\", 0o600)
+open(\"/w/g\", \"w\").write(\"grp\n\"); os.chown(\"/w/g\", -1, 10001); os.chmod(\"/w/g\", 0o644)
+os.symlink(\"f\", \"/w/lnk\"); os.lchown(\"/w/lnk\", 10005, 10005)
+open(\"/w/a/m\", \"w\").write(\"mv\n\"); os.chown(\"/w/a/m\", 10004, 10004)
+print(open(\"/proc/sys/kernel/random/boot_id\").read().strip())
+")
+  mac=$(xattr -p trusted.kiri.owner "$BIND/km/f" 2>&1)
+  $POST http://d/kiri/stop; $POST http://d/kiri/wake
+  $D run --rm -v "$BIND/km:/w" alpine mv /w/a/m /w/b/m
+  $POST http://d/kiri/stop; $POST http://d/kiri/wake
+  set -- $($D run --rm -v "$BIND/km:/w" alpine sh -c "
+    adduser -D -u 10002 other; cat /proc/sys/kernel/random/boot_id
+    stat -c %u:%g/%a /w/f
+    su other -c \"cat /w/f\" >/dev/null 2>&1 && echo read || echo denied
+    stat -c %u:%g/%a /w/g
+    su other -c \"stat -c %u:%g/%a /w/g\"
+    su other -c \"echo w >> /w/g\" >/dev/null 2>&1 && echo ok || echo denied
+    stat -c %u:%g /w/lnk
+    stat -c %u:%g /w/b/m")
+  [ -n "$b1" ] && [ "$b1" != "${1:-}" ] && restarted=yes || restarted=no
+  rm -rf "$BIND/km"
+  echo "mac=$mac restarted=$restarted after=${2:-} other=${3:-} chgrp_root=${4:-} chgrp_other=${5:-} chgrp_w=${6:-} link=${7:-} moved=${8:-}"
+'
+# The owner attribute is Kiri's own: a file's first use in the VM reads one
+# set on the Mac (in a marked directory), malformed values with trailing junk
+# are ignored, listings and exact size-query->read calls (cp -a / listxattr)
+# leave its name out without ERANGE, host-planted setuid bits are stripped,
+# an unprivileged container can't set it, and privileged setxattr/removexattr
+# keeps the cached inode in sync (#1442).
+only mac t bind-chown-owner-attr "read=10003:10003 hidden=yes sz0=match exact=ok cpa=ok nosuid=755 set=denied junk=0:0 sync=2000:2000->0:0" env D="$D" BIND="$BIND" bash -c '
+  mkdir -p "$BIND/ka"; xattr -w trusted.kiri.owner + "$BIND/ka"
+  echo sec > "$BIND/ka/g"; xattr -w trusted.kiri.owner 10003:10003 "$BIND/ka/g"; xattr -w user.kiri_keep yes "$BIND/ka/g"
+  echo bad > "$BIND/ka/j"; xattr -w trusted.kiri.owner 10003:10003junk "$BIND/ka/j"
+  echo suid > "$BIND/ka/s"; chmod 4755 "$BIND/ka/s"; xattr -w trusted.kiri.owner 0:0 "$BIND/ka/s"
+  out=$($D run --rm -v "$BIND/ka:/w" python:3.13-alpine python3 -c "
+import os, ctypes, subprocess
+libc = ctypes.CDLL(\"libc.musl-aarch64.so.1\" if os.uname().machine == \"aarch64\" else \"libc.musl-x86_64.so.1\")
+st = os.stat(\"/w/g\")
+lx = os.listxattr(\"/w/g\")
+sz0 = libc.listxattr(b\"/w/g\", None, 0)
+want_sz = sum(len(x.encode()) + 1 for x in lx)
+buf = ctypes.create_string_buffer(max(sz0, 1))
+got_sz = libc.listxattr(b\"/w/g\", buf, sz0) if sz0 > 0 else 0
+exact = \"ok\" if (sz0 > 0 and got_sz == sz0 and b\"user.kiri_keep\\x00\" in buf.raw[:got_sz] and b\"trusted.kiri.owner\" not in buf.raw[:got_sz]) else f\"fail:{sz0}:{got_sz}\"
+cpa = \"ok\" if subprocess.run([\"cp\", \"-a\", \"/w/g\", \"/tmp/g_copy\"]).returncode == 0 else \"fail\"
+sts = os.stat(\"/w/s\")
+nosuid = oct(sts.st_mode & 0o7777)[2:]
+stj = os.stat(\"/w/j\")
+print(\"read=%d:%d\" % (st.st_uid, st.st_gid), \"hidden=\" + (\"no\" if \"trusted.kiri.owner\" in lx else \"yes\"), \"sz0=\" + (\"match\" if sz0 == want_sz else f\"{sz0}!={want_sz}\"), f\"exact={exact}\", f\"cpa={cpa}\", f\"nosuid={nosuid}\", end=\" \")
+try:
+    os.setxattr(\"/w/g\", \"trusted.kiri.owner\", b\"0:0\"); print(\"set=allowed\", end=\" \")
+except PermissionError:
+    print(\"set=denied\", end=\" \")
+print(\"junk=%d:%d\" % (stj.st_uid, stj.st_gid))")
+  sync=$($D run --rm --privileged -v "$BIND/ka:/w" python:3.13-alpine python3 -c "
+import os
+os.stat(\"/w/g\")
+os.setxattr(\"/w/g\", \"trusted.kiri.owner\", b\"2000:2000\")
+s2 = os.stat(\"/w/g\")
+os.removexattr(\"/w/g\", \"trusted.kiri.owner\")
+s3 = os.stat(\"/w/g\")
+print(\"sync=%d:%d->%d:%d\" % (s2.st_uid, s2.st_gid, s3.st_uid, s3.st_gid))")
+  rm -rf "$BIND/ka"
+  echo "$out $sync"
+'
+# On an exFAT volume, opening an existing file with O_TRUNC overwrites it: it
+# used to empty the file and then fail with ESTALE (guest/kernel/patches/0012,
+# #1185). The volume is a RAM disk. Apple's virtiofs server keeps files on it
+# open, so it is unmounted with force.
+only mac t bind-exfat-otrunc "otrunc-ok two" bash -c "dev=\$(hdiutil attach -nomount ram://65536 2>/dev/null | awk '/^\/dev\//{print \$1}') && newfs_exfat -v KIRIE2E \$dev >/dev/null && diskutil mount -mountOptions nobrowse \$dev >/dev/null && out=\$($D run --rm -v /Volumes/KIRIE2E:/x alpine sh -c 'echo one > /x/f && echo two > /x/f && printf \"otrunc-ok \" && cat /x/f' 2>&1); diskutil unmountDisk force \$dev >/dev/null 2>&1; hdiutil detach -force \$dev >/dev/null 2>&1; echo \"\$out\""
+# Reading a macOS bind-mounted directory brings every entry's attributes
+# (READDIRPLUS), not only the first batch's, so a stat right after the
+# readdir needs no LOOKUP. Each entry it brought is a new dentry; before, a
+# 2,000-entry listing made about 25 (#1045, guest/kernel/patches/0014). The
+# files are in a new folder that no container has bound, so no change event
+# from the Mac looks them up before the listing does.
+only mac t bind-readdirplus-every-batch "rdplus-ok" bash -c "r=\$(mktemp -d) && (cd \$r && seq -f f%04g 2000 | xargs touch) && out=\$($D run --rm -v \$r:/w python:3.13-alpine python -c 'import os
+nd = lambda: int(open(\"/proc/sys/fs/dentry-state\").read().split()[0])
+a = nd(); n = len(os.listdir(\"/w\")); d = nd() - a
+print(\"rdplus-ok\" if n == 2000 and d >= 1500 else \"%d listed, %d new dentries\" % (n, d))' 2>&1); rm -rf \"\$r\"; echo \"\$out\""
 # Docker Desktop's SSH agent mount path (/run/host-services/ssh-auth.sock) works
 # through -v and --mount for non-root container users too, while inspect shows
 # the path asked for (#420).
@@ -1336,6 +1571,11 @@ only mac t mac-gpg-ssh-agent-mount "run1=ok run2=ok src=ok" env D="$D" bash -c '
 # pick up saves made in an editor on the Mac. inotifyd prints n (created),
 # c (modified), w (closed after writing) and d (deleted), each once here.
 t bind-inotify "n f c f w f d f d old" bash -c "mkdir -p $BIND/watched && echo o > $BIND/watched/old && $D rm -f watcher >/dev/null 2>&1; $D run -d --name watcher -v $BIND/watched:/w alpine inotifyd - /w:ncwd >/dev/null && sleep 2 && echo a > $BIND/watched/f && sleep 1 && echo b >> $BIND/watched/f && sleep 1 && rm $BIND/watched/f && sleep 1 && rm $BIND/watched/old && sleep 1.5; $D logs watcher 2>&1 | awk '{print \$1, \$3}' | awk '!(\$0 in s) {s[\$0]; printf \"%s \", \$0}'; $D rm -f watcher >/dev/null; rm -rf $BIND/watched"
+# Replacing a watched file on the Mac by rename (editor "safe write": write
+# temp file, rename over target) must notify the old inode's single-file
+# inotify watch with IN_ATTRIB and IN_DELETE_SELF so watchers re-attach
+# instead of going silent forever (guest/kernel/patches/0017, #1073).
+only mac code bind-inotify-rename 0 env D="$D" bash "$(dirname "$0")/bind-inotify-rename.sh"
 # A linked source is followed at every start, as Docker does: re-pointing a
 # `current` release link and restarting mounts the new target.
 t bind-link-repointed "one two one" bash -c "mkdir -p $BIND/rel/r1 $BIND/rel/r2 && echo one > $BIND/rel/r1/v && echo two > $BIND/rel/r2/v && ln -sfn r1 $BIND/rel/current && $D rm -f relink >/dev/null 2>&1; $D run -d --name relink -v $BIND/rel/current:/app alpine sleep 300 >/dev/null && a=\$($D exec relink cat /app/v) && ln -sfn r2 $BIND/rel/current && sleep 1.5 && $D restart -t 0 relink >/dev/null && b=\$($D exec relink cat /app/v) && $D stop -t 0 relink >/dev/null && ln -sfn r1 $BIND/rel/current && sleep 1.5 && $D start relink >/dev/null && c=\$($D exec relink cat /app/v); $D rm -f relink >/dev/null; rm -rf $BIND/rel; echo \$a \$b \$c"
@@ -2011,6 +2251,13 @@ t load-oci-native "Loaded image: kiri-test/oci-multi:1" $D load -i "$IMD/oci-mul
 t load-oci-platform "linux/amd64" bash -c "curl -s -X POST --unix-socket '$SOCK' 'http://localhost/v1.47/images/load?platform=linux%2Famd64' --data-binary @'$IMD/oci-multi.tar' | grep -q 'Loaded image: kiri-test/oci-multi:1' && $D image inspect -f '{{.Os}}/{{.Architecture}}' kiri-test/oci-multi:1"
 t load-oci-platform-json "linux/arm64" bash -c "curl -s -X POST --unix-socket '$SOCK' 'http://localhost/v1.47/images/load?platform=%7B%22architecture%22%3A%22arm64%22%2C%22os%22%3A%22linux%22%7D' --data-binary @'$IMD/oci-multi.tar' | grep -q 'Loaded image: kiri-test/oci-multi:1' && $D image inspect -f '{{.Os}}/{{.Architecture}}' kiri-test/oci-multi:1"
 t load-oci-no-platform "not found" curl -s -X POST --unix-socket "$SOCK" 'http://localhost/v1.47/images/load?platform=linux%2Fs390x' --data-binary @"$IMD/oci-multi.tar"
+t save-platform "ok" bash -c "curl -sf -X POST --unix-socket '$SOCK' 'http://localhost/v1.48/images/load?platform=linux%2Famd64' --data-binary @'$IMD/oci-multi.tar' >/dev/null && $D save --platform linux/amd64 kiri-test/oci-multi:1 | tar -t >/dev/null && echo ok"
+code save-platform-mismatch 1 $D save --platform linux/s390x -o /dev/null kiri-test/oci-multi:1
+t history-platform "ok" bash -c "$D history --platform linux/amd64 kiri-test/oci-multi:1 >/dev/null && echo ok"
+code history-platform-mismatch 1 $D history --platform linux/arm64 kiri-test/oci-multi:1
+history_url=http://localhost/v1.48/images/kiri-test/oci-multi:1/history
+t history-platform-http-mismatch "404" curl -sS --unix-socket "$SOCK" -o /dev/null -w '%{http_code}' "$history_url?platform=linux%2Farm64"
+t history-platform-http-invalid "400" curl -sS --unix-socket "$SOCK" -o /dev/null -w '%{http_code}' "$history_url?platform=%7B"
 printf 'FROM %s/alpine:latest\nRUN echo oci-works > /msg\nCMD ["cat","/msg"]\n' "$KIRI_REG" > "$IMD/Dockerfile"
 needs buildx t load-oci-buildx "Loaded image: kiri-test/oci-bx:1" bash -c "cd '$IMD' && BUILDX_BUILDER='$BX' perl -e 'alarm 300; exec @ARGV' docker buildx build --output type=oci,dest='$IMD/bx.tar' -t kiri-test/oci-bx:1 . >/dev/null 2>&1 && $D load -i '$IMD/bx.tar'"
 needs buildx t load-oci-buildx-runs "oci-works" $D run --rm kiri-test/oci-bx:1
@@ -2289,6 +2536,14 @@ needs buildx t build-dns "Address" bash -c "cd $BD && printf 'FROM $FA\nRUN nslo
 # A step has no process or core-size limit either, as on Docker Engine.
 needs buildx t build-ulimits "Max core file size unlimited unlimited bytes Max processes unlimited unlimited processes" bash -c "cd $BD && printf 'FROM $FA\nRUN %s\n' \"$LIMS\" > Dockerfile.lim && BUILDX_BUILDER=$BX perl -e 'alarm 300; exec @ARGV' $D build --no-cache --progress plain -f Dockerfile.lim . 2>&1"
 t build-fails "exit code: 3" bash -c "cd $BD && printf 'FROM $FA\nRUN exit 3\n' > Dockerfile.bad && BUILDX_BUILDER=$BX $D build -f Dockerfile.bad . 2>&1"
+# buildx's docker driver (the context's own builder, no docker-container
+# builder: what `docker buildx build` does on a fresh install) builds through
+# the engine's /grpc and /session (#49). Env as compose-parallel-23-grpc: the
+# CLI's `default` builder is bound to this engine's socket.
+needs buildx t buildx-docker-driver-load "docker-driver-ok" bash -c "cd $BD && printf 'FROM $FA\nRUN echo docker-driver-ok > /ok\nCMD [\"cat\",\"/ok\"]\n' > Dockerfile.dd && env -u DOCKER_CONTEXT DOCKER_HOST=unix://$(printf %q "$SOCK") BUILDX_BUILDER=default perl -e 'alarm 300; exec @ARGV' $D buildx build --load --no-cache -f Dockerfile.dd -t kiri-test/dd . >/dev/null 2>&1 && $D run --rm kiri-test/dd"
+# host-gateway in --add-host is the host's address in a build too (#49): the
+# worker label the build needs is host-gateway-ip, as for a container's.
+needs buildx t buildx-docker-driver-add-host-gateway "gw-ok" bash -c "cd $BD && printf 'FROM $FA\nRUN grep -E \"^[0-9.]+[[:space:]]+foo\" /etc/hosts\n' > Dockerfile.gw && want=\$($D run --rm --add-host foo:host-gateway $FA sh -c 'grep -E \"^[0-9.]+[[:space:]]+foo\" /etc/hosts | cut -d\" \" -f1 | cut -f1') && [ -n \"\$want\" ] && env -u DOCKER_CONTEXT DOCKER_HOST=unix://$(printf %q "$SOCK") BUILDX_BUILDER=default perl -e 'alarm 300; exec @ARGV' $D buildx build --no-cache --progress plain --add-host foo:host-gateway -f Dockerfile.gw . 2>&1 | grep -qE \"^#[0-9]+ [0-9.]+ \$want[[:space:]]+foo\" && echo gw-ok"
 # An image of 65 layers (alpine and 64 RUN lines) starts (#253): the
 # overlay's options naming each layer by digest no longer fit in one page.
 { echo "FROM $FA"; for i in $(seq 1 64); do echo "RUN echo $i > /layer-$i"; done; } > "$BD/Dockerfile.layers"
@@ -2302,7 +2557,7 @@ t build-no-layers-run "no such file" bash -c "cd $BD && printf 'FROM scratch\nLA
 # and `POST /session`) must complete without hitting a 16-stream Solve cap or
 # HTTP/2 GOAWAY ("the connection is draining", #1082).
 needs buildx t compose-parallel-23-grpc "1 17 23" bash -c "pb=\$(mktemp -d) && { echo 'services:'; for i in \$(seq 1 23); do mkdir -p \"\$pb/s\$i\"; printf 'FROM %s\nRUN echo %s > /id\n' $(printf %q "$FA") \"\$i\" > \"\$pb/s\$i/Dockerfile\"; printf '  s%s:\n    build: ./s%s\n    image: kiri-test/parbuild-s%s\n' \"\$i\" \"\$i\" \"\$i\"; done; } > \"\$pb/compose.yaml\" && (cd \"\$pb\" && env -u DOCKER_CONTEXT DOCKER_HOST=unix://$(printf %q "$SOCK") BUILDX_BUILDER=default perl -e 'alarm 180; exec @ARGV' $D compose build --no-cache >/dev/null 2>&1) && echo \"\$($D run --rm kiri-test/parbuild-s1 cat /id) \$($D run --rm kiri-test/parbuild-s17 cat /id) \$($D run --rm kiri-test/parbuild-s23 cat /id)\"; for i in \$(seq 1 23); do $D rmi kiri-test/parbuild-s\$i >/dev/null 2>&1; done; rm -rf \"\$pb\""
-$D rmi kiri-test/built kiri-test/net kiri-test/layers65 kiri-test/nolayers >/dev/null 2>&1; rm -rf "$BD"
+$D rmi kiri-test/built kiri-test/net kiri-test/dd kiri-test/layers65 kiri-test/nolayers >/dev/null 2>&1; rm -rf "$BD"
 
 section "registry: login, push, pull"
 REG=$(mktemp -d)
@@ -2942,6 +3197,24 @@ t unpriv-ping-range "0	2147483647" $D run --rm alpine cat /proc/sys/net/ipv4/pin
 t unpriv-listen-80 "listening" $D run --rm -u 1000 alpine sh -c 'nc -lk -p 80 >/dev/null 2>&1 & sleep 0.5; netstat -ltn | grep -q ":80 " && echo listening'
 t unpriv-sysctl-wins "1024" $D run --rm --sysctl net.ipv4.ip_unprivileged_port_start=1024 alpine cat /proc/sys/net/ipv4/ip_unprivileged_port_start
 t unpriv-port-host-net "$HOST_UPS" $D run --rm --network host alpine cat /proc/sys/net/ipv4/ip_unprivileged_port_start
+# Per-netns socket buffer sysctls in Kiri's guest kernel (#1288): --sysctl
+# net.core.{r,w}mem_{max,default} applies inside the container's netns (raising
+# SO_RCVBUF/SO_SNDBUF clamps), stays isolated from other containers, and stays
+# refused with --network host.
+only mac t sysctl-netns-rmem "7500000" $D run --rm --sysctl net.core.rmem_max=7500000 alpine cat /proc/sys/net/core/rmem_max
+only mac t sysctl-netns-rmem-isolated "4194304" $D run --rm alpine cat /proc/sys/net/core/rmem_max
+only mac t sysctl-netns-rmem-effective "effective-ok" $D run --rm --sysctl net.core.rmem_max=7500000 --sysctl net.core.wmem_max=7500000 python:3.13-alpine python -c '
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 7500000)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 7500000)
+got_r = s.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+got_w = s.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+assert got_r >= 15000000, f"expected doubled SO_RCVBUF >= 15000000, got {got_r}"
+assert got_w >= 15000000, f"expected doubled SO_SNDBUF >= 15000000, got {got_w}"
+print("effective-ok")
+'
+only mac t sysctl-netns-rmem-host-refused "not allowed in host network namespace" $D run --rm --network host --sysctl net.core.rmem_max=7500000 alpine true
 t seccomp-on "Seccomp:	2" $D run --rm alpine grep Seccomp: /proc/self/status
 t seccomp-userns "not permitted" $D run --rm alpine unshare -U true
 t seccomp-keyctl "not permitted" bash -c "$D run --rm alpine sh -c 'apk add -q keyutils >/dev/null 2>&1; keyctl show 2>&1'"
@@ -3449,6 +3722,55 @@ $D rm -f ans ans0 ans-n ans-r >/dev/null 2>&1; $D network rm ansnet >/dev/null 2
 section "errors"
 t bad-image-name "invalid" $D run --rm 'UPPER/case' true
 code no-such-image-pull 125 $D run --rm "$KIRI_REG/kiri-test/no-such-image:none" true
+
+# Live guest RAM reclaim under HVF (#1439): allocating 512 MiB of random data
+# in a container tmpfs and releasing it must reclaim >= 250 MiB of the macOS
+# daemon's resident RSS while keeping phys_footprint compact and the VM awake
+# (gated on KIRI_VMM=hvf so default Virtualization.framework runs skip cleanly).
+if [ "${KIRI_VMM:-}" = "hvf" ]; then
+  only mac t vm-hvf-live-reclaim "reclaimed=ok" env D="$D" SOCK="$SOCK" bash -c '
+    dpid=$(lsof -t "$SOCK" 2>/dev/null | head -1)
+    [ -n "$dpid" ] || dpid=$(pgrep -f "kiri daemon" | head -1)
+    [ -n "$dpid" ] || { echo "no daemon pid"; exit 1; }
+    rss_mib() {
+      local kb; kb=$(ps -o rss= -p "$dpid" 2>/dev/null | tr -d " ")
+      [ -n "$kb" ] && echo $((kb / 1024)) || echo -1
+    }
+    fp_mib() {
+      footprint -p "$dpid" 2>/dev/null | python3 -c "
+import re, sys
+s = sys.stdin.read()
+m = re.search(r\"Footprint:\s*([0-9.]+)\s*([KMG]?B)\", s)
+if not m: print(-1); sys.exit(0)
+v, u = float(m.group(1)), m.group(2)
+mult = {\"B\": 1/(1024*1024), \"KB\": 1/1024, \"MB\": 1, \"GB\": 1024}.get(u, 1)
+print(int(v * mult))
+"
+    }
+    before_rss=$(rss_mib)
+    before_fp=$(fp_mib)
+    cid=$($D run -d --tmpfs /ram:rw,size=600m alpine sh -c "dd if=/dev/urandom of=/ram/balloon.bin bs=1M count=512 2>/dev/null; echo ready > /ram/ready; sleep 60")
+    for _ in $(seq 60); do
+      $D exec "$cid" test -f /ram/ready 2>/dev/null && break
+      sleep 0.2
+    done
+    peak_rss=$(rss_mib)
+    $D rm -f "$cid" >/dev/null 2>&1
+    after_rss=$peak_rss
+    for _ in $(seq 30); do
+      sleep 1
+      cur=$(rss_mib)
+      [ "$cur" -gt 0 ] && [ "$cur" -lt "$after_rss" ] && after_rss=$cur
+      [ $((peak_rss - after_rss)) -ge 250 ] && break
+    done
+    after_fp=$(fp_mib)
+    if [ "$before_rss" -gt 0 ] && [ $((peak_rss - before_rss)) -ge 300 ] && [ $((peak_rss - after_rss)) -ge 250 ] && [ "$after_fp" -gt 0 ] && [ "$after_fp" -le $((before_fp + 256)) ]; then
+      echo "reclaimed=ok before_rss=${before_rss}MiB peak_rss=${peak_rss}MiB after_rss=${after_rss}MiB before_fp=${before_fp}MiB after_fp=${after_fp}MiB"
+    else
+      echo "before_rss=${before_rss}MiB peak_rss=${peak_rss}MiB after_rss=${after_rss}MiB delta_rss=$((peak_rss - after_rss))MiB before_fp=${before_fp}MiB after_fp=${after_fp}MiB"
+    fi
+  '
+fi
 
 cleanup
 

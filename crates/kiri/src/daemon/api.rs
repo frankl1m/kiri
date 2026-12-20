@@ -228,6 +228,7 @@ fn wsl_may(method: &str, path: &str) -> bool {
             | ("DELETE", "/kiri/storage/old")
             | ("POST", "/kiri/proxy")
             | ("PUT", "/kiri/proxy/system")
+            | ("PUT", "/kiri/addresses")
             | ("POST", "/kiri/registries")
             | ("POST" | "DELETE", "/kiri/domains")
             | ("POST", "/kiri/resources")
@@ -309,9 +310,12 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         ("POST", "/kiri/stop") => return reply(w, engine.stop_all().map(|()| Value::Null), 204),
         ("POST", "/kiri/keeper/stop") => return reply(w, super::containerd::stop_all_node_pods(), 200),
         ("POST", "/kiri/sleep") => return reply(w, engine.sleep_now().map(|()| Value::Null), 204),
-        ("GET", "/kiri/proxy") => return reply(w, Ok(super::proxy::report_for(caller)), 200),
-        ("POST", "/kiri/proxy") => return reply(w, set_proxy(req), 200),
-        ("PUT", "/kiri/proxy/system") => return reply(w, set_host_proxy(req), 200),
+        ("GET", "/kiri/proxy") => return reply(w, Ok(network_report(engine, caller)), 200),
+        ("POST", "/kiri/proxy") => return reply(w, set_proxy(req).map(|_| network_report(engine, caller)), 200),
+        ("PUT", "/kiri/proxy/system") => return reply(w, set_host_proxy(req, engine), 200),
+        // Settings -> Network -> Container addresses: the pool new networks' subnets come from.
+        ("GET", "/kiri/addresses") => return reply(w, Ok(addresses(engine, caller)), 200),
+        ("PUT", "/kiri/addresses") => return reply(w, set_addresses(req).map(|()| addresses(engine, caller)), 200),
         // kiri-win's Windows roots, for the engine in WSL (#303).
         #[cfg(target_os = "linux")]
         ("PUT", "/kiri/roots/host") => return reply(w, set_host_roots(req, caller), 200),
@@ -427,7 +431,7 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         ("POST", "/images/load") => return image_load(req, engine, w, r),
         ("GET", "/images/get") => {
             let names: Vec<String> = req.queries("names").map(str::to_owned).collect();
-            return image_save(engine, &names, w);
+            return image_save(req, engine, &names, w);
         }
         ("POST", "/containers/create") => {
             if let Some(made) = super::builder::create_for_buildx(engine, req) {
@@ -456,7 +460,7 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
             }
         } else if let Some(name) = rest.strip_suffix("/get") {
             if m == "GET" {
-                return image_save(engine, &[name.to_owned()], w);
+                return image_save(req, engine, &[name.to_owned()], w);
             }
         } else if let Some(name) = rest.strip_suffix("/push") {
             if m == "POST" {
@@ -669,11 +673,11 @@ fn parse_release(raw: &str) -> Option<String> {
 }
 
 /// The Docker Engine release whose API Kiri serves (`http::API_VERSION`,
-/// 1.47: Docker 27.3 to 27.5), reported as the engine's `Version`. Clients
+/// 1.48: Docker 28.0), reported as the engine's `Version`. Clients
 /// gate on it as a Docker version (Testcontainers wants at least 1.6.0), so
 /// Kiri's own version there read as an ancient engine. Kiri's own version is
 /// `KiriVersion`, and a component named "Kiri". Moves with `API_VERSION`.
-pub const ENGINE_VERSION: &str = "27.5.1";
+pub const ENGINE_VERSION: &str = "28.0.0";
 
 pub(super) fn version() -> Value {
     let kiri = env!("CARGO_PKG_VERSION");
@@ -695,11 +699,26 @@ pub(super) fn version() -> Value {
     })
 }
 
+fn info_mem_total(guest_memory: Option<(u64, u64)>, fallback: u64) -> u64 {
+    guest_memory
+        .map(|(total, _)| total)
+        .filter(|&total| total > 0)
+        .unwrap_or(fallback)
+}
+
 fn info(engine: &Engine) -> Value {
     let states = engine.each(|c| Some(c.status));
     let running = states.iter().filter(|s| **s == Status::Running).count();
     let images = engine.store.images().map(|v| v.len()).unwrap_or(0);
-    let (mem_total, _) = engine.guest_memory().unwrap_or((0, 0));
+    // Asleep, there is no guest to ask: report the current configured memory
+    // ceiling on macOS (or physical memory on Linux/WSL), not 0, which tools
+    // such as minikube refuse. Also fall back if guest stats reported 0.
+    let fallback_mem = if cfg!(target_os = "macos") {
+        crate::daemon::engine::memory_ceiling()
+    } else {
+        engine.memory().0
+    };
+    let mem_total = info_mem_total(engine.guest_memory(), fallback_mem);
     let mem_status = engine.memory_status();
     let mut v = json!({
         "ID": "kiri",
@@ -755,6 +774,15 @@ fn info(engine: &Engine) -> Value {
     v["KiriMemoryBalloon"] = json!(mem_status.balloon_bytes);
     v["KiriMemoryCommitted"] = json!(mem_status.committed_bytes);
     v["KiriMemoryReason"] = json!(mem_status.reason.map(|r| r.as_str()));
+    #[cfg(target_os = "macos")]
+    {
+        v["KiriNestedVirtualization"] = json!(engine.nested_virtualization());
+        v["KiriNestedVirtualizationConfigured"] = json!(super::engine::nested_virtualization());
+        v["KiriNestedVirtualizationSupported"] = json!(super::engine::nested_virtualization_supported());
+        if !super::engine::nested_virtualization_supported() {
+            v["KiriNestedVirtualizationReason"] = json!(super::engine::nested_virtualization_unsupported_reason());
+        }
+    }
     v
 }
 
@@ -1109,17 +1137,25 @@ fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
     // Keep `image_inspect` scoped to the inspected record while ensuring bare
     // `sha256:` IDs and `@sha256:` digest pins never appear in `RepoTags`.
     let (repo_tags, repo_digests) = collect_image_refs([&i]);
-    Ok(json!({
+    let mut plat_parts = i.platform.split('/');
+    let os = plat_parts.next().filter(|s| !s.is_empty()).unwrap_or("linux");
+    let arch = plat_parts.next().filter(|s| !s.is_empty()).unwrap_or(go_arch());
+    let variant = plat_parts.next().filter(|s| !s.is_empty());
+    let mut out = json!({
         "Id": i.config_digest,
         "RepoTags": repo_tags,
         "RepoDigests": repo_digests,
         "Created": i.created,
         "Size": i.size,
-        "Architecture": i.platform.rsplit('/').next().unwrap_or(go_arch()),
-        "Os": "linux",
+        "Architecture": arch,
+        "Os": os,
         "Config": Value::Object(config),
         "RootFS": {"Type": kiri_image::diffid::config_rootfs_type(&cfg).unwrap_or("layers"), "Layers": rootfs_layers},
-    }))
+    });
+    if let Some(v) = variant {
+        out["Variant"] = json!(v);
+    }
+    Ok(out)
 }
 
 fn image_remove(engine: &Engine, name: &str, force: bool) -> Result<Value, Error> {
@@ -1209,6 +1245,9 @@ fn parse_load_platforms(req: &Request) -> Result<Vec<Platform>, Error> {
         let trimmed = raw.trim();
         if trimmed.starts_with('[') {
             let list: Vec<Value> = serde_json::from_str(trimmed).map_err(|_| Error::BadRequest(format!("invalid platform: {raw}")))?;
+            if list.is_empty() {
+                return Err(Error::BadRequest(format!("invalid platform: {raw}")));
+            }
             for item in list {
                 out.push(platform_value(&item).ok_or_else(|| Error::BadRequest(format!("invalid platform: {raw}")))?);
             }
@@ -1252,19 +1291,31 @@ fn image_load(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut BufRea
     };
     match loaded {
         Ok(images) => {
+            // Drain any trailing tar padding or unread bytes before responding
+            // so HTTP/1.1 clients (e.g. Buildpacks / Docker SDK) can reuse the
+            // keep-alive connection cleanly instead of hitting an unexpected EOF
+            // mid-upload or on the next request (#1478).
+            let drained = io::copy(&mut body, &mut io::sink()).is_ok();
             engine.prune_layers();
-            http::begin_stream_with(w, 200, "application/json", http::CLOSE)?;
+            if drained {
+                http::begin_stream(w, 200, "application/json")?;
+            } else {
+                http::begin_stream_with(w, 200, "application/json", http::CLOSE)?;
+            }
             for i in &images {
                 engine.emit_image("load", &i.config_digest, &i.name);
                 let line = if i.name.starts_with("sha256:") { format!("Loaded image ID: {}\n", i.name) } else { format!("Loaded image: {}\n", i.name) };
                 http::chunk(w, format!("{}\n", json!({"stream": line})).as_bytes())?;
             }
             http::end(w)?;
+            Ok(if drained { Next::KeepAlive } else { Next::Close })
         }
-        Err(e) => error_closing(w, Error::BadRequest(e.to_string()))?,
+        Err(e) => {
+            let _ = io::copy(&mut body, &mut io::sink());
+            error_closing(w, Error::BadRequest(e.to_string()))?;
+            Ok(Next::Close)
+        }
     }
-    // A load may leave part of the body unread (padding after the archive's end).
-    Ok(Next::Close)
 }
 
 /// `docker import`: a root filesystem tarball, the body (`fromSrc=-`) or a
@@ -1398,13 +1449,58 @@ fn tar_header(block: &[u8]) -> bool {
     want == Some(sum)
 }
 
+fn platform_spec_value(v: &Value) -> Option<(String, String, Option<String>)> {
+    if let Some(s) = v.as_str() {
+        return Platform::parse_with_variant(s);
+    }
+    let arch = v["architecture"].as_str().filter(|s| !s.is_empty())?;
+    let os = v["os"].as_str().filter(|s| !s.is_empty()).unwrap_or("linux");
+    let variant = v["variant"].as_str().filter(|s| !s.is_empty());
+    Some(kiri_image::registry::normalize_platform_spec(os, arch, variant))
+}
+
+/// Platform asked for by a `platform` query parameter (`docker save
+/// --platform`, `docker history --platform`). Docker API v1.48 accepts at
+/// most a single platform (JSON `ocispec.Platform` object or
+/// `os/arch[/variant]` string) and rejects repeated `platform` query
+/// parameters or multi-platform arrays.
+pub(super) fn parse_platform_query(req: &Request) -> Result<Option<(String, String, Option<String>)>, Error> {
+    let raw_params: Vec<&str> = req.queries("platform").collect();
+    if raw_params.len() > 1 {
+        return Err(Error::BadRequest("invalid platform: multiple platform parameters are not supported".into()));
+    }
+    let Some(raw) = raw_params.first().copied() else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.starts_with('[') {
+        let list: Vec<Value> = serde_json::from_str(trimmed).map_err(|_| Error::BadRequest(format!("invalid platform: {raw}")))?;
+        if list.len() != 1 {
+            return Err(Error::BadRequest(format!("invalid platform: {raw}")));
+        }
+        platform_spec_value(&list[0]).map(Some).ok_or_else(|| Error::BadRequest(format!("invalid platform: {raw}")))
+    } else if trimmed.starts_with('{') {
+        let v: Value = serde_json::from_str(trimmed).map_err(|_| Error::BadRequest(format!("invalid platform: {raw}")))?;
+        platform_spec_value(&v).map(Some).ok_or_else(|| Error::BadRequest(format!("invalid platform: {raw}")))
+    } else {
+        Platform::parse_with_variant(trimmed).map(Some).ok_or_else(|| Error::BadRequest(format!("invalid platform: {raw}")))
+    }
+}
+
 /// `docker save`: the named images as one archive.
-fn image_save(engine: &Engine, names: &[String], w: &mut UnixStream) -> io::Result<Next> {
+fn image_save(req: &Request, engine: &Engine, names: &[String], w: &mut UnixStream) -> io::Result<Next> {
+    let platform = match parse_platform_query(req) {
+        Ok(p) => p,
+        Err(e) => return reply(w, Err(e), 200),
+    };
     let mut images = Vec::new();
     let mut _lookup_pins = Vec::new();
     let mut _layer_pins = Vec::new();
     for n in names {
-        match engine.image_pinned_with_layers(n) {
+        match engine.image_pinned_with_layers_for_platform(n, platform.as_ref()) {
             Ok(Some((i, pins, layer_pin))) => {
                 images.push(i);
                 _lookup_pins.extend(pins);
@@ -1414,9 +1510,31 @@ fn image_save(engine: &Engine, names: &[String], w: &mut UnixStream) -> io::Resu
             Err(e) => return reply(w, Err(Error::Io(e)), 200),
         }
     }
+    // A pulled layer whose blob Kiri dropped once it was unpacked comes
+    // back from its registry, as it was served: rebuilt from the guest, its
+    // tar would differ, and so would the saved config and image ID (#1424).
+    // Those that can't be fetched are rebuilt as before. Dropped again below.
+    let client = Client::new();
+    let cancel = kiri_image::Cancel::new();
+    let (mut restored, mut restored_pins) = (Vec::new(), Vec::new());
+    for i in &images {
+        let (digests, pins) = client.restore_evicted(&engine.store, i, &cancel);
+        restored.extend(digests);
+        restored_pins.extend(pins);
+    }
+    let sent = save_images(engine, &images, w);
+    drop((restored_pins, _lookup_pins, _layer_pins));
+    for d in &restored {
+        engine.store.evict_refetchable_blob(d);
+    }
+    sent
+}
+
+/// The archive itself, for [`image_save`].
+fn save_images(engine: &Engine, images: &[kiri_image::Image], w: &mut UnixStream) -> io::Result<Next> {
     // Held from here to the end of the stream; a blob already gone (and not
     // unpacked in the guest) is an error reply, not an archive cut short.
-    let _held = match kiri_image::archive::hold_with_pack(&engine.store, &images, true) {
+    let _held = match kiri_image::archive::hold_with_pack(&engine.store, images, true) {
         Ok(p) => p,
         Err(e) => return reply(w, Err(Error::Io(e)), 200),
     };
@@ -1433,7 +1551,7 @@ fn image_save(engine: &Engine, names: &[String], w: &mut UnixStream) -> io::Resu
     }
     let out = io::BufWriter::with_capacity(256 * 1024, Chunked(w));
     let pack = |d: &str, buf: &mut dyn io::Write| engine.pack_layer(d, buf);
-    kiri_image::archive::save_with_pack(&engine.store, &images, out, Some(&pack))?;
+    kiri_image::archive::save_with_pack(&engine.store, images, out, Some(&pack))?;
     http::end(w)?;
     Ok(Next::KeepAlive)
 }
@@ -1482,7 +1600,10 @@ fn resources(engine: &Engine) -> Value {
     let disk: Option<(u64, u64, u64)> = None;
     let overridden = std::env::var_os("KIRI_CPUS").is_some()
         || std::env::var_os("KIRI_MEMORY_MIB").is_some()
-        || (cfg!(target_os = "macos") && (std::env::var_os("KIRI_DISK_GB").is_some() || std::env::var_os("KIRI_SWAP_MIB").is_some()));
+        || (cfg!(target_os = "macos")
+            && (std::env::var_os("KIRI_DISK_GB").is_some()
+                || std::env::var_os("KIRI_SWAP_MIB").is_some()
+                || std::env::var_os("KIRI_NESTED_VIRTUALIZATION").is_some()));
     let mut v = resources_payload(
         e::vm_cpus(),
         e::memory_ceiling() >> 20,
@@ -1494,9 +1615,30 @@ fn resources(engine: &Engine) -> Value {
         overridden,
         disk,
     );
-    // Swap is the VM's, on its data disk: a Linux host has its own.
-    if cfg!(target_os = "macos") {
+    // Swap is a macOS VM setting; nested virtualization is configurable on
+    // macOS and reported read-only from host /dev/kvm on Linux and WSL2 (#1437).
+    #[cfg(target_os = "macos")]
+    {
         swap_payload(&mut v, e::vm_swap_mib(), engine.swap_mib());
+        nested_virtualization_payload(
+            &mut v,
+            e::nested_virtualization(),
+            engine.nested_virtualization(),
+            e::nested_virtualization_supported(),
+            e::nested_virtualization_unsupported_reason(),
+            e::nested_virtualization_env().is_some(),
+            false,
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let kvm = std::path::Path::new("/dev/kvm").exists();
+        let reason = if super::rofs::is_wsl() {
+            "enable nestedVirtualization=true in .wslconfig and restart WSL"
+        } else {
+            "/dev/kvm not found on this host"
+        };
+        nested_virtualization_payload(&mut v, kvm, kvm, kvm, reason, false, true);
     }
     v
 }
@@ -1506,6 +1648,30 @@ fn swap_payload(v: &mut Value, swap_mib: u64, running_swap_mib: u64) {
     v["swap_mib"] = json!(swap_mib);
     v["running_swap_mib"] = json!(running_swap_mib);
     v["max_swap_mib"] = json!(super::engine::MAX_SWAP_MIB);
+}
+
+/// Nested virtualization (`/dev/kvm`) state for Settings -> Resources (#1437).
+fn nested_virtualization_payload(
+    v: &mut Value,
+    configured: bool,
+    running: bool,
+    supported: bool,
+    unsupported_reason: &str,
+    env_override: bool,
+    readonly: bool,
+) {
+    v["nested_virtualization"] = json!(configured);
+    v["running_nested_virtualization"] = json!(running);
+    v["nested_virtualization_supported"] = json!(supported);
+    if !supported {
+        v["nested_virtualization_reason"] = json!(unsupported_reason);
+    }
+    if env_override {
+        v["nested_virtualization_env"] = json!(true);
+    }
+    if readonly {
+        v["nested_virtualization_readonly"] = json!(true);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1542,8 +1708,36 @@ fn resources_payload(
 
 /// The host's system proxy, from kiri-win on Windows: `{http, https,
 /// no_proxy: [..], pac}`, used while the mode is "system".
-fn set_host_proxy(req: &Request) -> Result<Value, Error> {
+/// Settings -> Network: the proxy, and the container address pool.
+fn network_report(engine: &Arc<Engine>, caller: &Caller) -> Value {
+    let mut v = super::proxy::report_for(caller);
+    v["pool"] = addresses(engine, caller);
+    v
+}
+
+/// The pool, where the default bridge is now and this computer's networks.
+fn addresses(engine: &Arc<Engine>, caller: &Caller) -> Value {
+    let bridge = engine.lock_net().find("bridge").map(|n| (n.subnet, n.prefix));
+    super::pool::report_for(bridge, caller)
+}
+
+/// `{"pool": "10.200.0.0/16"}`; new networks take theirs from it.
+fn set_addresses(req: &Request) -> Result<(), Error> {
     let body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
+    let pool = body["pool"].as_str().ok_or_else(|| Error::BadRequest("pool must be a range, like 10.200.0.0/16".into()))?;
+    let pool = super::pool::parse(pool).map_err(Error::BadRequest)?;
+    super::pool::save(pool).map_err(Error::Io)
+}
+
+fn set_host_proxy(req: &Request, engine: &Arc<Engine>) -> Result<Value, Error> {
+    let body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
+    // Windows' own networks and VPNs, for Container addresses: a kiri-win
+    // without them sends none, and the distro's own are used.
+    if body["networks"].is_array() {
+        super::pool::set_windows(super::pool::read_list(&body["networks"]));
+        // Move an idle default bridge off any Windows VPN that arrived after cold start.
+        engine.lock_net().refresh_default_bridge();
+    }
     let url = |k: &str| body[k].as_str().and_then(super::proxy::normalize_proxy_url);
     let no_proxy = body["no_proxy"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).map(str::to_owned).collect();
     super::proxy::set_host(super::proxy::Effective { http: url("http"), https: url("https"), no_proxy, pac: body["pac"].as_bool().unwrap_or(false) });
@@ -1587,8 +1781,18 @@ fn set_proxy(req: &Request) -> Result<Value, Error> {
         validate_custom_proxy("http", &http)?;
         validate_custom_proxy("https", &https)?;
     }
+    // The container address pool is saved by the same Save. Checked first,
+    // so a bad one saves nothing; a window that doesn't send one keeps it.
+    let pool = match body.get("pool") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(p)) => Some(super::pool::parse(p).map_err(Error::BadRequest)?),
+        Some(_) => return Err(Error::BadRequest("pool must be a range, like 10.200.0.0/16".into())),
+    };
     super::proxy::save(&json!({"mode": mode, "http": http, "https": https, "no_proxy": no_proxy, "containers": body["containers"].as_bool().unwrap_or(false)}))
         .map_err(Error::Io)?;
+    if let Some(pool) = pool {
+        super::pool::save(pool).map_err(Error::Io)?;
+    }
     Ok(super::proxy::report())
 }
 
@@ -1645,6 +1849,7 @@ fn set_resources(req: &Request) -> Result<(), Error> {
     use super::engine as e;
     let path = e::resources_path().ok_or_else(|| Error::Io(io::Error::other("HOME is not set")))?;
     let current_disk = cfg!(target_os = "macos").then(crate::guest::disk::current_gb);
+    let nested_virt_supported = cfg!(target_os = "macos").then(e::nested_virtualization_supported);
     save_resources(
         &req.body,
         &path,
@@ -1653,9 +1858,11 @@ fn set_resources(req: &Request) -> Result<(), Error> {
         current_disk,
         e::vm_disk_gb_config(),
         e::vm_shared_nat_config(),
+        nested_virt_supported,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn save_resources(
     raw_body: &[u8],
     path: &std::path::Path,
@@ -1664,6 +1871,7 @@ fn save_resources(
     current_disk_gb: Option<u64>,
     existing_disk_gb: Option<u64>,
     existing_shared_nat: Option<bool>,
+    nested_virt_supported: Option<bool>,
 ) -> Result<(), Error> {
     let body: Value = serde_json::from_slice(raw_body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
     let cpus = body["cpus"].as_u64().filter(|c| (1..=max_cpus).contains(c)).ok_or_else(|| Error::BadRequest(format!("cpus must be 1 to {max_cpus}")))?;
@@ -1697,6 +1905,21 @@ fn save_resources(
         out["shared_nat"] = json!(shared_nat);
     } else if let Some(prev) = existing_shared_nat {
         out["shared_nat"] = json!(prev);
+    }
+    // Left out, the saved userspace NAT setting stays (#1467).
+    if let Some(val) = body.get("userspace_nat").filter(|v| !v.is_null()) {
+        let enabled = val.as_bool().ok_or_else(|| Error::BadRequest("userspace_nat must be a boolean".into()))?;
+        out["userspace_nat"] = json!(enabled);
+    }
+    if let Some(val) = body.get("nested_virtualization").filter(|v| !v.is_null()) {
+        let enabled = val.as_bool().ok_or_else(|| Error::BadRequest("nested_virtualization must be a boolean".into()))?;
+        if enabled && nested_virt_supported == Some(false) {
+            return Err(Error::BadRequest(format!(
+                "nested virtualization is not supported on this Mac ({})",
+                super::engine::nested_virtualization_unsupported_reason()
+            )));
+        }
+        out["nested_virtualization"] = json!(enabled);
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(Error::Io)?;
@@ -1987,8 +2210,8 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, wanted: &Plat
     if _pull_awake.is_some() {
         let _ = engine.vm();
     }
-    let tee = engine.pull_tee(!loopback);
-    let tee = tee.as_ref().map(|t| t as &dyn kiri_image::registry::LayerTee);
+    let tee_owner = engine.pull_tee(!loopback);
+    let tee = tee_owner.as_ref().map(|t| t as &dyn kiri_image::registry::LayerTee);
     let mut result = client.pull_tee(&engine.store, reference, wanted, &on_progress, &job.cancel, tee);
     // An image built only for amd64 runs through Rosetta, as on Docker Desktop.
     if let Err(kiri_image::registry::Error::NoPlatform { available, .. }) = &result {
@@ -1998,6 +2221,9 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, wanted: &Plat
             result = client.pull_tee(&engine.store, reference, &amd64, &on_progress, &job.cancel, tee);
         }
     }
+    // Release stream-unpack guards and layer pins right after `pull_tee` has
+    // published the image and run `finish_pull`, before `prune_layers` below (#1480).
+    drop(tee_owner);
     match result {
         Ok(image) => {
             engine.prune_layers();
@@ -3938,7 +4164,7 @@ fn volumes(req: &Request, engine: &Engine) -> Result<Value, Error> {
         .volume_list()
         .iter()
         .filter(|v| {
-            f.name(&v.name)
+            f.stored_name(&v.name)
                 && f.labels(&v.labels)
                 && f.any("driver", |d| d == "local")
                 && dangling.is_none_or(|d| d == engine.volume_users(&v.name).is_empty())
@@ -4612,9 +4838,11 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
     }
     // A local image for another platform is not the one asked for: the CLI
     // pulls the right one when told there is none.
-    if let Some(p) = req.query("platform").filter(|p| !p.is_empty()).and_then(Platform::parse) {
-        if image.platform != p.to_string() {
-            return Err(Error::NotFound(format!("No such image: {image_name} for {p}")));
+    if let Some(raw_p) = req.query("platform").filter(|p| !p.is_empty())
+        && let Some(spec) = Platform::parse_with_variant(raw_p)
+    {
+        if !Platform::matches_spec(&image.platform, &spec) {
+            return Err(Error::NotFound(format!("No such image: {image_name} for {raw_p}")));
         }
     }
     // The image's own config, for what Kiri's image model does not keep.
@@ -5124,6 +5352,8 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
         &[
             "id", "name", "label", "label!", "status", "ancestor", "network", "exited", "volume", "health",
             "publish", "expose", "before", "since", "is-task",
+            // Linux ignores this Windows-only filter.
+            "isolation",
         ],
     )?;
     if let Some(bad) = f.values("health").and_then(|v| v.iter().find(|v| !super::health::valid_filter(v))) {
@@ -5147,6 +5377,8 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let is_task = f.bool("is-task").map_err(Error::BadRequest)?;
     let publish_filters = parse_port_filters(&f, "publish")?;
     let expose_filters = parse_port_filters(&f, "expose")?;
+    let filter_publish = !publish_filters.is_empty();
+    let filter_expose = !expose_filters.is_empty();
     let limit = match req.query("limit").filter(|v| !v.is_empty()) {
         Some(v) => {
             let n = v
@@ -5189,8 +5421,9 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
             })
             && f.any("volume", |v| c.spec.volumes.iter().chain(&c.spec.anon_volumes).any(|n| n == v) || c.spec.mount_info.iter().any(|m| m["Destination"] == v || m["Source"] == v))
             && f.any("health", |v| v == health.get(&c.id).map_or("none", |h| h.status.as_str()))
-            && matches_published(c, &publish_filters)
-            && matches_exposed(c, &expose_filters);
+            && ((!filter_publish && !filter_expose)
+                || (filter_publish && matches_published(c, &publish_filters))
+                || (filter_expose && matches_exposed(c, &expose_filters)));
         if !keep {
             return Some((c.created, c.id.clone(), None));
         }
@@ -5462,7 +5695,7 @@ fn network_json(engine: &Engine, n: &super::network::Network, with_members: bool
 
 fn network_matches(f: &Filters, dangling: Option<bool>, engine: &Engine, n: &super::network::Network) -> bool {
     let labels = if n.labels.is_object() { n.labels.clone() } else { json!({}) };
-    f.name(&n.name)
+    f.stored_name(&n.name)
         && f.network_id(&n.id)
         && f.any("driver", |v| v == n.driver)
         && f.labels(&labels)
@@ -5477,6 +5710,15 @@ fn networks(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, NETWORK_FILTERS)?;
     if f.values("type").is_some_and(|vals| vals.iter().any(|v| !matches!(v.as_str(), "builtin" | "custom"))) {
         return Err(Error::BadRequest("invalid value for filter 'type': must be 'builtin' or 'custom'".into()));
+    }
+    // Docker's network list (moby daemon/network/filter.go) rejects more than
+    // one distinct value (a set, so a repeated string counts once) before parsing.
+    if f.values("dangling")
+        .is_some_and(|v| v.iter().any(|s| s != &v[0]))
+    {
+        return Err(Error::BadRequest(
+            "got more than one value for filter key \"dangling\"".into(),
+        ));
     }
     let dangling = f.bool("dangling").map_err(Error::BadRequest)?;
     let list: Vec<super::network::Network> = engine.lock_net().all().to_vec();
@@ -5563,7 +5805,7 @@ fn wait(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
 
 fn attach(req: &Request, engine: &Arc<Engine>, key: &str, w: &mut UnixStream, r: &mut BufReader<UnixStream>) -> io::Result<Next> {
     let (want_out, want_err, want_in) = (req.flag("stdout"), req.flag("stderr"), req.flag("stdin"));
-    let (id, tty, rx) = match engine.attach(key) {
+    let (id, tty, exits, rx) = match engine.attach(key) {
         Ok(v) => v,
         Err(e) => {
             error(w, e)?;
@@ -5572,7 +5814,7 @@ fn attach(req: &Request, engine: &Arc<Engine>, key: &str, w: &mut UnixStream, r:
     };
     http::upgrade_if_asked(req, w)?;
     if want_in {
-        forward_stdin(engine.clone(), id, r)?;
+        forward_stdin(engine.clone(), id, Some(exits), r)?;
     }
     pump(rx, tty, want_out, want_err, w)?;
     let _ = w.shutdown(std::net::Shutdown::Write);
@@ -5581,12 +5823,12 @@ fn attach(req: &Request, engine: &Arc<Engine>, key: &str, w: &mut UnixStream, r:
 
 /// Copies the client's side of a hijacked connection into the process's
 /// stdin, on its own thread, ending with CloseStdin at EOF.
-fn forward_stdin(engine: Arc<Engine>, id: String, r: &mut BufReader<UnixStream>) -> io::Result<()> {
+fn forward_stdin(engine: Arc<Engine>, id: String, exits: Option<u64>, r: &mut BufReader<UnixStream>) -> io::Result<()> {
     // Anything the client sent right behind the request is already buffered.
     let early = r.buffer().to_vec();
     let mut stream = r.get_ref().try_clone()?;
     std::thread::Builder::new().name("kiri-stdin".into()).spawn(move || {
-        if !early.is_empty() && engine.input(&id, &early).is_err() {
+        if !early.is_empty() && engine.input_for(&id, &early, exits).is_err() {
             return;
         }
         let mut buf = vec![0u8; 32 * 1024];
@@ -5595,13 +5837,13 @@ fn forward_stdin(engine: Arc<Engine>, id: String, r: &mut BufReader<UnixStream>)
             match io::Read::read(&mut stream, &mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if engine.input(&id, &buf[..n]).is_err() {
+                    if engine.input_for(&id, &buf[..n], exits).is_err() {
                         return;
                     }
                 }
             }
         }
-        let _ = engine.close_stdin(&id);
+        let _ = engine.close_stdin_for(&id, exits);
     })?;
     Ok(())
 }
@@ -5698,15 +5940,16 @@ fn exec_start(req: &Request, engine: &Arc<Engine>, id: &str, w: &mut UnixStream,
         }
     };
     if detach {
-        // Nobody will read the output; let it drain on its own thread.
-        std::thread::spawn(move || for _ in rx {});
+        // Nobody will read the output; let it drain on its own thread. Out of
+        // threads, `rx` is dropped and the engine stops sending it.
+        let _ = std::thread::Builder::new().spawn(move || for _ in rx {});
         // 200 with no body, as Docker answers a detached start.
         http::empty(w, 200)?;
         return Ok(Next::KeepAlive);
     }
     http::upgrade_if_asked(req, w)?;
     if stdin {
-        forward_stdin(engine.clone(), id.to_owned(), r)?;
+        forward_stdin(engine.clone(), id.to_owned(), None, r)?;
     }
     pump(rx, tty, true, true, w)?;
     let _ = w.shutdown(std::net::Shutdown::Write);
@@ -5800,7 +6043,19 @@ fn logs(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
     http::chunk(w, &out)?;
     out.clear();
     if let (Some(rx), false) = (logs.live, ended) {
-        'live: while let Ok(r) = rx.recv() {
+        let mut client_gone = false;
+        'live: loop {
+            let r = match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(r) => r,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if peer_disconnected(w) {
+                        client_gone = true;
+                        break 'live;
+                    }
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break 'live,
+            };
             let mut next = Some(r);
             // Whatever else is already waiting goes in the same chunk.
             while let Some(r) = next {
@@ -5814,9 +6069,36 @@ fn logs(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
             http::chunk(w, &out)?;
             out.clear();
         }
+        if client_gone {
+            return Ok(Next::Close);
+        }
     }
     http::end(w)?;
     Ok(Next::KeepAlive)
+}
+
+/// Returns whether the peer end of `stream` has closed without consuming any
+/// unread bytes on the socket.
+fn peer_disconnected(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut pfd = libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: `pfd` is a valid single-element pollfd for a live socket descriptor.
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    if rc <= 0 {
+        return false;
+    }
+    if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        return true;
+    }
+    if pfd.revents & libc::POLLIN != 0 {
+        let mut b = [0u8; 1];
+        // SAFETY: `b` is a valid 1-byte buffer; MSG_PEEK | MSG_DONTWAIT neither consumes data nor blocks.
+        let n = unsafe { libc::recv(stream.as_raw_fd(), b.as_mut_ptr().cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+        if n == 0 {
+            return true;
+        }
+    }
+    false
 }
 
 /// `KILL`, `SIGTERM`, `9` … as a Linux signal number: it is delivered in
@@ -6589,6 +6871,10 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
+        // Linux ignores the Windows-only `isolation` filter.
+        assert_eq!(names(&[("filters", r#"{"isolation":["default"]}"#)]), ["/third", "/first"]);
+        assert_eq!(names(&[("filters", r#"{"isolation":["process"],"name":["first"]}"#)]), ["/first"]);
+
         // `before` and `since` do NOT force `all=true`, and resolve stopped anchors.
         assert_eq!(names(&[("filters", r#"{"before":["fourth"]}"#)]), ["/third", "/first"]);
         assert_eq!(names(&[("filters", r#"{"since":["second"]}"#)]), ["/third"]);
@@ -6749,6 +7035,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn network_and_volume_name_filters_see_names_without_a_leading_slash() {
+        // Docker matches network and volume names as stored, with no `/`;
+        // only container names are tried with and without one.
+        let (root, engine) = engine_in("net-vol-names", false);
+        engine
+            .lock_net()
+            .create("custom-net", Default::default())
+            .unwrap();
+        engine.volume_ensure("data", json!({}), false).unwrap();
+        let rows = |v: Value, key: &str| {
+            let mut got: Vec<String> = v
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r[key].as_str().unwrap().to_owned())
+                .collect();
+            got.sort();
+            got
+        };
+        let net = |f: &str| {
+            rows(
+                networks(
+                    &Request::internal("GET", "/networks", &[("filters", f)], Vec::new()),
+                    &engine,
+                )
+                .unwrap(),
+                "Name",
+            )
+        };
+        let vol = |f: &str| {
+            let v = volumes(
+                &Request::internal("GET", "/volumes", &[("filters", f)], Vec::new()),
+                &engine,
+            )
+            .unwrap();
+            rows(v["Volumes"].clone(), "Name")
+        };
+        assert!(net(r#"{"name":["^/"]}"#).is_empty());
+        assert!(net(r#"{"name":["^/bridge$"]}"#).is_empty());
+        assert_eq!(net(r#"{"name":["^bridge$"]}"#), ["bridge"]);
+        assert_eq!(net(r#"{"name":["^/?custom-net$"]}"#), ["custom-net"]);
+        assert_eq!(net(r#"{"name":["^/host$","^none$"]}"#), ["none"]);
+        assert!(vol(r#"{"name":["^/"]}"#).is_empty());
+        assert!(vol(r#"{"name":["^/data$"]}"#).is_empty());
+        assert_eq!(vol(r#"{"name":["^data$"]}"#), ["data"]);
+        assert_eq!(vol(r#"{"name":["^[/]?data$","a["]}"#), ["data"]);
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     fn engine_in(name: &str, damaged: bool) -> (std::path::PathBuf, std::sync::Arc<Engine>) {
         let root = std::env::temp_dir().join(format!("kiri-rm-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -6760,10 +7098,75 @@ mod tests {
         (root, engine)
     }
 
+    /// Docker's network list rejects a `dangling` key holding more than one
+    /// distinct value on `GET /networks`, even when
+    /// they mean the same boolean (`true` and `1`); one value, or the same
+    /// string twice, still filters.
+    #[test]
+    fn network_list_refuses_more_than_one_dangling_value() {
+        let (root, engine) = engine_in("net-dangling-multi", false);
+        engine
+            .lock_net()
+            .create("unused-net", Default::default())
+            .unwrap();
+        let net_names = |f: &str| {
+            let req = Request::internal("GET", "/networks", &[("filters", f)], Vec::new());
+            networks(&req, &engine).map(|v| {
+                let mut got: Vec<String> = v
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["Name"].as_str().unwrap().to_owned())
+                    .collect();
+                got.sort();
+                got
+            })
+        };
+        let many = "got more than one value for filter key \"dangling\"";
+        for bad in [
+            r#"{"dangling":["true","1"]}"#,
+            r#"{"dangling":["false","0"]}"#,
+            r#"{"dangling":["true","false"]}"#,
+        ] {
+            assert!(
+                matches!(net_names(bad), Err(Error::BadRequest(m)) if m == many),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            net_names(r#"{"dangling":["true"]}"#).unwrap(),
+            ["unused-net"]
+        );
+        assert_eq!(net_names(r#"{"dangling":["1"]}"#).unwrap(), ["unused-net"]);
+        assert_eq!(
+            net_names(r#"{"dangling":["true","true"]}"#).unwrap(),
+            ["unused-net"]
+        );
+        assert_eq!(
+            net_names(r#"{"dangling":["false"]}"#).unwrap(),
+            ["bridge", "host", "none"]
+        );
+        assert_eq!(
+            net_names(r#"{"dangling":["0"]}"#).unwrap(),
+            ["bridge", "host", "none"]
+        );
+        assert_eq!(
+            net_names("{}").unwrap(),
+            ["bridge", "host", "none", "unused-net"]
+        );
+        for bad in [r#"{"dangling":["bogus"]}"#, r#"{"dangling":["yes"]}"#] {
+            assert!(
+                matches!(net_names(bad), Err(Error::BadRequest(m)) if m.starts_with("invalid filter 'dangling")),
+                "{bad}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn test_image(name: &str) -> kiri_image::Image {
         kiri_image::Image { mirror: None,
             name: name.into(), digest: "sha256:0123".into(), index_digest: None, config_digest: "sha256:0123".into(),
-            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
+            layers: Vec::new(), size: 0, platform: format!("linux/{}", kiri_image::Platform::host_linux().architecture), created: String::new(), pulled_at: 0, config: Default::default(),
         }
     }
 
@@ -7950,8 +8353,9 @@ mod tests {
                 let engine = engine.clone();
                 move || serve(server, engine, Caller::Host)
             });
-            client.write_all(requests.as_bytes()).unwrap();
+            // Before the request: a Mac refuses it once the other end has closed.
             client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            client.write_all(requests.as_bytes()).unwrap();
             let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
             let ended = loop {
                 match client.read(&mut buf) {
@@ -8545,6 +8949,148 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// #1478: a locally loaded image (e.g. Paketo Buildpacks / Spring Boot)
+    /// has no registry source to re-fetch its compressed layer blobs from.
+    /// Evicting those blobs on container create/run forced `docker save` to
+    /// repack layers from the guest, changing `rootfs.diff_ids` and config ID.
+    #[test]
+    fn save_keeps_loaded_layer_diff_ids_after_eviction_check() {
+        use std::io::{Read, Write};
+        let (root, engine) = engine_in("save-keeps-loaded-diffid", false);
+        let put = |bytes: &[u8]| {
+            let mut w = engine.store.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        // Non-canonical tar: entries out of sorted order (`b.txt` before `a.txt`),
+        // explicit uname/mtime so a guest repack produces a different diff_id.
+        let build_tar = |entries: &[(&str, &[u8], u64)]| {
+            let mut b = tar::Builder::new(Vec::new());
+            for (name, data, mtime) in entries {
+                let mut h = tar::Header::new_ustar();
+                h.set_size(data.len() as u64);
+                h.set_mode(0o644);
+                h.set_mtime(*mtime);
+                h.set_username("root").unwrap();
+                h.set_cksum();
+                b.append_data(&mut h, name, *data).unwrap();
+            }
+            b.into_inner().unwrap()
+        };
+        let original_tar = build_tar(&[("b.txt", b"two\n", 315_532_800), ("a.txt", b"one\n", 315_532_800)]);
+        let repacked_tar = build_tar(&[("a.txt", b"one\n", 0), ("b.txt", b"two\n", 0)]);
+        let original_diff_id = kiri_image::store::sha256_digest(&original_tar);
+        let repacked_diff_id = kiri_image::store::sha256_digest(&repacked_tar);
+        assert_ne!(original_diff_id, repacked_diff_id);
+
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&original_tar).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+
+        let config = json!({
+            "os": "linux",
+            "architecture": "amd64",
+            "config": {},
+            "rootfs": {"type": "layers", "diff_ids": [original_diff_id]},
+        });
+        let (cfg_digest, _) = put(&serde_json::to_vec(&config).unwrap());
+        let (blob_digest, blob_size) = put(&gz_bytes);
+        let src = kiri_image::archive::from_config(
+            "paketo-local:1".into(),
+            &cfg_digest,
+            &config,
+            vec![kiri_image::Layer::new(blob_digest.clone(), blob_size, "application/vnd.docker.image.rootfs.diff.tar.gzip".into())],
+        );
+        let mut archive = Vec::new();
+        kiri_image::archive::save(&engine.store, &[src], &mut archive).unwrap();
+        let _ = engine.store.remove_image("paketo-local:1");
+        kiri_image::archive::load(&engine.store, archive.as_slice()).unwrap();
+
+        // Also store a pulled image with a distinct layer that DOES have a registry source.
+        let pulled_tar = build_tar(&[("p.txt", b"pulled\n", 0)]);
+        let pulled_diff_id = kiri_image::store::sha256_digest(&pulled_tar);
+        let mut pulled_gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        pulled_gz.write_all(&pulled_tar).unwrap();
+        let (pulled_blob, pulled_size) = put(&pulled_gz.finish().unwrap());
+        let pulled_cfg = json!({
+            "os": "linux", "architecture": "amd64", "config": {},
+            "rootfs": {"type": "layers", "diff_ids": [pulled_diff_id]},
+        });
+        let (pulled_cfg_digest, _) = put(&serde_json::to_vec(&pulled_cfg).unwrap());
+        let mut pulled_layer = kiri_image::Layer::new(pulled_blob.clone(), pulled_size, "application/vnd.docker.image.rootfs.diff.tar.gzip".into());
+        pulled_layer.source = Some("library/alpine".into());
+        let mut pulled_img = kiri_image::archive::from_config("alpine:pulled".into(), &pulled_cfg_digest, &pulled_cfg, vec![pulled_layer]);
+        pulled_img.digest = "sha256:1111111111111111111111111111111111111111111111111111111111111111".into();
+        engine.store.put_image(pulled_img.clone()).unwrap();
+
+        // Mark both layers durably unpacked in the guest, install a pack_layer fixture
+        // returning a re-normalized tar, then run the container-create eviction path.
+        engine
+            .store
+            .mark_layers_unpacked_matching(&[
+                (blob_digest.clone(), original_diff_id.clone(), original_tar.len() as u64),
+                (pulled_blob.clone(), pulled_diff_id.clone(), pulled_tar.len() as u64),
+            ])
+            .unwrap();
+        let repacked_clone = repacked_tar.clone();
+        let _ = engine.pack_layer_fixture.set(Box::new(move |_digest: &str, out: &mut dyn std::io::Write| {
+            out.write_all(&repacked_clone)?;
+            Ok(repacked_clone.len() as u64)
+        }));
+
+        let loaded = engine.store.find("paketo-local:1").unwrap().unwrap();
+        engine.evict_image_blobs(&loaded);
+        engine.evict_image_blobs(&pulled_img);
+
+        // Pulled layer IS evicted (single copy on disk); locally loaded layer is preserved.
+        assert!(!engine.store.blob_path(&pulled_blob).unwrap().is_file(), "pulled layer should still be evicted");
+        assert!(engine.store.blob_path(&blob_digest).unwrap().is_file(), "locally loaded layer blob must not be evicted");
+
+        // `docker save` must return the exact original config digest and diff_ids.
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let served = std::thread::spawn({
+            let engine = engine.clone();
+            move || serve(server, engine, Caller::Host)
+        });
+        write!(client, "GET /v1.47/images/get?names=paketo-local%3A1 HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n").unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).unwrap();
+        served.join().unwrap().unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&raw[..split]);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let mut body = &raw[split + 4..];
+        let mut tar_body = Vec::new();
+        while let Some(crlf) = body.windows(2).position(|w| w == b"\r\n") {
+            let size = usize::from_str_radix(std::str::from_utf8(&body[..crlf]).unwrap().trim(), 16).unwrap();
+            body = &body[crlf + 2..];
+            if size == 0 {
+                break;
+            }
+            tar_body.extend_from_slice(&body[..size]);
+            body = &body[size + 2..];
+        }
+        let mut entries = std::collections::HashMap::new();
+        let mut ar = tar::Archive::new(tar_body.as_slice());
+        for e in ar.entries().unwrap() {
+            let mut e = e.unwrap();
+            let p = e.path().unwrap().to_string_lossy().into_owned();
+            let mut buf = Vec::new();
+            e.read_to_end(&mut buf).unwrap();
+            entries.insert(p, buf);
+        }
+        let manifest: Value = serde_json::from_slice(entries.get("manifest.json").expect("manifest.json")).unwrap();
+        let cfg_path = manifest[0]["Config"].as_str().expect("Config");
+        let saved_cfg_bytes = entries.get(cfg_path).expect("config blob");
+        let saved_cfg_digest = kiri_image::store::sha256_digest(saved_cfg_bytes);
+        let saved_cfg: Value = serde_json::from_slice(saved_cfg_bytes).unwrap();
+        assert_eq!(saved_cfg["rootfs"]["diff_ids"], json!([original_diff_id]));
+        assert_eq!(saved_cfg_digest, loaded.config_digest);
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn image_load_takes_gzip_archives() {
         use std::io::{Read, Write};
@@ -8588,7 +9134,7 @@ mod tests {
                 let engine = engine.clone();
                 move || serve(server, engine, Caller::Host)
             });
-            write!(client, "POST /images/load?quiet=0 HTTP/1.1\r\nHost: docker\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+            write!(client, "POST /images/load?quiet=0 HTTP/1.1\r\nHost: docker\r\nConnection: close\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
             client.write_all(body).unwrap();
             let mut answer = String::new();
             client.read_to_string(&mut answer).unwrap();
@@ -8603,6 +9149,44 @@ mod tests {
             assert!(answer.starts_with("HTTP/1.1 200"), "{name}: {answer}");
             assert!(answer.contains("Loaded image: demo:gz"), "{name}: {answer}");
             assert_eq!(found.as_deref(), Some(cfg.as_str()), "{name}");
+        }
+        // Keep-alive after POST /images/load with trailing tar padding (#1478):
+        // both Content-Length and chunked uploads drain unread padding and keep
+        // the connection open for a subsequent GET /_ping.
+        let mut padded = plain.clone();
+        padded.extend_from_slice(&[0u8; 4096]);
+        for chunked in [false, true] {
+            let (root, engine) = engine_in(if chunked { "load-keepalive-chunked" } else { "load-keepalive-cl" }, false);
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let served = std::thread::spawn({
+                let engine = engine.clone();
+                move || serve(server, engine, Caller::Host)
+            });
+            if chunked {
+                client
+                    .write_all(b"POST /images/load?quiet=0 HTTP/1.1\r\nHost: docker\r\nContent-Type: application/x-tar\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    .unwrap();
+                write!(client, "{:x}\r\n", padded.len()).unwrap();
+                client.write_all(&padded).unwrap();
+                client.write_all(b"\r\n0\r\n\r\n").unwrap();
+            } else {
+                write!(
+                    client,
+                    "POST /images/load?quiet=0 HTTP/1.1\r\nHost: docker\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\n\r\n",
+                    padded.len()
+                )
+                .unwrap();
+                client.write_all(&padded).unwrap();
+            }
+            client.write_all(b"GET /_ping HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n").unwrap();
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).unwrap();
+            served.join().unwrap().unwrap();
+            assert_eq!(answer.matches("HTTP/1.1 200").count(), 2, "chunked={chunked}: {answer}");
+            assert!(answer.contains("Loaded image: demo:gz"), "chunked={chunked}: {answer}");
+            assert!(answer.ends_with("OK"), "chunked={chunked}: {answer}");
+            drop(engine);
+            let _ = std::fs::remove_dir_all(root);
         }
         // Formats Docker takes that Kiri doesn't yet say so, not "cksum",
         // and the client gets that answer after sending all of a big body.
@@ -8701,7 +9285,7 @@ mod tests {
                 let engine = engine.clone();
                 move || serve(server, engine, Caller::Host)
             });
-            write!(client, "POST /v1.48/images/load{query} HTTP/1.1\r\nHost: docker\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+            write!(client, "POST /v1.48/images/load{query} HTTP/1.1\r\nHost: docker\r\nConnection: close\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
             client.write_all(body).unwrap();
             let mut answer = String::new();
             client.read_to_string(&mut answer).unwrap();
@@ -8730,6 +9314,189 @@ mod tests {
         let (ans, imgs) = post("oci-bad-plat", "?platform=%2F", &tagged_tar);
         assert!(ans.starts_with("HTTP/1.1 400") && ans.contains("invalid platform"), "{ans}");
         assert!(imgs.is_empty());
+    }
+
+    #[test]
+    fn save_filters_by_platform_and_reports_api_1_48() {
+        use std::io::{Read, Write};
+        use crate::dockerctx::sha256_hex;
+
+        let mut ver_client = {
+            let (root, engine) = engine_in("save-ver", false);
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let served = std::thread::spawn({
+                let engine = engine.clone();
+                move || serve(server, engine, Caller::Host)
+            });
+            write!(client, "GET /version HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n").unwrap();
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).unwrap();
+            served.join().unwrap().unwrap();
+            drop(engine);
+            let _ = std::fs::remove_dir_all(root);
+            answer
+        };
+        assert!(ver_client.contains("\"ApiVersion\":\"1.48\""), "{ver_client}");
+        ver_client.clear();
+
+        let (root, engine) = engine_in("save-platform", false);
+        let make_oci = |tag: &str, arch: &str, variant: Option<&str>| {
+            let mut b = tar::Builder::new(Vec::new());
+            let mut add = |path: &str, bytes: &[u8]| {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(bytes.len() as u64);
+                h.set_mode(0o644);
+                h.set_cksum();
+                b.append_data(&mut h, path, bytes).unwrap();
+            };
+            let mut cfg_obj = json!({
+                "architecture": arch,
+                "os": "linux",
+                "config": {},
+                "rootfs": {"type": "layers", "diff_ids": []}
+            });
+            let mut plat_obj = json!({"architecture": arch, "os": "linux"});
+            if let Some(v) = variant {
+                cfg_obj["variant"] = json!(v);
+                plat_obj["variant"] = json!(v);
+            }
+            let config = serde_json::to_vec(&cfg_obj).unwrap();
+            let cfg_digest = format!("sha256:{}", sha256_hex(&config));
+            let manifest = serde_json::to_vec(&json!({
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "size": config.len(), "digest": cfg_digest},
+                "layers": []
+            }))
+            .unwrap();
+            let man_digest = format!("sha256:{}", sha256_hex(&manifest));
+            add(&format!("blobs/sha256/{}", cfg_digest.strip_prefix("sha256:").unwrap()), &config);
+            add(&format!("blobs/sha256/{}", man_digest.strip_prefix("sha256:").unwrap()), &manifest);
+            add(
+                "index.json",
+                &serde_json::to_vec(&json!({
+                    "schemaVersion": 2,
+                    "manifests": [{
+                        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                        "size": manifest.len(),
+                        "digest": man_digest,
+                        "platform": plat_obj,
+                        "annotations": {"org.opencontainers.image.ref.name": tag}
+                    }]
+                }))
+                .unwrap(),
+            );
+            b.into_inner().unwrap()
+        };
+
+        let load_tar = |query: &str, tar_bytes: &[u8]| {
+            let (mut c_load, s_load) = UnixStream::pair().unwrap();
+            let t_load = std::thread::spawn({
+                let engine = engine.clone();
+                move || serve(s_load, engine, Caller::Host)
+            });
+            write!(
+                c_load,
+                "POST /v1.48/images/load?{query} HTTP/1.1\r\nHost: docker\r\nConnection: close\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\n\r\n",
+                tar_bytes.len()
+            )
+            .unwrap();
+            c_load.write_all(tar_bytes).unwrap();
+            let mut load_ans = String::new();
+            c_load.read_to_string(&mut load_ans).unwrap();
+            t_load.join().unwrap().unwrap();
+            assert!(load_ans.starts_with("HTTP/1.1 200"), "{load_ans}");
+        };
+
+        let amd64_tar = make_oci("demo/save:1", "amd64", None);
+        let armv7_tar = make_oci("demo/save-arm:1", "arm", Some("v7"));
+        load_tar("platform=linux%2Famd64", &amd64_tar);
+        load_tar("platform=linux%2Farm", &armv7_tar);
+
+        let get_save_raw = |path: &str| -> (String, Vec<u8>) {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let served = std::thread::spawn({
+                let engine = engine.clone();
+                move || serve(server, engine, Caller::Host)
+            });
+            write!(client, "GET {path} HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n").unwrap();
+            let mut raw = Vec::new();
+            client.read_to_end(&mut raw).unwrap();
+            served.join().unwrap().unwrap();
+            let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+            let mut body = &raw[split + 4..];
+            let decoded = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+                let mut out = Vec::new();
+                while let Some(crlf) = body.windows(2).position(|w| w == b"\r\n") {
+                    let size = usize::from_str_radix(std::str::from_utf8(&body[..crlf]).unwrap().trim(), 16).unwrap();
+                    body = &body[crlf + 2..];
+                    if size == 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&body[..size]);
+                    body = &body[size + 2..];
+                }
+                out
+            } else {
+                body.to_vec()
+            };
+            (head, decoded)
+        };
+
+        let exported_config = |tar_body: &[u8]| -> Value {
+            let mut entries = std::collections::HashMap::new();
+            let mut ar = tar::Archive::new(tar_body);
+            for e in ar.entries().unwrap() {
+                let mut e = e.unwrap();
+                let p = e.path().unwrap().to_string_lossy().into_owned();
+                let mut buf = Vec::new();
+                e.read_to_end(&mut buf).unwrap();
+                entries.insert(p, buf);
+            }
+            let manifest: Value = serde_json::from_slice(entries.get("manifest.json").expect("manifest.json")).unwrap();
+            let cfg_path = manifest[0]["Config"].as_str().expect("Config path");
+            serde_json::from_slice(entries.get(cfg_path).expect("config blob")).unwrap()
+        };
+
+        let (ok_str_head, ok_str_tar) = get_save_raw("/v1.48/images/get?names=demo%2Fsave%3A1&platform=linux%2Famd64");
+        assert!(ok_str_head.starts_with("HTTP/1.1 200"), "{ok_str_head}");
+        let cfg = exported_config(&ok_str_tar);
+        assert_eq!(cfg["os"], "linux");
+        assert_eq!(cfg["architecture"], "amd64");
+
+        let (ok_json_head, ok_json_tar) = get_save_raw("/v1.48/images/get?names=demo%2Fsave%3A1&platform=%7B%22architecture%22%3A%22amd64%22%2C%22os%22%3A%22linux%22%7D");
+        assert!(ok_json_head.starts_with("HTTP/1.1 200"), "{ok_json_head}");
+        assert_eq!(exported_config(&ok_json_tar)["architecture"], "amd64");
+
+        // Variant matching: arm/v7 matches linux/arm/v7 and rejects linux/arm/v6.
+        let (ok_v7_head, ok_v7_tar) = get_save_raw("/v1.48/images/get?names=demo%2Fsave-arm%3A1&platform=linux%2Farm%2Fv7");
+        assert!(ok_v7_head.starts_with("HTTP/1.1 200"), "{ok_v7_head}");
+        let arm_cfg = exported_config(&ok_v7_tar);
+        assert_eq!(arm_cfg["architecture"], "arm");
+        assert_eq!(arm_cfg["variant"], "v7");
+
+        let (miss_v6_head, _) = get_save_raw("/v1.48/images/get?names=demo%2Fsave-arm%3A1&platform=linux%2Farm%2Fv6");
+        assert!(miss_v6_head.starts_with("HTTP/1.1 404"), "{miss_v6_head}");
+
+        let (miss_head, _) = get_save_raw("/v1.48/images/get?names=demo%2Fsave%3A1&platform=linux%2Fs390x");
+        assert!(miss_head.starts_with("HTTP/1.1 404"), "{miss_head}");
+
+        let (bad_head, _) = get_save_raw("/v1.48/images/get?names=demo%2Fsave%3A1&platform=%2F");
+        assert!(bad_head.starts_with("HTTP/1.1 400"), "{bad_head}");
+
+        let (empty_arr_head, _) = get_save_raw("/v1.48/images/get?names=demo%2Fsave%3A1&platform=%5B%5D");
+        assert!(empty_arr_head.starts_with("HTTP/1.1 400"), "{empty_arr_head}");
+
+        // Repeated platform query parameters are rejected with 400.
+        let (multi_param_head, _) = get_save_raw("/v1.48/images/get?names=demo%2Fsave%3A1&platform=linux%2Famd64&platform=linux%2Farm64");
+        assert!(multi_param_head.starts_with("HTTP/1.1 400"), "{multi_param_head}");
+
+        let (multi_arr_head, _) = get_save_raw("/v1.48/images/get?names=demo%2Fsave%3A1&platform=%5B%22linux%2Famd64%22%2C%22linux%2Farm64%22%5D");
+        assert!(multi_arr_head.starts_with("HTTP/1.1 400"), "{multi_arr_head}");
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// Every damaged gzip is a 400, including the ones Docker 29 accepts
@@ -9606,7 +10373,7 @@ mod network_option_tests {
         ));
         let engine = super::super::engine::boot_without_vm(&root);
         let cfg = json!({
-            "architecture": "arm64",
+            "architecture": kiri_image::Platform::host_linux().architecture,
             "os": "linux",
             "config": {"Cmd": ["sleep", "10"]},
             "rootfs": {"type": "layers", "diff_ids": []}
@@ -9664,7 +10431,7 @@ mod network_option_tests {
         ));
         let engine = super::super::engine::boot_without_vm(&root);
         let cfg = json!({
-            "architecture": "arm64",
+            "architecture": kiri_image::Platform::host_linux().architecture,
             "os": "linux",
             "config": {"Cmd": ["sleep", "10"]},
             "rootfs": {"type": "layers", "diff_ids": []}
@@ -9867,7 +10634,7 @@ mod network_option_tests {
         let _ = std::fs::remove_dir_all(&dir);
         let engine = super::super::engine::boot_without_vm(&dir);
         let cfg = json!({
-            "architecture": "arm64", "os": "linux",
+            "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux",
             "config": {"Cmd": ["true"], "ExposedPorts": {"53/udp": {}, "132/SCTP": {}, "0/tcp": {}, "bad/udp": {}}}
         });
         let mut w = engine.store.ingest().unwrap();
@@ -10146,7 +10913,7 @@ mod network_option_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let engine = super::super::engine::boot_without_vm(&dir);
-        let cfg = json!({"created": "2026-11-16T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["true"]}});
+        let cfg = json!({"created": "2026-11-16T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {"Cmd": ["true"]}});
         let mut w = engine.store.ingest().unwrap();
         io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
         let (digest, _) = w.finish().unwrap();
@@ -10179,7 +10946,7 @@ mod network_option_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let engine = super::super::engine::boot_without_vm(&dir);
-        let cfg = json!({"created": "2026-11-23T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["true"]}});
+        let cfg = json!({"created": "2026-11-23T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {"Cmd": ["true"]}});
         let mut w = engine.store.ingest().unwrap();
         io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
         let (digest, _) = w.finish().unwrap();
@@ -10231,7 +10998,7 @@ mod network_option_tests {
         };
         let (default_id, share_id, host_id, none_id, join_id, uts_id) = {
             let engine = super::super::engine::boot_without_vm(&dir);
-            let cfg = json!({"created": "2026-11-29T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["true"]}});
+            let cfg = json!({"created": "2026-11-29T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {"Cmd": ["true"]}});
             let mut w = engine.store.ingest().unwrap();
             io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
             let (digest, _) = w.finish().unwrap();
@@ -10298,7 +11065,7 @@ mod network_option_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let engine = super::super::engine::boot_without_vm(&dir);
-        let cfg = json!({"created": "2026-11-29T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["true"]}});
+        let cfg = json!({"created": "2026-11-29T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {"Cmd": ["true"]}});
         let mut w = engine.store.ingest().unwrap();
         io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
         let (digest, _) = w.finish().unwrap();
@@ -10365,7 +11132,7 @@ mod network_option_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let engine = super::super::engine::boot_without_vm(&dir);
-        let cfg = json!({"created": "2026-11-23T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["true"]}});
+        let cfg = json!({"created": "2026-11-23T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {"Cmd": ["true"]}});
         let mut w = engine.store.ingest().unwrap();
         io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
         let (digest, _) = w.finish().unwrap();
@@ -10396,7 +11163,7 @@ mod network_option_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let engine = super::super::engine::boot_without_vm(&dir);
-        let cfg = json!({"created": "2026-11-20T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["true"], "Volumes": {"/var/lib/img": {}}}});
+        let cfg = json!({"created": "2026-11-20T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {"Cmd": ["true"], "Volumes": {"/var/lib/img": {}}}});
         let mut w = engine.store.ingest().unwrap();
         io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
         let (digest, _) = w.finish().unwrap();
@@ -10486,7 +11253,7 @@ mod network_option_tests {
         std::fs::create_dir_all(&src).unwrap();
         let src_s = src.to_str().unwrap().to_owned();
         let engine = super::super::engine::boot_without_vm(&dir);
-        let cfg = json!({"created": "2026-11-20T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["true"], "Volumes": {"/var/lib/img": {}, "/img-overridden": {}}}});
+        let cfg = json!({"created": "2026-11-20T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {"Cmd": ["true"], "Volumes": {"/var/lib/img": {}, "/img-overridden": {}}}});
         let mut w = engine.store.ingest().unwrap();
         io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
         let (digest, _) = w.finish().unwrap();
@@ -10571,7 +11338,7 @@ mod network_option_tests {
         std::fs::create_dir_all(&src).unwrap();
         let src_s = src.to_str().unwrap().to_owned();
         let engine = super::super::engine::boot_without_vm(&root);
-        let cfg = json!({"created": "2026-11-20T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["true"]}});
+        let cfg = json!({"created": "2026-11-20T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {"Cmd": ["true"]}});
         let mut w = engine.store.ingest().unwrap();
         io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
         let (digest, _) = w.finish().unwrap();
@@ -10644,6 +11411,28 @@ mod network_option_tests {
     }
 
     #[test]
+    fn docker_info_reports_memory_while_the_vm_sleeps() {
+        let dir = std::env::temp_dir().join(format!("kiri-info-mem-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = Engine::boot(kiri_image::Store::open(&dir).unwrap()).unwrap();
+        assert!(!engine.is_awake());
+        let expected = if cfg!(target_os = "macos") {
+            crate::daemon::engine::memory_ceiling()
+        } else {
+            engine.memory().0
+        };
+        let info = super::info(&engine);
+        assert_eq!(info["MemTotal"], json!(expected));
+        assert!(info["MemTotal"].as_u64().unwrap() > 0);
+        // Zero-valued guest stats fall back, while non-zero live guest memory wins.
+        assert_eq!(super::info_mem_total(None, 8 << 30), 8 << 30);
+        assert_eq!(super::info_mem_total(Some((0, 0)), 8 << 30), 8 << 30);
+        assert_eq!(super::info_mem_total(Some((4 << 30, 2 << 30)), 8 << 30), 4 << 30);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn image_and_container_labels_follow_docker() {
         let dir = std::env::temp_dir().join(format!("kiri-labels-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -10660,7 +11449,7 @@ mod network_option_tests {
             "demo:labeled",
             json!({
                 "created": "2026-11-16T00:00:00Z",
-                "architecture": "arm64",
+                "architecture": kiri_image::Platform::host_linux().architecture,
                 "os": "linux",
                 "config": {
                     "Labels": {
@@ -10672,7 +11461,7 @@ mod network_option_tests {
         );
         put(
             "demo:plain",
-            json!({"created": "2026-11-16T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {}}),
+            json!({"created": "2026-11-16T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {}}),
         );
 
         let engine = Engine::boot(store).unwrap();
@@ -10740,7 +11529,7 @@ mod network_option_tests {
         let dir = std::env::temp_dir().join(format!("kiri-index-docker-io-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = kiri_image::Store::open(&dir).unwrap();
-        let cfg = json!({"created": "2026-11-29T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["sh"]}});
+        let cfg = json!({"created": "2026-11-29T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {"Cmd": ["sh"]}});
         let bytes = serde_json::to_vec(&cfg).unwrap();
         let mut w = store.ingest().unwrap();
         io::Write::write_all(&mut w, &bytes).unwrap();
@@ -10785,7 +11574,7 @@ mod network_option_tests {
         let store = kiri_image::Store::open(&dir).unwrap();
         for n in 0..200 {
             let cfg = json!({
-                "created": "2026-11-16T00:00:00Z", "architecture": "arm64", "os": "linux",
+                "created": "2026-11-16T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux",
                 "config": {"Env": ["PATH=/usr/bin"], "Cmd": ["sh"], "Labels": {"maintainer": "someone", "n": n.to_string(), "org.opencontainers.image.source": "https://example.com/r"}}
             });
             let bytes = serde_json::to_vec(&cfg).unwrap();
@@ -11067,7 +11856,7 @@ mod network_option_tests {
         let engine = super::super::engine::boot_without_vm(&root);
         let cfg = json!({
             "created": "2026-11-20T00:00:00Z",
-            "architecture": "arm64",
+            "architecture": kiri_image::Platform::host_linux().architecture,
             "os": "linux",
             "config": {
                 "Cmd": ["server"],
@@ -11262,20 +12051,20 @@ mod resources_disk_tests {
 
         // Save CPUs, memory and disk_gb; verify vm.json contents.
         let body = json!({"cpus": 4, "memory_mib": 8192, "disk_gb": 128}).to_string();
-        save_resources(body.as_bytes(), &path, 12, 32768, Some(64), None, None).unwrap();
+        save_resources(body.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true)).unwrap();
         let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved, json!({"cpus": 4, "memory_mib": 8192, "disk_gb": 128}));
 
         // Omitting disk_gb preserves the existing disk_gb in vm.json, and omitting
         // shared_nat preserves an existing shared_nat flag in vm.json.
         let body2 = json!({"cpus": 6, "memory_mib": 4096}).to_string();
-        save_resources(body2.as_bytes(), &path, 12, 32768, Some(64), saved["disk_gb"].as_u64(), Some(false)).unwrap();
+        save_resources(body2.as_bytes(), &path, 12, 32768, Some(64), saved["disk_gb"].as_u64(), Some(false), Some(true)).unwrap();
         let saved2: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved2, json!({"cpus": 6, "memory_mib": 4096, "disk_gb": 128, "shared_nat": false}));
 
         // Explicitly updating shared_nat works and non-boolean values are rejected with 400.
         let body3 = json!({"cpus": 6, "memory_mib": 4096, "shared_nat": true}).to_string();
-        save_resources(body3.as_bytes(), &path, 12, 32768, Some(64), Some(128), Some(false)).unwrap();
+        save_resources(body3.as_bytes(), &path, 12, 32768, Some(64), Some(128), Some(false), Some(true)).unwrap();
         let saved3: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved3, json!({"cpus": 6, "memory_mib": 4096, "disk_gb": 128, "shared_nat": true}));
 
@@ -11286,7 +12075,7 @@ mod resources_disk_tests {
         )
         .unwrap();
         let body4 = json!({"cpus": 8, "memory_mib": 8192}).to_string();
-        save_resources(body4.as_bytes(), &path, 12, 32768, Some(64), Some(128), Some(true)).unwrap();
+        save_resources(body4.as_bytes(), &path, 12, 32768, Some(64), Some(128), Some(true), Some(true)).unwrap();
         let saved4: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(
             saved4,
@@ -11294,14 +12083,36 @@ mod resources_disk_tests {
         );
 
         let bad_nat = json!({"cpus": 4, "memory_mib": 8192, "shared_nat": "off"}).to_string();
-        match save_resources(bad_nat.as_bytes(), &path, 12, 32768, Some(64), None, None) {
+        match save_resources(bad_nat.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true)) {
             Err(Error::BadRequest(msg)) => assert!(msg.contains("shared_nat must be a boolean"), "{msg}"),
             other => panic!("expected BadRequest for non-bool shared_nat, got {other:?}"),
         }
 
+        // Nested virtualization (#1437): rejected when unsupported on macOS,
+        // rejected on non-boolean, persisted and preserved when supported.
+        let bad_nested = json!({"cpus": 4, "memory_mib": 8192, "nested_virtualization": "on"}).to_string();
+        match save_resources(bad_nested.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true)) {
+            Err(Error::BadRequest(msg)) => assert!(msg.contains("nested_virtualization must be a boolean"), "{msg}"),
+            other => panic!("expected BadRequest for non-bool nested_virtualization, got {other:?}"),
+        }
+        let enable_nested = json!({"cpus": 4, "memory_mib": 8192, "nested_virtualization": true}).to_string();
+        match save_resources(enable_nested.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(false)) {
+            Err(Error::BadRequest(msg)) => assert!(msg.contains("not supported on this Mac"), "{msg}"),
+            other => panic!("expected BadRequest for unsupported Mac, got {other:?}"),
+        }
+        let disable_nested = json!({"cpus": 4, "memory_mib": 8192, "nested_virtualization": false}).to_string();
+        save_resources(disable_nested.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(false)).unwrap();
+        save_resources(enable_nested.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true)).unwrap();
+        let saved_nested: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved_nested["nested_virtualization"], true);
+        // Omitting nested_virtualization keeps the saved value in vm.json.
+        save_resources(body4.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true)).unwrap();
+        let saved_nested2: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved_nested2["nested_virtualization"], true);
+
         // Shrinking below current data.img size (128 GiB) is rejected with 400.
         let shrink = json!({"cpus": 4, "memory_mib": 8192, "disk_gb": 96}).to_string();
-        match save_resources(shrink.as_bytes(), &path, 12, 32768, Some(128), Some(128), None) {
+        match save_resources(shrink.as_bytes(), &path, 12, 32768, Some(128), Some(128), None, Some(true)) {
             Err(Error::BadRequest(msg)) => assert!(msg.contains("disk_gb must be 128 to 1024"), "{msg}"),
             other => panic!("expected BadRequest for shrink, got {other:?}"),
         }
@@ -11309,22 +12120,38 @@ mod resources_disk_tests {
         // Below 64 GiB template floor, zero, negative, and oversized values are rejected.
         for bad in [json!(0), json!(32), json!(-1), json!(2048), json!("128")] {
             let raw = json!({"cpus": 4, "memory_mib": 8192, "disk_gb": bad}).to_string();
-            match save_resources(raw.as_bytes(), &path, 12, 32768, Some(64), None, None) {
+            match save_resources(raw.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true)) {
                 Err(Error::BadRequest(msg)) => assert!(msg.contains("disk_gb must be"), "{msg}"),
                 other => panic!("expected BadRequest for {bad}, got {other:?}"),
             }
         }
 
         // Payload includes disk fields on macOS and omits them when None (Linux).
-        let mac = resources_payload(4, 8192, 4, 8192, true, 12, 32768, false, Some((128, 256, 128)));
+        let mut mac = resources_payload(4, 8192, 4, 8192, true, 12, 32768, false, Some((128, 256, 128)));
         assert_eq!(mac["disk_gb"], 256);
         assert_eq!(mac["running_disk_gb"], 128);
         assert_eq!(mac["min_disk_gb"], 128);
         assert_eq!(mac["max_disk_gb"], 1024);
+        nested_virtualization_payload(&mut mac, true, false, true, "unused", true, false);
+        assert_eq!(mac["nested_virtualization"], true);
+        assert_eq!(mac["running_nested_virtualization"], false);
+        assert_eq!(mac["nested_virtualization_supported"], true);
+        assert_eq!(mac["nested_virtualization_env"], true);
+        assert!(mac.get("nested_virtualization_reason").is_none());
+        assert!(mac.get("nested_virtualization_readonly").is_none());
 
-        let linux = resources_payload(4, 8192, 4, 8192, true, 12, 32768, false, None);
+        let mut mac_unsupported = resources_payload(4, 8192, 4, 8192, true, 12, 32768, false, Some((128, 128, 128)));
+        nested_virtualization_payload(&mut mac_unsupported, false, false, false, "requires Apple M3 or newer and macOS 15 or newer", false, false);
+        assert_eq!(mac_unsupported["nested_virtualization_supported"], false);
+        assert_eq!(mac_unsupported["nested_virtualization_reason"], "requires Apple M3 or newer and macOS 15 or newer");
+        assert!(mac_unsupported.get("nested_virtualization_env").is_none());
+
+        let mut linux = resources_payload(4, 8192, 4, 8192, true, 12, 32768, false, None);
         assert!(linux.get("disk_gb").is_none());
         assert!(linux.get("min_disk_gb").is_none());
+        nested_virtualization_payload(&mut linux, true, true, true, "/dev/kvm not found on this host", false, true);
+        assert_eq!(linux["nested_virtualization"], true);
+        assert_eq!(linux["nested_virtualization_readonly"], true);
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -11554,7 +12381,7 @@ mod resources_disk_tests {
         let dir = std::env::temp_dir().join(format!("kiri-res-swap-{}", std::process::id()));
         let path = dir.join("vm.json");
         let _ = std::fs::remove_dir_all(&dir);
-        let save = |body: Value| save_resources(body.to_string().as_bytes(), &path, 12, 32768, Some(64), None, None);
+        let save = |body: Value| save_resources(body.to_string().as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true));
         let saved = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
 
         save(json!({"cpus": 4, "memory_mib": 8192, "swap_mib": 2048})).unwrap();
@@ -11722,6 +12549,7 @@ mod resources_disk_tests {
             "POST /kiri/fs-events",
             "POST /kiri/win-ports",
             "PUT /kiri/roots/host",
+            "PUT /kiri/addresses",
             "POST /kiri/wsl",
         ] {
             let (m, p) = req_line.split_once(' ').unwrap();
@@ -11816,7 +12644,7 @@ mod resources_disk_tests {
         let (sa, sb) = (sub_a.to_str().unwrap(), sub_b.to_str().unwrap());
 
         let engine = super::super::engine::boot_without_vm(&root);
-        let cfg = json!({"created": "2026-11-20T00:00:00Z", "architecture": std::env::consts::ARCH, "os": "linux", "config": {"Cmd": ["true"]}});
+        let cfg = json!({"created": "2026-11-20T00:00:00Z", "architecture": kiri_image::Platform::host_linux().architecture, "os": "linux", "config": {"Cmd": ["true"]}});
         let mut w = engine.store.ingest().unwrap();
         std::io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
         let (cfg_digest, _) = w.finish().unwrap();
@@ -11986,7 +12814,7 @@ mod ps_port_filter_tests {
 
     fn put_image_with_ports(engine: &Engine, name: &str, exposed: Value) {
         let cfg = json!({
-            "architecture": "arm64",
+            "architecture": kiri_image::Platform::host_linux().architecture,
             "os": "linux",
             "config": {"Cmd": ["true"], "ExposedPorts": exposed}
         });
@@ -12240,15 +13068,24 @@ mod ps_port_filter_tests {
             ["c_ephemeral", "c_explicit"]
         );
 
-        // AND semantics across `publish` and `expose`.
+        // Either port filter can match, and unrelated filters still narrow the list.
         assert_eq!(
             ps_names(&engine, false, r#"{"publish":["8080"],"expose":["8443"]}"#),
             ["c_explicit"]
         );
-        assert!(ps_names(&engine, false, r#"{"publish":["8080"],"expose":["9000"]}"#).is_empty());
+        assert_eq!(
+            ps_names(&engine, false, r#"{"publish":["8080"],"expose":["9000"]}"#),
+            ["c_explicit", "c_expose_only"]
+        );
+        assert!(ps_names(&engine, false, r#"{"publish":["65535"],"expose":["65535"]}"#).is_empty());
+        assert_eq!(
+            ps_names(&engine, false, r#"{"publish":["8080"],"expose":["9000"],"name":["c_expose_only"]}"#),
+            ["c_expose_only"]
+        );
+        assert!(ps_names(&engine, false, r#"{"publish":["8080"],"expose":["9000"],"name":["c_host"]}"#).is_empty());
         assert_eq!(
             ps_names(&engine, false, r#"{"publish":["8080","49152"],"expose":["8081"]}"#),
-            ["c_ephemeral"]
+            ["c_ephemeral", "c_explicit"]
         );
 
         drop(engine);
@@ -12408,5 +13245,142 @@ mod ps_port_filter_tests {
         let n = super::copy_bounded(std::io::Cursor::new(vec![1u8; 32 * 1024]), &mut exact, 32 * 1024).unwrap();
         assert_eq!(n, 32 * 1024);
         assert_eq!(exact.len(), 32 * 1024);
+    }
+
+    #[test]
+    fn image_inspect_splits_variant_and_normalizes_arm64_v8() {
+        let dir = std::env::temp_dir().join(format!("kiri-inspect-variant-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = super::super::engine::boot_without_vm(&dir);
+
+        let arm64_cfg = json!({
+            "os": "linux",
+            "architecture": "arm64",
+            "variant": "v8",
+            "config": { "Cmd": ["/bin/sh"] },
+            "rootfs": { "type": "layers", "diff_ids": [] }
+        });
+        let arm64_bytes = serde_json::to_vec(&arm64_cfg).unwrap();
+        let arm64_digest = engine.store.put_blob(&arm64_bytes).unwrap();
+        let arm64_img = kiri_image::archive::from_config("demo:arm64".into(), &arm64_digest, &arm64_cfg, Vec::new());
+        assert_eq!(arm64_img.platform, "linux/arm64", "arm64/v8 must normalize to linux/arm64");
+        engine.store.put_image(arm64_img).unwrap();
+
+        let arm_cfg = json!({
+            "os": "linux",
+            "architecture": "arm",
+            "variant": "v7",
+            "config": { "Cmd": ["/bin/sh"] },
+            "rootfs": { "type": "layers", "diff_ids": [] }
+        });
+        let arm_bytes = serde_json::to_vec(&arm_cfg).unwrap();
+        let arm_digest = engine.store.put_blob(&arm_bytes).unwrap();
+        let arm_img = kiri_image::archive::from_config("demo:armv7".into(), &arm_digest, &arm_cfg, Vec::new());
+        assert_eq!(arm_img.platform, "linux/arm/v7");
+        engine.store.put_image(arm_img).unwrap();
+
+        let inspected_arm64 = super::image_inspect(&engine, "demo:arm64").unwrap();
+        assert_eq!(inspected_arm64["Architecture"], "arm64");
+        assert_eq!(inspected_arm64["Os"], "linux");
+        assert!(inspected_arm64.get("Variant").is_none());
+
+        let inspected_arm = super::image_inspect(&engine, "demo:armv7").unwrap();
+        assert_eq!(inspected_arm["Architecture"], "arm", "Architecture must not become variant v7");
+        assert_eq!(inspected_arm["Variant"], "v7");
+        assert_eq!(inspected_arm["Os"], "linux");
+
+        assert!(kiri_image::Platform::matches_spec("linux/arm64", &kiri_image::Platform::parse_with_variant("linux/arm64/v8").unwrap()));
+        assert!(kiri_image::Platform::matches_spec("linux/arm/v7", &kiri_image::Platform::parse_with_variant("linux/arm").unwrap()));
+        assert!(!kiri_image::Platform::matches_spec("linux/arm/v7", &kiri_image::Platform::parse_with_variant("linux/arm/v6").unwrap()));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn logs_follow_over_cap_returns_409_conflict() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use super::super::engine::{Spec, boot_without_vm};
+        use super::super::logfile::MAX_FOLLOWERS;
+
+        let dir = std::env::temp_dir().join(format!("kiri-logs-cap-api-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = boot_without_vm(&dir);
+        let image = kiri_image::Image {
+            mirror: None,
+            name: "test:local".into(),
+            digest: "sha256:test".into(),
+            index_digest: None,
+            config_digest: "sha256:test".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+        };
+        let spec: Spec = serde_json::from_value(json!({
+            "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        let id = engine.create(Some("logs-cap".into()), spec, &image).unwrap();
+
+        let mut held = Vec::with_capacity(MAX_FOLLOWERS);
+        for _ in 0..MAX_FOLLOWERS {
+            let l = engine.logs(&id, true).expect("under cap").expect("readable");
+            assert!(l.live.is_some());
+            held.push(l);
+        }
+
+        // The (MAX_FOLLOWERS + 1)-th follow request gets HTTP 409 Conflict.
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let served = std::thread::spawn({
+            let engine = engine.clone();
+            move || serve(server, engine, Caller::Host)
+        });
+        client
+            .write_all(
+                format!("GET /v1.47/containers/{id}/logs?stdout=1&follow=1 HTTP/1.1\r\nHost: d\r\nConnection: close\r\n\r\n").as_bytes(),
+            )
+            .unwrap();
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).unwrap();
+        served.join().unwrap().unwrap();
+        let status_line = raw.lines().next().unwrap();
+        assert!(status_line.starts_with("HTTP/1.1 409 "), "expected 409 Conflict, got {status_line:?}");
+        assert!(raw.contains("too many concurrent log followers"), "unexpected body: {raw:?}");
+
+        // Dropping a follower frees a slot even with no log lines written.
+        held.pop();
+
+        // A live HTTP follow client that hangs up on a silent container must
+        // exit its follow loop promptly and release its follower slot.
+        let (mut live_client, live_server) = UnixStream::pair().unwrap();
+        let live_served = std::thread::spawn({
+            let engine = engine.clone();
+            move || serve(live_server, engine, Caller::Host)
+        });
+        live_client
+            .write_all(format!("GET /v1.47/containers/{id}/logs?stdout=1&follow=1 HTTP/1.1\r\nHost: d\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut hdr = [0u8; 64];
+        let n = live_client.read(&mut hdr).unwrap();
+        assert!(std::str::from_utf8(&hdr[..n]).unwrap_or("").starts_with("HTTP/1.1 200 "));
+        // All MAX_FOLLOWERS slots are occupied again while live_client is connected.
+        assert!(engine.logs(&id, true).is_err(), "cap must be full while HTTP follower is connected");
+        // Hang up the client socket without writing any container log lines.
+        drop(live_client);
+        live_served.join().unwrap().unwrap();
+        // Now the slot must be free immediately.
+        let replacement = engine.logs(&id, true).expect("slot freed after client hang-up").expect("readable");
+        assert!(replacement.live.is_some());
+
+        drop(replacement);
+        drop(held);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,0 +1,172 @@
+Namespace net.core.{r,w}mem_{max,default} per network namespace (#1288)
+
+Containers passing --sysctl net.core.rmem_max=7500000 (for example Caddy
+HTTP/3 QUIC workloads) hit EACCES because Linux keeps the four socket-buffer
+sysctls read-only outside init_net. Store them in struct netns_core, inherit
+init_net's values for each new netns, allow CAP_NET_ADMIN writes inside a
+container's own netns, and read the per-netns values across sock_setsockopt,
+sock_init_data_uid, tcp_select_initial_window, ip_send_unicast_reply, and
+ip_vs_sync set_sock_size.
+
+--- a/include/net/netns/core.h
++++ b/include/net/netns/core.h
+@@ -14,6 +14,10 @@
+ 
+ 	int	sysctl_somaxconn;
+ 	int	sysctl_optmem_max;
++	__u32	sysctl_wmem_max;
++	__u32	sysctl_rmem_max;
++	__u32	sysctl_wmem_default;
++	__u32	sysctl_rmem_default;
+ 	u8	sysctl_txrehash;
+ 	u8	sysctl_tstamp_allow_data;
+ 
+--- a/net/core/net_namespace.c
++++ b/net/core/net_namespace.c
+@@ -395,6 +395,17 @@
+ 	net->core.sysctl_optmem_max = 128 * 1024;
+ 	net->core.sysctl_txrehash = SOCK_TXREHASH_ENABLED;
+ 	net->core.sysctl_tstamp_allow_data = 1;
++	if (net_eq(net, &init_net)) {
++		net->core.sysctl_wmem_max = sysctl_wmem_max;
++		net->core.sysctl_rmem_max = sysctl_rmem_max;
++		net->core.sysctl_wmem_default = sysctl_wmem_default;
++		net->core.sysctl_rmem_default = sysctl_rmem_default;
++	} else {
++		net->core.sysctl_wmem_max = READ_ONCE(init_net.core.sysctl_wmem_max);
++		net->core.sysctl_rmem_max = READ_ONCE(init_net.core.sysctl_rmem_max);
++		net->core.sysctl_wmem_default = READ_ONCE(init_net.core.sysctl_wmem_default);
++		net->core.sysctl_rmem_default = READ_ONCE(init_net.core.sysctl_rmem_default);
++	}
+ }
+ 
+ /* init code that must occur even if setup_net() is not called. */
+--- a/net/core/sysctl_net_core.c
++++ b/net/core/sysctl_net_core.c
+@@ -676,12 +676,9 @@
+ 		.extra1		= SYSCTL_ZERO,
+ 		.extra2		= SYSCTL_ONE
+ 	},
+-	/* sysctl_core_net_init() will set the values after this
+-	 * to readonly in network namespaces
+-	 */
+ 	{
+ 		.procname	= "wmem_max",
+-		.data		= &sysctl_wmem_max,
++		.data		= &init_net.core.sysctl_wmem_max,
+ 		.maxlen		= sizeof(int),
+ 		.mode		= 0644,
+ 		.proc_handler	= proc_dointvec_minmax,
+@@ -689,7 +686,7 @@
+ 	},
+ 	{
+ 		.procname	= "rmem_max",
+-		.data		= &sysctl_rmem_max,
++		.data		= &init_net.core.sysctl_rmem_max,
+ 		.maxlen		= sizeof(int),
+ 		.mode		= 0644,
+ 		.proc_handler	= proc_dointvec_minmax,
+@@ -697,7 +694,7 @@
+ 	},
+ 	{
+ 		.procname	= "wmem_default",
+-		.data		= &sysctl_wmem_default,
++		.data		= &init_net.core.sysctl_wmem_default,
+ 		.maxlen		= sizeof(int),
+ 		.mode		= 0644,
+ 		.proc_handler	= proc_dointvec_minmax,
+@@ -705,7 +702,7 @@
+ 	},
+ 	{
+ 		.procname	= "rmem_default",
+-		.data		= &sysctl_rmem_default,
++		.data		= &init_net.core.sysctl_rmem_default,
+ 		.maxlen		= sizeof(int),
+ 		.mode		= 0644,
+ 		.proc_handler	= proc_dointvec_minmax,
+@@ -738,14 +735,8 @@
+ 		if (tbl == NULL)
+ 			goto err_dup;
+ 
+-		for (i = 0; i < table_size; ++i) {
+-			if (tbl[i].data == &sysctl_wmem_max)
+-				break;
+-
++		for (i = 0; i < table_size; ++i)
+ 			tbl[i].data += (char *)net - (char *)&init_net;
+-		}
+-		for (; i < table_size; ++i)
+-			tbl[i].mode &= ~0222;
+ 	}
+ 
+ 	net->core.sysctl_hdr = register_net_sysctl_sz(net, "net/core", tbl, table_size);
+--- a/net/core/sock.c
++++ b/net/core/sock.c
+@@ -1324,7 +1324,7 @@
+ 		 * play 'guess the biggest size' games. RCVBUF/SNDBUF
+ 		 * are treated in BSD as hints
+ 		 */
+-		val = min_t(u32, val, READ_ONCE(sysctl_wmem_max));
++		val = min_t(u32, val, READ_ONCE(sock_net(sk)->core.sysctl_wmem_max));
+ set_sndbuf:
+ 		/* Ensure val * 2 fits into an int, to prevent max_t()
+ 		 * from treating it as a negative value.
+@@ -1356,7 +1356,7 @@
+ 		 * play 'guess the biggest size' games. RCVBUF/SNDBUF
+ 		 * are treated in BSD as hints
+ 		 */
+-		__sock_set_rcvbuf(sk, min_t(u32, val, READ_ONCE(sysctl_rmem_max)));
++		__sock_set_rcvbuf(sk, min_t(u32, val, READ_ONCE(sock_net(sk)->core.sysctl_rmem_max)));
+ 		break;
+ 
+ 	case SO_RCVBUFFORCE:
+@@ -3651,8 +3651,8 @@
+ 	timer_setup(&sk->sk_timer, NULL, 0);
+ 
+ 	sk->sk_allocation	=	GFP_KERNEL;
+-	sk->sk_rcvbuf		=	READ_ONCE(sysctl_rmem_default);
+-	sk->sk_sndbuf		=	READ_ONCE(sysctl_wmem_default);
++	sk->sk_rcvbuf		=	READ_ONCE(sock_net(sk)->core.sysctl_rmem_default);
++	sk->sk_sndbuf		=	READ_ONCE(sock_net(sk)->core.sysctl_wmem_default);
+ 	sk->sk_state		=	TCP_CLOSE;
+ 	sk->sk_use_task_frag	=	true;
+ 	sk_set_socket(sk, sock);
+--- a/net/ipv4/tcp_output.c
++++ b/net/ipv4/tcp_output.c
+@@ -243,7 +243,7 @@
+ 	if (wscale_ok) {
+ 		/* Set window scaling on max possible window */
+ 		space = max_t(u32, space, READ_ONCE(sock_net(sk)->ipv4.sysctl_tcp_rmem[2]));
+-		space = max_t(u32, space, READ_ONCE(sysctl_rmem_max));
++		space = max_t(u32, space, READ_ONCE(sock_net(sk)->core.sysctl_rmem_max));
+ 		space = min_t(u32, space, window_clamp);
+ 		*rcv_wscale = clamp_t(int, ilog2(space) - 15,
+ 				      0, TCP_MAX_WSCALE);
+--- a/net/ipv4/ip_output.c
++++ b/net/ipv4/ip_output.c
+@@ -1658,7 +1658,7 @@
+ 
+ 	sk->sk_protocol = ip_hdr(skb)->protocol;
+ 	sk->sk_bound_dev_if = arg->bound_dev_if;
+-	sk->sk_sndbuf = READ_ONCE(sysctl_wmem_default);
++	sk->sk_sndbuf = READ_ONCE(net->core.sysctl_wmem_default);
+ 	ipc.sockc.mark = fl4.flowi4_mark;
+ 	err = ip_append_data(sk, &fl4, ip_reply_glue_bits, arg->iov->iov_base,
+ 			     len, 0, &ipc, &rt, MSG_DONTWAIT);
+--- a/net/netfilter/ipvs/ip_vs_sync.c
++++ b/net/netfilter/ipvs/ip_vs_sync.c
+@@ -1304,12 +1304,12 @@
+ 	lock_sock(sk);
+ 	if (mode) {
+ 		val = clamp_t(int, val, (SOCK_MIN_SNDBUF + 1) / 2,
+-			      READ_ONCE(sysctl_wmem_max));
++			      READ_ONCE(sock_net(sk)->core.sysctl_wmem_max));
+ 		sk->sk_sndbuf = val * 2;
+ 		sk->sk_userlocks |= SOCK_SNDBUF_LOCK;
+ 	} else {
+ 		val = clamp_t(int, val, (SOCK_MIN_RCVBUF + 1) / 2,
+-			      READ_ONCE(sysctl_rmem_max));
++			      READ_ONCE(sock_net(sk)->core.sysctl_rmem_max));
+ 		sk->sk_rcvbuf = val * 2;
+ 		sk->sk_userlocks |= SOCK_RCVBUF_LOCK;
+ 	}

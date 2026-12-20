@@ -74,6 +74,13 @@ impl Filters {
         self.names.iter().any(|p| p.matches(bare) || p.matches(&slashed))
     }
 
+    /// The `name` filter for networks and volumes, which Docker matches
+    /// against the name as stored: no `/` is added or removed, so `^/`
+    /// matches none of them.
+    pub fn stored_name(&self, name: &str) -> bool {
+        self.names.is_empty() || self.names.iter().any(|p| p.matches(name))
+    }
+
     /// A network's `id` filter, which Docker matches like `name`: exactly,
     /// or as a regular expression (k3d looks its network up with
     /// `^/?<id>$`). An ID prefix is a regular expression that matches too.
@@ -204,6 +211,19 @@ mod tests {
         let f = Filters::parse(Some(r#"{"name":["^kind$"]}"#)).unwrap();
         assert!(f.name("kind") && !f.name("kind-old"));
         assert!(f.any("status", |_| false));
+    }
+
+    #[test]
+    fn stored_name_filter_adds_no_slash() {
+        let f = |p: &str, n: &str| {
+            Filters::parse(Some(&json!({ "name": [p] }).to_string()))
+                .unwrap()
+                .stored_name(n)
+        };
+        assert!(!f("^/", "bridge") && !f("^/bridge$", "bridge"));
+        assert!(f("^bridge$", "bridge") && f("^/?bridge$", "bridge") && f("ridg", "bridge"));
+        assert!(f("a[", "a[") && !f("a[", "a[b"));
+        assert!(Filters::default().stored_name("x"));
     }
 
     #[test]

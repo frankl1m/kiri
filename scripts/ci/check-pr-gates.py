@@ -527,6 +527,45 @@ def check_closing_issues(repo=REPO, commit_messages=(), pr_title="", pr_body="",
     return errors
 
 
+AI_COAUTHOR_EMAIL_RE = re.compile(
+    r"<\s*[^>]*(?:@anthropic\.com|@openai\.com|copilot@github\.com|cursoragent@cursor\.com|@cursor\.com|@aider\.chat|@augmentcode\.com|@x\.ai|gemini[^@]*@google\.com|\[bot\]@users\.noreply\.github\.com)\s*>",
+    re.IGNORECASE,
+)
+AI_COAUTHOR_NAME_RE = re.compile(
+    r"(?:^\s*(?:claude|gemini)\s*<|\b(?:claude\s+(?:code|opus|sonnet|haiku|fable|\d)|anthropic|openai|chatgpt|codex|github\s+copilot|copilot|gemini\s+(?:\d|pro|flash|neon|carbon|argon|hydrogen)|cursor\s+agent|windsurf|aider|devin)\b)",
+    re.IGNORECASE,
+)
+AI_TRAILER_LINE_RE = re.compile(
+    r"^\s*(?:(?:claude|codex|cursor|copilot|gemini|ai)-session\s*:|assisted-by\s*:.*(?:claude|anthropic|openai|codex|copilot|gemini|cursor)|(?:🤖\s*)?generated\s+(?:with|by)\s+(?:\[?\s*)?(?:claude|anthropic|openai|codex|chatgpt|copilot|gemini|cursor)\b)",
+    re.IGNORECASE,
+)
+
+
+def check_ai_commit_trailers(commit_messages=()):
+    """Reject AI Co-authored-by and session/attribution trailers in commits."""
+    errors = []
+    for msg in commit_messages:
+        subject = next((ln.strip() for ln in msg.splitlines() if ln.strip()), "<empty>")
+        for raw in msg.splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            lower = line.lower()
+            if lower.startswith("co-authored-by:"):
+                rest = line.split(":", 1)[1].strip()
+                if AI_COAUTHOR_EMAIL_RE.search(rest) or AI_COAUTHOR_NAME_RE.search(rest):
+                    errors.append(
+                        f"commit message ({subject!r}): AI Co-authored-by trailer is not allowed ({line}). "
+                        "Strip AI co-author and session trailers from commits before merging."
+                    )
+            elif AI_TRAILER_LINE_RE.search(line):
+                errors.append(
+                    f"commit message ({subject!r}): AI session/attribution trailer is not allowed ({line}). "
+                    "Strip AI co-author and session trailers from commits before merging."
+                )
+    return errors
+
+
 def git_commit_messages(repo, base, head):
     out = subprocess.run(
         ["git", "log", "--format=%B%x00", f"{base}..{head}"],
@@ -570,8 +609,10 @@ def main(argv=None):
 
     pr_title = args.pr_title if args.pr_title is not None else os.environ.get("PR_TITLE", "")
     pr_body = args.pr_body if args.pr_body is not None else os.environ.get("PR_BODY", "")
+    commits = git_commit_messages(args.repo, args.base, args.head) if args.base is not None else ()
+    if commits:
+        errors.extend(check_ai_commit_trailers(commits))
     if not args.skip_issue_check and (args.base is not None or pr_title or pr_body):
-        commits = git_commit_messages(args.repo, args.base, args.head) if args.base is not None else ()
         errors.extend(
             check_closing_issues(
                 args.repo,

@@ -375,15 +375,25 @@ mod tests {
     #[test]
     fn oversized_user_databases() {
         let d = scratch("bigetc");
+        let exact = vec![b'p'; MAX_USER_DB as usize];
         let big = vec![b'x'; (MAX_USER_DB + 1) as usize];
+        fs::write(d.join("exact"), tar_of(&[("etc/passwd", &exact), ("etc/group", &exact)])).unwrap();
         fs::write(d.join("l0"), tar_of(&[("etc/passwd", b"root:x:0:0\n"), ("etc/group", &big)])).unwrap();
         fs::write(d.join("l1"), tar_of(&[("etc/.wh.group", b"")])).unwrap();
+        fs::write(d.join("l2"), tar_of(&[("etc/group", b"root:x:0:\n")])).unwrap();
+        fs::write(d.join("bigpw"), tar_of(&[("etc/passwd", &big)])).unwrap();
+        let lexact = etc_layer(&d.join("exact")).unwrap();
         let l0 = etc_layer(&d.join("l0")).unwrap();
         let l1 = etc_layer(&d.join("l1")).unwrap();
+        let l2 = etc_layer(&d.join("l2")).unwrap();
+        let lpw = etc_layer(&d.join("bigpw")).unwrap();
+        assert_eq!(oversized_user_db(std::slice::from_ref(&lexact)), None, "exact MAX_USER_DB must be allowed");
         assert_eq!(l0.group, None);
         assert_eq!(oversized_user_db(std::slice::from_ref(&l0)), Some(("/etc/group", MAX_USER_DB + 1)));
-        // A layer above that removes it leaves nothing to refuse.
-        assert_eq!(oversized_user_db(&[l0, l1]), None);
+        assert_eq!(oversized_user_db(std::slice::from_ref(&lpw)), Some(("/etc/passwd", MAX_USER_DB + 1)));
+        // A layer above that removes or replaces it leaves nothing to refuse.
+        assert_eq!(oversized_user_db(&[l0.clone(), l1]), None);
+        assert_eq!(oversized_user_db(&[l0, l2]), None);
         let _ = fs::remove_dir_all(&d);
     }
 

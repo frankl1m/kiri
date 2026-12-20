@@ -1074,22 +1074,33 @@ mod tests {
             crate::plugins::manifest::parse(&src, &|_| None).unwrap()
         };
 
+        // Every runtime mode keeps the sandbox flags; only the network does the
+        // share provider change, and nothing may drop the rest on the way.
+        let hardened = |args: &[String], which: &str| {
+            for flag in ["--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--ipc=none", "--log-driver=none"] {
+                assert!(args.contains(&flag.to_owned()), "missing hardening flag {flag} for {which}");
+            }
+        };
+
         // 1. Plain container plugin stays strictly isolated with --network=none.
         let plain = parse("");
         let plain_args = docker_run_args(&plain, "kiri-plugin-test-1", &img, plain.run.as_ref().unwrap());
         assert!(plain_args.contains(&"--network=none".to_owned()));
         assert!(!plain_args.iter().any(|a| a.contains("host.kiri.internal")));
         assert!(plain_args.contains(&"--pids-limit=64".to_owned()));
+        hardened(&plain_args, "a plain plugin");
 
         // 2. Share plugin with only containers = "read" stays at --network=none.
         let share_read = parse("[adds]\nshare = [{ name = \"t\", label = \"CF\" }]\n[needs]\ncontainers = \"read\"");
         let sr_args = docker_run_args(&share_read, "kiri-plugin-test-2", &img, share_read.run.as_ref().unwrap());
         assert!(sr_args.contains(&"--network=none".to_owned()));
+        hardened(&sr_args, "a share plugin without container access");
 
         // 3. Non-share plugin with containers = "connect" stays at --network=none.
         let non_share_conn = parse("[needs]\ncontainers = \"connect\"");
         let nsc_args = docker_run_args(&non_share_conn, "kiri-plugin-test-3", &img, non_share_conn.run.as_ref().unwrap());
         assert!(nsc_args.contains(&"--network=none".to_owned()));
+        hardened(&nsc_args, "a non-share plugin with container access");
 
         // 4. Share provider with containers = "connect" gets bridge + host.kiri.internal,
         // while keeping every other sandbox hardening flag intact.
@@ -1098,8 +1109,6 @@ mod tests {
         assert!(!sc_args.contains(&"--network=none".to_owned()));
         assert!(sc_args.contains(&"--add-host=host.kiri.internal:host-gateway".to_owned()));
         assert!(sc_args.contains(&"--pids-limit=128".to_owned()));
-        for flag in ["--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--ipc=none", "--log-driver=none"] {
-            assert!(sc_args.contains(&flag.to_owned()), "missing hardening flag {flag}");
-        }
+        hardened(&sc_args, "a share provider with container access");
     }
 }

@@ -62,7 +62,7 @@ E2E_USE_DOT_KIRI=1 SOAK=600 tests/e2e.sh   # every check, then 600 runs watching
 Docker's commands also work as `kiri` commands, always on Kiri whatever
 docker context is selected: `kiri run`, `kiri ps`, `kiri exec`, `kiri logs`,
 `kiri build`, `kiri compose up` and the rest run the docker CLI against
-Kiri's socket. (`kiri import` is Kiri's own: it brings images, volumes and
+Kiri's socket. (`kiri import` is Kiri's own on macOS and Windows: it brings images, volumes and
 containers over from OrbStack or Docker Desktop.) The daemon-free tools
 that boot their own guest are `kiri raw run|pull|images|rmi`.
 

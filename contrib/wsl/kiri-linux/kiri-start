@@ -83,6 +83,13 @@ if [ ! -c /dev/kvm ]; then
   elif grep -qw svm /proc/cpuinfo; then modprobe -q kvm_amd 9>&- 2>/dev/null || true
   fi
 fi
+# The kernel lets a user have 128 inotify instances across every container,
+# which a few .NET test hosts use up, and watch a number of files that goes
+# by its memory: at least as many as in the Mac's VM (#1454).
+inotify=${KIRI_INOTIFY_DIR:-/proc/sys/fs/inotify}
+at_least() { [ "$(cat "$1" 2>/dev/null || echo "$2")" -lt "$2" ] 2>/dev/null && echo "$2" 2>/dev/null >"$1" || true; }
+at_least "$inotify/max_user_instances" 8192
+at_least "$inotify/max_user_watches" 1048576
 # The daemon does not keep the lock (fd 9).
 nohup /usr/local/bin/kiri daemon >>/var/log/kiri.log 2>&1 9>&- &
 pid=$!

@@ -58,13 +58,13 @@ t("Settings -> Network uses OS-appropriate wording (never macOS / this Mac on Li
   if (LINUX) {
     eq(txt.includes("this Mac") || txt.includes("macOS"), false, "no Mac copy on Linux Network");
     eq(txt.includes("A proxy on this computer is reached as host.docker.internal."), true, "Linux host proxy wording");
-    eq(txt.includes("VPNs need no setting: container traffic leaves through Linux."), true, "Linux VPN wording");
+    eq(txt.includes("Container traffic routes through Linux, so VPNs need no extra setup."), true, "Linux VPN wording");
   } else if (WIN) {
     eq(txt.includes("this Mac") || txt.includes("macOS"), false, "no Mac copy on Windows Network");
-    eq(txt.includes("Container traffic leaves through WSL's network."), true, "Windows WSL wording");
+    eq(txt.includes("Container traffic routes through WSL's network, so VPNs need no extra setup."), true, "Windows WSL wording");
   } else {
     eq(txt.includes("A proxy on this Mac is reached as host.docker.internal."), true, "macOS host proxy wording");
-    eq(txt.includes("VPNs need no setting: container traffic leaves through macOS."), true, "macOS VPN wording");
+    eq(txt.includes("Container traffic routes through macOS, so VPNs need no extra setup."), true, "macOS VPN wording");
   }
 });
 

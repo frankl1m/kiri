@@ -485,9 +485,15 @@ fn check_ext4_template_superblock(sb: &[u8; 1024], path: &Path) -> io::Result<()
     Ok(())
 }
 
+const MACOS_MIN_VERSION: &str = "12.3";
+
 fn host(root: &Path, arch: Arch, profile: Profile) -> io::Result<()> {
     let mut build = Command::new(env!("CARGO"));
     build.current_dir(root).arg("build").args(profile.cargo_args()).args(["-p", "kiri"]);
+    if cfg!(target_os = "macos") {
+        // Match the minimum supported macOS version for C/C++ build scripts (cc, ring) as well as rustc.
+        build.env("MACOSX_DEPLOYMENT_TARGET", MACOS_MIN_VERSION);
+    }
     if !arch.native() {
         build.args(["--target", arch.host_target()]);
     }
@@ -1131,7 +1137,7 @@ fn app(root: &Path, arch: Arch, lite: bool, profile: Profile) -> io::Result<Path
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>{plain}</string>
   <key>CFBundleVersion</key><string>{plain}</string>
-  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSMinimumSystemVersion</key><string>{MACOS_MIN_VERSION}</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSLocalNetworkUsageDescription</key><string>Kiri lets containers reach devices and services on your network, and serves the ports they publish.</string>
@@ -1683,5 +1689,25 @@ mod tests {
         sb[0x5c..0x60].copy_from_slice(&0x0010u32.to_le_bytes());
         sb[0x3a..0x3c].copy_from_slice(&0x0003u16.to_le_bytes());
         assert!(check_ext4_template_superblock(&sb, p).is_err());
+    }
+
+    #[test]
+    fn macos_bundle_targets_monterey_on_both_architectures() {
+        assert_eq!(MACOS_MIN_VERSION, "12.3");
+        let cargo_cfg = include_str!("../../.cargo/config.toml");
+        for target in ["[target.x86_64-apple-darwin]", "[target.aarch64-apple-darwin]"] {
+            let section = cargo_cfg
+                .split(target)
+                .nth(1)
+                .unwrap_or_else(|| panic!("missing {target} in .cargo/config.toml"));
+            let body = section.split("\n[").next().unwrap_or(section);
+            assert!(
+                body.contains(&format!("-mmacosx-version-min={MACOS_MIN_VERSION}")),
+                "{target} must pass -mmacosx-version-min={MACOS_MIN_VERSION}: {body}"
+            );
+        }
+        let non_test_src = include_str!("main.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(non_test_src.contains("<key>LSMinimumSystemVersion</key><string>{MACOS_MIN_VERSION}</string>"));
+        assert!(non_test_src.contains("build.env(\"MACOSX_DEPLOYMENT_TARGET\", MACOS_MIN_VERSION)"));
     }
 }

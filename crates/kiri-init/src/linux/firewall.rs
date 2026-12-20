@@ -814,26 +814,43 @@ pub fn try_modprobe(module: &str) -> bool {
 }
 
 /// Fallback `iptables -t nat` `POSTROUTING` masquerade rules when the kernel
-/// lacks `nft_masq` (#1155), matching `netlink::masq4_rule` per bridge subnet.
+/// lacks `nft_masq` (#1155), matching `netlink::masq4_rule` and
+/// `netlink::hairpin_masq4_rule` (#1352) per bridge subnet.
 pub fn nat_masq_rules_for(subnets: &[([u8; 4], u8)]) -> Vec<Vec<String>> {
-    subnets
-        .iter()
-        .map(|&(s, p)| {
-            vec![
-                "-s".into(),
-                format!("{}.{}.{}.{}/{p}", s[0], s[1], s[2], s[3]),
-                "!".into(),
-                "-o".into(),
-                "kiri+".into(),
-                "-m".into(),
-                "comment".into(),
-                "--comment".into(),
-                "kiri".into(),
-                "-j".into(),
-                "MASQUERADE".into(),
-            ]
-        })
-        .collect()
+    let mut out = Vec::with_capacity(subnets.len() * 2);
+    for &(s, p) in subnets {
+        let cidr = format!("{}.{}.{}.{}/{p}", s[0], s[1], s[2], s[3]);
+        out.push(vec![
+            "-s".into(),
+            cidr.clone(),
+            "!".into(),
+            "-o".into(),
+            "kiri+".into(),
+            "-m".into(),
+            "comment".into(),
+            "--comment".into(),
+            "kiri".into(),
+            "-j".into(),
+            "MASQUERADE".into(),
+        ]);
+        out.push(vec![
+            "-s".into(),
+            cidr,
+            "-o".into(),
+            "kiri+".into(),
+            "-m".into(),
+            "conntrack".into(),
+            "--ctstate".into(),
+            "DNAT".into(),
+            "-m".into(),
+            "comment".into(),
+            "--comment".into(),
+            "kiri".into(),
+            "-j".into(),
+            "MASQUERADE".into(),
+        ]);
+    }
+    out
 }
 
 /// Idempotent diff bringing Kiri's `--comment kiri` rules in `POSTROUTING` of
@@ -1100,25 +1117,33 @@ mod tests {
         let add = nat_masq_changes(empty, &s1);
         assert_eq!(
             add,
-            vec![vec![
-                "-A", "POSTROUTING", "-s", "172.17.0.0/16", "!", "-o", "kiri+", "-m", "comment", "--comment", "kiri", "-j", "MASQUERADE"
-            ]]
+            vec![
+                vec!["-A", "POSTROUTING", "-s", "172.17.0.0/16", "!", "-o", "kiri+", "-m", "comment", "--comment", "kiri", "-j", "MASQUERADE"],
+                vec!["-A", "POSTROUTING", "-s", "172.17.0.0/16", "-o", "kiri+", "-m", "conntrack", "--ctstate", "DNAT", "-m", "comment", "--comment", "kiri", "-j", "MASQUERADE"],
+            ]
         );
 
-        let with_s1 = format!("{empty}-A POSTROUTING -s 172.17.0.0/16 ! -o kiri+ -m comment --comment \"kiri\" -j MASQUERADE\n");
+        let with_s1 = format!(
+            "{empty}\
+             -A POSTROUTING -s 172.17.0.0/16 ! -o kiri+ -m comment --comment \"kiri\" -j MASQUERADE\n\
+             -A POSTROUTING -s 172.17.0.0/16 -o kiri+ -m conntrack --ctstate DNAT -m comment --comment \"kiri\" -j MASQUERADE\n"
+        );
         assert!(nat_masq_changes(&with_s1, &s1).is_empty(), "already synced listing must produce zero mutations");
 
         let grow = nat_masq_changes(&with_s1, &s2);
-        assert_eq!(grow.len(), 1);
+        assert_eq!(grow.len(), 2);
         assert_eq!(grow[0][0], "-A");
         assert_eq!(grow[0][3], "172.18.0.0/16");
+        assert_eq!(grow[1][0], "-A");
+        assert_eq!(grow[1][3], "172.18.0.0/16");
 
         let stop = nat_masq_changes(&with_s1, &[]);
         assert_eq!(
             stop,
-            vec![vec![
-                "-D", "POSTROUTING", "-s", "172.17.0.0/16", "!", "-o", "kiri+", "-m", "comment", "--comment", "kiri", "-j", "MASQUERADE"
-            ]]
+            vec![
+                vec!["-D", "POSTROUTING", "-s", "172.17.0.0/16", "!", "-o", "kiri+", "-m", "comment", "--comment", "kiri", "-j", "MASQUERADE"],
+                vec!["-D", "POSTROUTING", "-s", "172.17.0.0/16", "-o", "kiri+", "-m", "conntrack", "--ctstate", "DNAT", "-m", "comment", "--comment", "kiri", "-j", "MASQUERADE"],
+            ]
         );
     }
 

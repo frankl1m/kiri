@@ -1,0 +1,6 @@
+#!/bin/sh
+# No arguments runs `kiri ui` (the window); any arguments go straight to kiri.
+here=$(dirname "$(readlink -f "$0")")
+export XDG_DATA_DIRS="$here/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+[ $# -eq 0 ] && set -- ui
+exec "$here/usr/bin/kiri" "$@"
