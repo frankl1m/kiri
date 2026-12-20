@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1382 Plugins: only a plugin signed with its publisher's directory key is called verified (unreleased)
+- Fixes: no issue (`bundle::verify_dir` checks a plugin against the key inside its own `kiri-plugin.sig`, so any self-signed folder or `.kpkg` showed as verified in the install prompt and on the plugin's page. The catalogue reply now carries each verified publisher's key from the root-signed directory index, and the window says verified only when the plugin's publisher and key match the ones for its id)
+- Caused: none known
+- Caused by: -
+- Check: `tests/ui/plugins.js`, `crates/kiri/src/plugins/api.rs::a_directory_row_carries_its_verified_publishers_key`, `crates/kiri/src/plugins/bundle.rs::publisher_key_is_given_only_for_a_verified_publisher`
+
 ### #1499 Published ports: survive a burst of connections through the VM's relay (unreleased)
 - Fixes: no issue (with 600 requests at once on an Intel Mac whose NAT network was unreachable, about 39% failed on 0.3.3: the guest agent kept the kernel's limit of 1024 open files at two for each connection, its vsock queue held 128, and one refused dial set `NO_FRAMED_RELAY` for good. 1024 connections could also use up the 2048 threads a Mac may allow a process, leaving none for the engine's API. Also here: an image build session ends alone when out of threads, the containerd bridge listens for pipe dials before its hello, and unit tests that failed on Intel or busy Macs)
 - Caused: none known

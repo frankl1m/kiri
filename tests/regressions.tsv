@@ -918,3 +918,6 @@ crates/kiri-init/src/linux/icmp_relay.rs::parses_ipv4_icmp_echo_and_rejects_non_
 crates/kiri-init/src/linux/icmp_relay.rs::encodes_and_decodes_icmp_relay_frame_and_nfq_messages	#1413	Guest ICMP egress NFQUEUE packet/verdict encoding and vsock framing round-trip
 crates/kiri-init/src/linux/icmp_relay.rs::icmp_egress_dst_policy_blocks_local_and_host_addr	#1413	Guest ICMP egress must refuse loopback, link-local, multicast, unspecified, and host.docker.internal targets
 crates/kiri-init/src/linux/icmp_relay.rs::bridge_source_validation_rejects_spoofed_ips_and_mismatched_macs	#1413	Guest ICMP egress must validate container source IP against ingress bridge subnet and ARP MAC before relaying
+tests/ui/plugins.js	#1382	the window called any signed plugin verified, though a plugin carries its own key and anyone can make one
+crates/kiri/src/plugins/api.rs::a_directory_row_carries_its_verified_publishers_key	#1382	the window had no way to tell a verified publisher's key from any other, so it trusted every signature
+crates/kiri/src/plugins/bundle.rs::publisher_key_is_given_only_for_a_verified_publisher	#1382	only a publisher the signed directory marks verified may vouch for a plugin's key

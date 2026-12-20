@@ -299,6 +299,13 @@ pub fn fetch_verified_directory() -> Result<(serde_json::Value, String), String>
     Ok((parsed, verified_by))
 }
 
+/// The key `publisher` signs its plugins with, from the root-signed directory
+/// index; empty unless the directory marks that publisher verified.
+pub(crate) fn publisher_key<'a>(index: &'a serde_json::Value, publisher: &str) -> &'a str {
+    let p = &index["publishers"][publisher];
+    if p["verified"].as_bool() == Some(true) { p["pubkey"].as_str().unwrap_or("") } else { "" }
+}
+
 /// Resolve a directory entry's `bundle` / `url` field to an allowed HTTPS URL.
 /// Relative names (e.g. `cloudflare-tunnel-0.2.0.kpkg`) resolve under
 /// `https://runkiri.com/plugins/`; absolute URLs must use HTTPS on `runkiri.com`
@@ -823,6 +830,20 @@ mod tests {
         assert!(extract_kpkg(&evil_kpkg, &evil_dst).is_err(), "symlink in .kpkg must be rejected");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn publisher_key_is_given_only_for_a_verified_publisher() {
+        let index = serde_json::json!({ "publishers": {
+            "kiri": { "verified": true, "pubkey": "ed25519:aa" },
+            "new": { "verified": false, "pubkey": "ed25519:bb" },
+            "bare": { "pubkey": "ed25519:cc" },
+        } });
+        assert_eq!(publisher_key(&index, "kiri"), "ed25519:aa");
+        for other in ["new", "bare", "missing", ""] {
+            assert_eq!(publisher_key(&index, other), "", "{other}");
+        }
+        assert_eq!(publisher_key(&serde_json::json!({}), "kiri"), "");
     }
 
     #[test]

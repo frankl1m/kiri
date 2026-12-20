@@ -268,42 +268,7 @@ pub fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream) -> Option<
                         if !seen.insert(id.to_owned()) {
                             continue;
                         }
-                        // M3: sanitize directory mark fields (never pass raw SVG/HTML through to the window).
-                        let letters: String = entry["mark"]["letters"]
-                            .as_str()
-                            .unwrap_or("")
-                            .chars()
-                            .filter(|c| c.is_ascii_alphanumeric())
-                            .take(2)
-                            .collect();
-                        let colour = entry["mark"]["colour"]
-                            .as_str()
-                            .filter(|c| c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit()))
-                            .unwrap_or("#64748B");
-                        items.push(json!({
-                            "id": id,
-                            "name": entry["title"].as_str().unwrap_or(id),
-                            "publisher": entry["publisher"].as_str().unwrap_or("kiri"),
-                            "verified": entry["verified"].as_bool().unwrap_or(false),
-                            "status": entry["status"].as_str().unwrap_or("available"),
-                            "category": entry["category"].as_str().unwrap_or(""),
-                            // Which images the plugin is for ("*cp-kafka*"). The window matches
-                            // it against the containers on this computer; nothing is sent.
-                            "suggest": entry["suggest"]["image"]
-                                .as_str()
-                                .filter(|s| !s.is_empty() && s.len() <= 100 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"*-_./:".contains(&b)))
-                                .unwrap_or(""),
-                            "version": entry["version"].as_str().unwrap_or("0.1.0"),
-                            "description": entry["description"].as_str().unwrap_or(""),
-                            "runs": entry["runtime"].as_str().unwrap_or("wasm"),
-                            "mark": { "letters": letters, "colour": colour, "svg": "" },
-                            "perms": entry["perms"],
-                            "sites": entry["sites"],
-                            "bundle": entry["bundle"],
-                            "cliSlot": entry["cliSlot"],
-                            "homepage": entry["docsUrl"].as_str().unwrap_or("https://runkiri.com/plugins/"),
-                            "source": "directory",
-                        }));
+                        items.push(directory_item(&dir_json, entry, id));
                     }
                 }
             }
@@ -416,4 +381,60 @@ fn stream_events(plugins: &super::Plugins, w: &mut UnixStream) -> io::Result<()>
     }
     let _ = http::end(w);
     Ok(())
+}
+
+/// The catalogue's row for `entry` of the root-signed directory `index`.
+fn directory_item(index: &Value, entry: &Value, id: &str) -> Value {
+    // M3: sanitize directory mark fields (never pass raw SVG/HTML through to the window).
+    let letters: String = entry["mark"]["letters"]
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(2)
+        .collect();
+    let colour = entry["mark"]["colour"]
+        .as_str()
+        .filter(|c| c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or("#64748B");
+    json!({
+        "id": id,
+        "name": entry["title"].as_str().unwrap_or(id),
+        "publisher": entry["publisher"].as_str().unwrap_or("kiri"),
+        "verified": entry["verified"].as_bool().unwrap_or(false),
+        // Lets the window tell an installed plugin signed by this publisher
+        // from one signed with any other key.
+        "pubkey": super::bundle::publisher_key(index, entry["publisher"].as_str().unwrap_or("")).to_ascii_lowercase(),
+        "status": entry["status"].as_str().unwrap_or("available"),
+        "category": entry["category"].as_str().unwrap_or(""),
+        // Which images the plugin is for ("*cp-kafka*"). The window matches
+        // it against the containers on this computer; nothing is sent.
+        "suggest": entry["suggest"]["image"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 100 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"*-_./:".contains(&b)))
+            .unwrap_or(""),
+        "version": entry["version"].as_str().unwrap_or("0.1.0"),
+        "description": entry["description"].as_str().unwrap_or(""),
+        "runs": entry["runtime"].as_str().unwrap_or("wasm"),
+        "mark": { "letters": letters, "colour": colour, "svg": "" },
+        "perms": entry["perms"],
+        "sites": entry["sites"],
+        "bundle": entry["bundle"],
+        "cliSlot": entry["cliSlot"],
+        "homepage": entry["docsUrl"].as_str().unwrap_or("https://runkiri.com/plugins/"),
+        "source": "directory",
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn a_directory_row_carries_its_verified_publishers_key() {
+        let index = json!({ "publishers": { "acme": { "verified": true, "pubkey": "ed25519:AA" }, "new": { "pubkey": "ed25519:bb" } } });
+        let key = |publisher: &str| super::directory_item(&index, &json!({ "publisher": publisher }), "x")["pubkey"].clone();
+        assert_eq!(key("acme"), "ed25519:aa");
+        assert_eq!(key("new"), "");
+    }
 }

@@ -326,7 +326,7 @@ const needy = { ...pluginFixture, id: "needy", name: "Needy", signed: true, acco
 kiri.on({ type: "plugins", plugins: [pluginFixture, needy] });
 const nRow = document.querySelector('.plx-row[data-plopen="needy"]');
 check(nRow?.textContent.includes("Needs setup") && nRow.querySelector(".st")?.textContent.includes("Add your API key") && !!nRow.querySelector(".plx-vf"), "a plugin with no key should say Needs setup, and a signed one has a tick");
-check(nRow?.querySelector(".plx-vf")?.textContent.trim() === "Verified" && !!nRow.querySelector(".plx-vf svg"), "a signed plugin's badge is a seal and the word Verified");
+check(nRow?.querySelector(".plx-vf")?.textContent.trim() === "Signed" && !nRow.querySelector(".plx-vf svg"), "an installed plugin's own signature says Signed, with no seal, never Verified");
 nRow?.click();
 check(document.querySelector(".plx-tabs button.on")?.dataset.plxtab === "settings" && !!document.querySelector(".plx-connect"), "a plugin that needs setting up should open on Settings with the connect box");
 check(document.querySelector(".plx-connect .lnk")?.dataset.plgo === "url:https://acme.example/keys", "the connect box should link to where the key is made");
@@ -367,6 +367,25 @@ kiri.on({ type: "plugin-catalog", plugins: [
 ] });
 const secTitles = [...document.querySelectorAll(".plx-sech h4")].map((h) => h.textContent.replace(/\d+$/, "").trim());
 check(JSON.stringify(secTitles) === JSON.stringify(["Your plugins", "Suggested for what you run", "Tools"]), "catalogue sections: " + JSON.stringify(secTitles));
+// An installed plugin is Verified only with the key the directory gives for that plugin.
+{
+  const pill = (pubkey, entry) => {
+    kiri.on({ type: "plugin-catalog", plugins: [{ id: "needy", name: "Needy", publisher: "acme", verified: true, pubkey: "ed25519:aa", version: needy.version, source: "directory", ...entry }] });
+    kiri.on({ type: "plugins", plugins: [{ ...needy, pubkey }] });
+    return document.querySelector('.plx-row[data-plopen="needy"] .plx-vf')?.textContent.trim();
+  };
+  const was = [KIRI_PLUGINS.state.list, KIRI_PLUGINS.state.catalog];
+  check(pill("ed25519:aa", {}) === "Verified" && !!document.querySelector('.plx-row[data-plopen="needy"] .plx-vf svg'), "the publisher's own key should say Verified, with the seal");
+  check(pill("ed25519:bb", {}) === "Signed", "another key with the same id and publisher must not say Verified");
+  check(pill("ed25519:aa", { publisher: "other" }) === "Signed", "a plugin naming another publisher than the directory must not say Verified");
+  check(pill("ed25519:aa", { id: "other" }) === "Signed", "the key of another plugin's entry must not say Verified");
+  check(pill("ed25519:aa", { verified: false }) === "Signed", "an entry Kiri did not verify must not say Verified");
+  check(pill("ed25519:aa", { source: undefined }) === "Signed", "an entry from outside the signed directory must not say Verified");
+  check(pill("", { pubkey: "" }) === "Signed", "two missing keys must not match");
+  kiri.on({ type: "plugins", plugins: was[0] });
+  kiri.on({ type: "plugin-catalog", plugins: was[1] });
+}
+check(document.querySelector('.plx-cat[data-plopen="kafka-lens"] .plx-vf')?.textContent.trim() === "Verified", "a directory plugin Kiri verified should say Verified");
 check(document.querySelector('.plx-cat[data-plopen="kafka-lens"] .why')?.textContent.includes("You run bitnami/kafka:3.8"), "a suggestion should say which image it is for");
 check(!document.querySelector('.plx-cat[data-plopen="pg-look"] .why'), "no suggestion without a matching container");
 check(document.querySelector('.plx-row[data-plopen="kafka-ui"]')?.textContent.includes("Update 0.2.0"), "a newer catalogue version should show as an update");
@@ -453,6 +472,10 @@ check(document.querySelector('[data-plxtab="activity"] .n')?.textContent === "3"
 window.plActQuiet = false;
 document.querySelector('[data-plset="__manager__"]')?.click();
 document.querySelector('[data-plxact="page"]')?.click();
+// Anyone can sign with their own key: a signed folder is never called verified.
+kiri.on({ type: "plugin-prompt", plugin: { ...pluginFixture, signed: true }, path: "/tmp/kafka-ui" });
+check(document.querySelector("#pldlg")?.textContent.includes("(signed, publisher not confirmed)"), "a self-signed folder must not be called verified: " + document.querySelector("#pldlg")?.textContent);
+document.querySelector("#pldlg [data-plclose]")?.click();
 kiri.on({ type: "plugin-prompt", plugin: pluginFixture, path: "/tmp/kafka-ui" });
 check(!!document.querySelector("#pldlg .plprompt"), "Install prompt dialog did not open");
 document.querySelector("#pldlg [data-plclose]")?.click();
@@ -466,6 +489,7 @@ kiri.on({
       name: "Cloudflare Tunnel",
       publisher: "kiri",
       verified: true,
+      pubkey: "ed25519:8b8abb8a23456c7fd308e8987d0d0ed656e9afa60c302f278f581d8d3024883e",
       status: "preview",
       category: "Sharing",
       version: "0.3.0",
@@ -499,6 +523,7 @@ kiri.on({
     name: "Cloudflare Tunnel",
     publisher: "kiri",
     signed: true,
+    pubkey: "ed25519:8b8abb8a23456c7fd308e8987d0d0ed656e9afa60c302f278f581d8d3024883e",
     version: "0.3.0",
     runs: "container",
     digest: "sha256:17ce81daeebed7c7aa4321157104cf80802629e2e4f4715e20781ff025e6cad6",

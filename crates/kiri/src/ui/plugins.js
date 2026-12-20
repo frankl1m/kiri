@@ -393,7 +393,8 @@ tr:hover .shs .pick,.shs .pick.on,.shs.open .pick{opacity:1}
 .plx .nm>span:first-child,.plx-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .plx-name{border:0;background:none;padding:0;font:inherit;color:inherit;cursor:pointer;min-width:0;text-align:start}
 .plx-name:focus-visible{outline:2px solid var(--blue);outline-offset:2px;border-radius:3px}
-.plx-vf{display:inline-flex;align-items:center;gap:4px;flex:none;white-space:nowrap;padding:3px 8px 3px 6px;border-radius:999px;color:var(--moss);background:color-mix(in srgb,var(--moss) 14%,transparent);font:500 var(--fs-small)/1 var(--ui-font)} .plx-vf svg{width:13px;height:13px;fill:currentColor;flex:none}
+.plx-vf{display:inline-flex;align-items:center;gap:4px;flex:none;white-space:nowrap;padding:3px 8px 3px 6px;border-radius:999px;color:var(--moss-text);background:color-mix(in srgb,var(--moss) 10%,transparent);font:500 var(--fs-small)/1 var(--ui-font)} .plx-vf svg{width:13px;height:13px;fill:currentColor;flex:none}
+.plx-vf.own{padding:3px 8px;color:var(--muted);background:color-mix(in srgb,var(--muted) 12%,transparent)}
 .plx .sub{display:flex;align-items:center;gap:6px;min-width:0;color:var(--muted);font:400 var(--fs-small)/1.4 var(--ui-font);white-space:nowrap;overflow:hidden}
 .plx .sub i{font-style:normal;color:var(--faint)}
 .plx .sub>span{overflow:hidden;text-overflow:ellipsis}
@@ -894,9 +895,12 @@ function matchesFilter(p, filter, q) {
 
 /* ---------- Plugins page and plugin page (design: plugins-page-and-settings) ---------- */
 const SEARCH_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>`;
-// A seal and the word, for a plugin signed by its publisher and checked by Kiri.
+// A plugin's own signature only proves its files match the key they came with, which
+// anyone can make. "Verified" needs the publisher and key Kiri's directory gives for that plugin.
+const isVerified = (p) => !!(p.verified || (p.pubkey && P.catalog.some((c) => c.id === p.id && c.publisher === p.publisher && c.source === "directory" && c.verified && c.pubkey === p.pubkey)));
 const VF_SEAL = `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1l2 1.2 2.3-.1.9 2.1 1.9 1.3-.5 2.3.5 2.3-1.9 1.3-.9 2.1-2.3-.1L8 15l-2-1.3-2.3.1-.9-2.1L.9 10.4l.5-2.3-.5-2.3 1.9-1.3.9-2.1 2.3.1L8 1zm-.9 9.6l4-4-1-1-3 3-1.3-1.3-1 1 2.3 2.3z"/></svg>`;
-const vfTick = (on) => (on ? `<span class="plx-vf" title="Signed by its publisher and checked by Kiri">${VF_SEAL}Verified</span>` : "");
+const vfTick = (p) => (isVerified(p) ? `<span class="plx-vf" title="From a publisher Kiri has verified">${VF_SEAL}Verified</span>`
+  : p.signed ? `<span class="plx-vf own" title="Signed, but Kiri could not confirm the publisher">Signed</span>` : "");
 const toneDot = (tone) => (tone && tone !== "plain" ? `<span class="plx-dot ${toneOf(tone)}"></span>` : "");
 const labelOf = (x) => x?.label || x?.name || x?.id || "";
 const toneOf = (t) => (Object.prototype.hasOwnProperty.call(TONE, t) ? TONE[t] : "");
@@ -1026,7 +1030,7 @@ function managerHTML(tab) {
     const b = rowBadge(p), st = rowStatus(p);
     return `<div class="plx-row" data-plopen="${plEsc(p.id)}">
       ${plMark(p, 30)}
-      <div class="meta"><div class="nm"><button type="button" class="plx-name" data-plxopen="${plEsc(p.id)}">${plEsc(p.name)}</button>${vfTick(p.signed)}</div>
+      <div class="meta"><div class="nm"><button type="button" class="plx-name" data-plxopen="${plEsc(p.id)}">${plEsc(p.name)}</button>${vfTick(p)}</div>
         <div class="sub">${b ? `<span class="plbadge ${b[1]}">${plEsc(b[0])}</span><i>·</i>` : ""}<span>${plEsc(pluginKindLabel(p))}</span><i>·</i><span>By ${plEsc(p.publisher || "you")}</span></div></div>
       ${st ? `<span class="st ${toneOf(st.tone)}" title="${plEsc(st.text)}">${toneDot(st.tone)}<span>${plEsc(st.text)}</span></span>` : ""}
       <button type="button" class="plx-more" data-plmgrmenu="${plEsc(p.id)}" aria-label="More">⋯</button>
@@ -1034,7 +1038,7 @@ function managerHTML(tab) {
   };
   const cat = (p, why) => `<div class="plx-cat" data-plopen="${plEsc(p.id)}">
       ${plMark(p, 30)}
-      <div class="meta"><div class="nm"><button type="button" class="plx-name" data-plxopen="${plEsc(p.id)}">${plEsc(p.name)}</button>${vfTick(p.verified)}</div>
+      <div class="meta"><div class="nm"><button type="button" class="plx-name" data-plxopen="${plEsc(p.id)}">${plEsc(p.name)}</button>${vfTick(p)}</div>
         ${p.description ? `<div class="ds">${plEsc(p.description)}</div>` : ""}
         <div class="sub">${why ? `<span class="why">${ic("cube")}${plEsc(why)}</span>` : `<span>${plEsc(p.category ? catTitle(p.category) : pluginKindLabel(p))}</span><i>·</i><span>By ${plEsc(p.publisher || "local")}</span>`}</div></div>
     </div>`;
@@ -1254,7 +1258,6 @@ function overviewTabHTML(p, installed) {
     const c = (ui.pluginContainers || []).find((x) => (x.Names?.[0] || "").replace(/^\//, "") === n);
     return `<small class="mono" data-plctr="${plEsc(n)}">${plEsc(n)}${c?.Status ? ` · ${plEsc(c.Status)}` : ""}</small>`;
   }).join("");
-  const signed = installed ? p.signed : p.verified;
   return `<div class="plx-ov"><div>
     ${p.description ? `<p class="lead">${plEsc(p.description)}</p>` : ""}
     ${shots.length ? `<div class="plshots">${shots.map((src, i) => `<button type="button" class="plshot" data-plzoom="${plEsc(src)}" title="Click to enlarge"><img src="${plEsc(src)}" alt="${plEsc(p.name)} preview ${i + 1}"></button>`).join("")}</div>` : ""}
@@ -1262,7 +1265,7 @@ function overviewTabHTML(p, installed) {
     <div class="plx-adds">${adds.map(([i, t, dd]) => `<div class="addc"><span class="plx-pico">${ic(i)}</span><div><div class="t">${plEsc(t)}</div>${dd ? `<div class="d">${plEsc(dd)}</div>` : ""}</div></div>`).join("")}</div>` : ""}
   </div>
   <div class="plx-facts">
-    <div><div class="k">Publisher</div><div class="v">${plEsc(p.publisher || "You")}<small>${signed ? "Signed and verified" : installed ? "Not signed: added from a folder" : "Not verified"}</small></div></div>
+    <div><div class="k">Publisher</div><div class="v">${plEsc(p.publisher || "You")}<small>${isVerified(p) ? "Signed and verified" : p.signed ? "Signed, publisher not confirmed" : installed ? "Not signed: added from a folder" : "Not verified"}</small></div></div>
     ${runsIn(p) ? `<div><div class="k">Runs in</div><div class="v">${p.runs === "container" ? "A container sandbox" : "A WebAssembly sandbox"}${ctrs}</div></div>` : ""}
     <div><div class="k">Internet</div><div class="v">${(p.sites || []).length ? p.sites.map((s) => `<span class="mono">${plEsc(s)}</span>`).join("<br>") : "None"}</div></div>
     <div><div class="k">Version</div><div class="v num">${plEsc(p.version || "0.1.0")}</div></div>
@@ -1284,7 +1287,7 @@ function pluginPageHTML(p, installed) {
     <div><button type="button" class="plback" data-plset="__manager__">${ic("caret", "i back")}Plugins</button>
     <div class="plx-dhead">
       ${plMark(p, 42)}
-      <div class="hd"><h3><span>${plEsc(p.name)}</span>${vfTick(installed ? p.signed : p.verified)}</h3>
+      <div class="hd"><h3><span>${plEsc(p.name)}</span>${vfTick(p)}</h3>
         <div class="sub"><span>${plEsc(kind)}</span><i>·</i><span>By ${plEsc(p.publisher || "you")}</span><i>·</i><span>v${plEsc(p.version || "0.1.0")}</span>${runsIn(p) ? `<i>·</i><span>Runs in ${runsIn(p)}</span>` : ""}</div></div>
       <div class="r">${installed
         ? `${hasPage && p.on ? `<button type="button" class="btn sm" data-plview="${plEsc(openTarget)}">Open</button>` : ""}
@@ -2058,8 +2061,8 @@ function showInstallLoading(p, req) {
 
 function showInstallPrompt(p, sourcePath, dirId = "") {
   const runs = p.runs === "container" ? "runs in a locked-down container" : p.runs === "wasm" ? "runs as WebAssembly, in a sandbox" : "static plugin";
-  const verified = !!(p.signed || p.verified);
-  const pub = p.publisher ? `${plEsc(p.publisher)}${verified ? " (verified)" : " (unverified)"}` : "local (unverified)";
+  const trust = isVerified(p) ? "verified" : p.signed ? "signed, publisher not confirmed" : "unverified";
+  const pub = p.publisher ? `${plEsc(p.publisher)} (${trust})` : "local (unverified)";
   const canInstall = !!(sourcePath || dirId);
   openDialog(`<div class="plprompt" role="dialog" aria-modal="true">
     <div class="h">${plMark(p, 40)}<div><h3>Install ${plEsc(p.name)}?</h3><p>By ${pub} · ${plEsc(p.version || "")} · ${runs}</p></div></div>
