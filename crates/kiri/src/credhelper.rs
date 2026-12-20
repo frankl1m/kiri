@@ -247,14 +247,14 @@ pub fn run_cli(args: &[String]) -> ExitCode {
 
 /// macOS login Keychain backend via `Security.framework`.
 #[cfg(target_os = "macos")]
-mod mac {
+pub(crate) mod mac {
     use std::collections::BTreeMap;
     use std::ffi::c_void;
     use std::ptr::null;
 
     use super::{LABEL, ParsedServer, Protocol, Store, parse_server_url};
 
-    type Ref = *const c_void;
+    pub(crate) type Ref = *const c_void;
     const UTF8: u32 = 0x0800_0100;
     const CF_NUMBER_SINT32: isize = 3;
     const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
@@ -311,7 +311,8 @@ mod mac {
         fn SecItemDelete(query: Ref) -> i32;
     }
 
-    struct Cf(Ref);
+    /// A Core Foundation object of ours, released when dropped.
+    pub(crate) struct Cf(pub(crate) Ref);
 
     impl Drop for Cf {
         fn drop(&mut self) {
@@ -322,12 +323,12 @@ mod mac {
         }
     }
 
-    fn cf_str(s: &str) -> Cf {
+    pub(crate) fn cf_str(s: &str) -> Cf {
         // SAFETY: valid UTF-8 byte slice and length.
         Cf(unsafe { CFStringCreateWithBytes(null(), s.as_ptr(), s.len() as isize, UTF8, 0) })
     }
 
-    fn cf_data(b: &[u8]) -> Cf {
+    pub(crate) fn cf_data(b: &[u8]) -> Cf {
         // SAFETY: valid byte slice and length; CFData copies bytes.
         Cf(unsafe { CFDataCreate(null(), b.as_ptr(), b.len() as isize) })
     }
@@ -337,7 +338,8 @@ mod mac {
         Cf(unsafe { CFNumberCreate(null(), CF_NUMBER_SINT32, (&raw const v).cast()) })
     }
 
-    fn cf_dict(pairs: &[(Ref, Ref)]) -> Cf {
+    /// A dictionary of CF values; it retains them, so they may go after.
+    pub(crate) fn cf_dict(pairs: &[(Ref, Ref)]) -> Cf {
         let keys: Vec<Ref> = pairs.iter().map(|p| p.0).collect();
         let values: Vec<Ref> = pairs.iter().map(|p| p.1).collect();
         // SAFETY: parallel arrays of `pairs.len()` CFTypeRefs with standard callbacks.
@@ -353,7 +355,7 @@ mod mac {
         })
     }
 
-    fn read_str(r: Ref) -> Option<String> {
+    pub(crate) fn read_str(r: Ref) -> Option<String> {
         // SAFETY: type-checked before reading as CFString.
         unsafe {
             if r.is_null() || CFGetTypeID(r) != CFStringGetTypeID() {
@@ -368,7 +370,7 @@ mod mac {
         }
     }
 
-    fn read_bytes(r: Ref) -> Option<Vec<u8>> {
+    pub(crate) fn read_bytes(r: Ref) -> Option<Vec<u8>> {
         // SAFETY: type-checked before reading as CFData.
         unsafe {
             if r.is_null() || CFGetTypeID(r) != CFDataGetTypeID() {
