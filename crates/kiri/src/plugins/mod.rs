@@ -2108,7 +2108,8 @@ for line in sys.stdin:
         let plugins = Plugins::load(root.join("state"));
         plugins.set_bridge(Arc::new(MockBridge));
         plugins.set_spawner(Arc::new(|_m, dir| {
-            Command::new("python3")
+            // Windows may have only the Microsoft Store's stand-in as python3.
+            Command::new(if cfg!(windows) { "python" } else { "python3" })
                 .arg("-u")
                 .arg(dir.join("plugin.py"))
                 .stdin(Stdio::piped())
