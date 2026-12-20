@@ -151,20 +151,15 @@ impl Response {
         serde_json::from_slice(&self.body).unwrap_or(Value::Null)
     }
 
-    /// The daemon's `{"message": …}` on failure, the body as text, or `HTTP <status>`.
+    /// The daemon's `{"message": …}` on failure, or the body as text, trimmed;
+    /// `HTTP <status>` when that is blank.
     pub fn error(&self) -> String {
         let json = self.json();
-        if let Some(msg) = json["message"].as_str() {
-            if !msg.trim().is_empty() {
-                return msg.to_owned();
-            }
-            return format!("HTTP {}", self.status);
-        }
         let text = String::from_utf8_lossy(&self.body);
-        if !text.trim().is_empty() {
-            return text.into_owned();
+        match json["message"].as_str().unwrap_or(&text).trim() {
+            "" => format!("HTTP {}", self.status),
+            said => said.to_owned(),
         }
-        format!("HTTP {}", self.status)
     }
 
     pub fn ok(&self) -> bool {
@@ -1134,6 +1129,9 @@ mod tests {
         assert_eq!(resp(503, br#"{"message":"   "}"#).error(), "HTTP 503");
         assert_eq!(resp(404, br#"{"message":"No such container: web"}"#).error(), "No such container: web");
         assert_eq!(resp(400, b"plain failure").error(), "plain failure");
+        // No stray spaces or line ends around what the window or the terminal shows.
+        assert_eq!(resp(409, br#"{"message":"  port is already allocated \n"}"#).error(), "port is already allocated");
+        assert_eq!(resp(502, b"  bad gateway\r\n").error(), "bad gateway");
         assert_eq!(resp(401, br#"{"error":"unauthorized"}"#).error(), r#"{"error":"unauthorized"}"#);
     }
 }
