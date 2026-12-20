@@ -2328,6 +2328,9 @@ fn host_bound_fd(
         if unsafe { libc::write(guest_fd, [1u8].as_ptr().cast(), 1) } != 1 {
             return Err(io::Error::last_os_error());
         }
+        // The container's own may take a second more. Until then nothing ends
+        // this one, though the service may have said all it had to.
+        read_exact_timeout(guest_fd, &mut [0u8; 1], EGRESS_CONNECT)?;
     }
     relay_guest_target(guest_fd, target.as_raw_fd())
 }
@@ -2600,12 +2603,12 @@ fn relay_host_udp(
 /// The Mac's loopback at `port`: IPv4, then IPv6 for a server on `::1` only (#258).
 fn dial_loopback(port: u16) -> io::Result<TcpStream> {
     let v4 = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-    match TcpStream::connect_timeout(&v4, EGRESS_CONNECT) {
+    match kiri_common::dial::connect_timeout(&v4, EGRESS_CONNECT) {
         Ok(s) => Ok(s),
         Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(e),
         Err(e) => {
             let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
-            TcpStream::connect_timeout(&v6, EGRESS_CONNECT).map_err(|_| e)
+            kiri_common::dial::connect_timeout(&v6, EGRESS_CONNECT).map_err(|_| e)
         }
     }
 }
@@ -5526,10 +5529,25 @@ mod tests {
         assert_eq!(b[0], 1);
         let (mut service, _) = server.accept().unwrap();
         service.write_all(b"hi").unwrap();
+        // It has no more to say, and the client comes late.
+        service.shutdown(std::net::Shutdown::Write).unwrap();
+        std::thread::sleep(super::POST_TARGET_EOF_GRACE * 3);
+        peer.write_all(b"\x01id").unwrap();
         peer.read_exact(&mut b[1..]).unwrap();
         assert_eq!(&b[1..], b"hi", "then the service's bytes");
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut got = Vec::new();
+        service.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"id", "and the client's, all of them");
         drop((service, peer));
         let _ = relay.join().unwrap();
+
+        // No client came: the service's connection ends.
+        let (peer, relay) = ask(open);
+        let (mut service, _) = server.accept().unwrap();
+        drop(peer);
+        relay.join().unwrap().unwrap_err();
+        assert_eq!(service.read(&mut b).unwrap(), 0);
 
         let (mut peer, relay) = ask(closed);
         relay.join().unwrap().unwrap_err();

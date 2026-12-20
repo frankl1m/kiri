@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kiri_common::{
-    held::{self, Holds, Key},
+    held::{self, Holds},
     netlink::Queue,
 };
 
@@ -398,6 +398,11 @@ impl Relay {
             if unsafe { libc::getpeername(target, (&mut sa as *mut libc::sockaddr_in).cast(), &mut sl) } != 0 {
                 return Ok(());
             }
+            // Connected to itself: nobody listens on that port.
+            if target_itself(self.target.as_ref().expect("checked")) {
+                self.dead = true;
+                return Ok(());
+            }
             self.connected = true;
             self.down.last_io = Instant::now();
         }
@@ -728,7 +733,7 @@ pub fn accept_host_bound_with(
     listener: &OwnedFd,
     host_addr: [u8; 4],
     relay_port: u16,
-    claim: impl FnOnce(Key) -> Option<OwnedFd>,
+    claim: impl FnOnce(([u8; 4], u16), u16) -> Option<OwnedFd>,
     dial: impl FnOnce() -> io::Result<OwnedFd>,
 ) -> Option<Relay> {
     // std's accept, on a listener that isn't its own to close: it gives the
@@ -748,10 +753,10 @@ pub fn accept_host_bound_with(
         return Some(Relay::dead_one(client));
     };
     let host = match match peer.ip().to_canonical() {
-        std::net::IpAddr::V4(ip) => claim(Key { client: (ip.octets(), peer.port()), port }),
+        std::net::IpAddr::V4(ip) => claim((ip.octets(), peer.port()), port),
         std::net::IpAddr::V6(_) => None,
     } {
-        Some(host) => Ok(host),
+        Some(host) => joined(host),
         None => ask_host(port, dial),
     };
     let host = match host {
@@ -789,6 +794,20 @@ fn ask_host(port: u16, dial: impl FnOnce() -> io::Result<OwnedFd>) -> io::Result
     Ok(host)
 }
 
+/// Tells the Mac that the client of a held connection is there.
+fn joined(host: OwnedFd) -> io::Result<OwnedFd> {
+    // SAFETY: a 1-byte write from a constant to a stream we own.
+    if unsafe { libc::write(host.as_raw_fd(), [1u8].as_ptr().cast(), 1) } != 1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(host)
+}
+
+/// Whether the connected `target` reached itself (see `kiri_common::dial`).
+fn target_itself(target: &OwnedFd) -> bool {
+    target.try_clone().is_ok_and(|t| kiri_common::dial::not_itself(t.into()).is_err())
+}
+
 /// Connections to the host address that wait for the Mac's answer, so a port
 /// closed there is refused (see `kiri_common::held`).
 struct HostHeld {
@@ -797,15 +816,16 @@ struct HostHeld {
 }
 
 impl HostHeld {
-    /// Connects to the Mac for the first packets queued; without `room` for
-    /// more relays they go on, and wait to be accepted.
-    fn take(&mut self, room: bool, dial: &mut impl FnMut() -> io::Result<OwnedFd>) {
+    /// Connects to the Mac for the first packets queued, up to `room` at a
+    /// time: each becomes a relay. The others go on, and wait to be accepted.
+    fn take(&mut self, room: usize, dial: &mut impl FnMut() -> io::Result<OwnedFd>) {
         // As for ICMP: a burst must not starve the relays.
         for _ in 0..32 {
             let Ok(packets) = self.queue.packets() else { return };
             for p in packets {
                 // Not there: taken at once, and the Mac asked after that.
-                held::take(&mut self.holds, &self.queue, &p, Instant::now(), |key| if room { ask_host(key.port, &mut *dial).ok() } else { None });
+                let room = self.holds.len() < room;
+                held::take(&mut self.holds, &self.queue, &p, Instant::now(), |port| if room { ask_host(port, &mut *dial).ok() } else { None });
             }
         }
     }
@@ -821,7 +841,7 @@ impl HostHeld {
         }
         let open = n == 1 && b[0] == 1;
         if let Some(packet) = self.holds.answer(key, open, Instant::now()) {
-            held::release(&self.queue, key, packet, open);
+            held::release(&self.queue, packet, open);
         }
     }
 }
@@ -1463,6 +1483,11 @@ fn listener_readable(fd: RawFd) -> bool {
     unsafe { libc::poll(&mut pfd, 1, 0) > 0 && (pfd.revents & libc::POLLIN) != 0 }
 }
 
+/// How many more relays there can be, each half-closed one giving its place.
+fn relay_room(relays: &[Relay]) -> usize {
+    MAX_RELAYS.saturating_sub(relays.iter().filter(|r| !r.is_half_closed()).count())
+}
+
 /// Ensures `relays.len() < MAX_RELAYS`, retiring and dropping the stalest
 /// half-closed session only when a new client actually needs a slot.
 fn ensure_relay_slot(relays: &mut Vec<Relay>, context: &str) -> bool {
@@ -1520,7 +1545,7 @@ fn vm_relays_loop(
     let mut relays: Vec<Relay> = Vec::new();
     let mut fds: Vec<libc::pollfd> = Vec::with_capacity(16);
     loop {
-        let can_accept = relays.len() < MAX_RELAYS || relays.iter().any(Relay::is_half_closed);
+        let can_accept = relay_room(&relays) > 0;
         fds.clear();
         fds.push(libc::pollfd { fd: alive.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         // Do not poll TCP listeners while at capacity with nothing to evict,
@@ -1567,7 +1592,7 @@ fn vm_relays_loop(
                     host_listener,
                     host_addr,
                     host_port,
-                    |key| held.as_mut()?.holds.claim(key),
+                    |client, port| held.as_mut()?.holds.claim(client, port, Instant::now()),
                     &mut *dial_host_bound,
                 ) else { break };
                 if !r.dead {
@@ -1603,11 +1628,11 @@ fn vm_relays_loop(
                 }
             }
             if fds[held_start].revents != 0 {
-                h.take(can_accept, &mut *dial_host_held);
+                h.take(relay_room(&relays), &mut *dial_host_held);
             }
             let (late, _) = h.holds.expire(Instant::now());
-            for (key, packet) in late {
-                held::release(&h.queue, key, packet, false);
+            for packet in late {
+                held::release(&h.queue, packet, false);
             }
         }
         for pfd in &fds[relays_start..] {
@@ -2611,14 +2636,56 @@ mod tests {
                 if header != [127, 0, 0, 1, 0x09, 0xd9] {
                     return None;
                 }
-                // With the service's first words right behind the answer.
-                s.write_all(b"\x01hi ").ok()?;
+                s.write_all(b"\x01").ok()?;
+                s.read_exact(&mut header[..1]).ok()?;
+                if header[0] != 1 {
+                    return None;
+                }
+                s.write_all(b"hi ").ok()?;
                 let mut got = Vec::new();
                 s.read_to_end(&mut got).ok()?;
                 s.write_all(&got).ok()
             });
         }
         0
+    }
+
+    /// A published port of a container on the host's network, with nobody on
+    /// it: the connection can reach itself, and then it isn't open.
+    #[test]
+    fn a_target_that_reached_itself_is_no_connection() {
+        let (host, _peer) = UnixStream::pair().unwrap();
+        host.set_nonblocking(true).unwrap();
+        // SAFETY: a socket of its own, with a valid address; it calls the one it has.
+        let target = unsafe {
+            let t = OwnedFd::from_raw_fd(libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0));
+            let mut a: libc::sockaddr_in = std::mem::zeroed();
+            let mut len = std::mem::size_of_val(&a) as libc::socklen_t;
+            a.sin_family = libc::AF_INET as _;
+            a.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+            assert_eq!(libc::bind(t.as_raw_fd(), (&raw const a).cast(), len), 0);
+            assert_eq!(libc::getsockname(t.as_raw_fd(), (&raw mut a).cast(), &mut len), 0);
+            assert_eq!(libc::connect(t.as_raw_fd(), (&raw const a).cast(), len), 0, "{}", std::io::Error::last_os_error());
+            t
+        };
+        super::sys::set_nonblocking(target.as_raw_fd()).unwrap();
+        let mut relay = super::Relay { target: Some(target), dead: false, ..super::Relay::dead_one(host.into()) };
+        relay.step();
+        assert!(relay.dead);
+    }
+
+    /// A half-closed relay gives its place to a new one, so it counts as room;
+    /// what is held for later relays can't be more than that.
+    #[test]
+    fn there_is_room_for_as_many_relays_as_can_still_be_made() {
+        let relay = |half: bool| {
+            let (host, target) = UnixStream::pair().unwrap();
+            let mut r = super::Relay { target: Some(target.into()), dead: false, connected: true, ..super::Relay::dead_one(host.into()) };
+            r.up.shut = half;
+            r
+        };
+        assert_eq!(super::relay_room(&[]), super::MAX_RELAYS);
+        assert_eq!(super::relay_room(&[relay(false), relay(true), relay(false)]), super::MAX_RELAYS - 2);
     }
 
     /// #1357: a connection to the host address waits for the Mac's answer,
@@ -2976,6 +3043,14 @@ mod tests {
         unsafe { libc::poll(&mut pfd, 1, 0) >= 0 && (pfd.revents & libc::POLLHUP) != 0 }
     }
 
+    /// The same, given time: another test's fork has a copy of every
+    /// descriptor here until it closes them.
+    fn peer_closes(sock: &UnixStream) -> bool {
+        let mut pfd = libc::pollfd { fd: sock.as_raw_fd(), events: 0, revents: 0 };
+        // SAFETY: polling a single valid pollfd we own.
+        unsafe { libc::poll(&mut pfd, 1, 10_000) > 0 && (pfd.revents & libc::POLLHUP) != 0 }
+    }
+
     #[test]
     fn stalled_half_closed_relay_is_retired_and_frees_its_descriptors() {
         let (host_peer, target_peer, mut relay) = stalled_relay();
@@ -2990,8 +3065,8 @@ mod tests {
         relay.poll_peer_close();
         assert!(relay.dead, "a stalled half-closed relay must be retired after HALF_CLOSED_IDLE");
         drop(relay);
-        assert!(peer_closed(&host_peer), "host descriptor must be closed when relay is dropped");
-        assert!(peer_closed(&target_peer), "target descriptor must be closed when relay is dropped");
+        assert!(peer_closes(&host_peer), "host descriptor must be closed when relay is dropped");
+        assert!(peer_closes(&target_peer), "target descriptor must be closed when relay is dropped");
     }
 
     #[test]
@@ -3033,7 +3108,7 @@ mod tests {
         assert!(relays.iter().all(|r| r.dead), "every stalled relay must be retired");
         let peers: Vec<_> = pairs.into_iter().map(|(h, t, r)| { drop(r); (h, t) }).collect();
         assert!(
-            peers.iter().all(|(h, t)| peer_closed(h) && peer_closed(t)),
+            peers.iter().all(|(h, t)| peer_closes(h) && peer_closes(t)),
             "both descriptors of every relay must be released"
         );
     }
