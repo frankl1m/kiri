@@ -458,6 +458,24 @@ pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
+/// openat2(2): `path` opened from `dir`, resolved as the `RESOLVE_*` flags in
+/// `resolve` say. `flags` and `mode` go to the kernel as they are.
+pub fn openat2(dir: BorrowedFd<'_>, path: &CStr, flags: i32, mode: u64, resolve: u64) -> io::Result<OwnedFd> {
+    // SAFETY: `open_how` is plain data; all-zero is valid before filling it in.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = flags as u64;
+    how.mode = mode;
+    how.resolve = resolve;
+    // SAFETY: a valid descriptor, a NUL-terminated path and an open_how of the
+    // stated size.
+    let fd = unsafe { libc::syscall(libc::SYS_openat2, dir.as_raw_fd(), path.as_ptr(), &raw const how, std::mem::size_of::<libc::open_how>()) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a fresh descriptor nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
 /// Writes all of `data`, giving up silently on an error: a status byte or
 /// message to a peer that may already have gone.
 pub fn write_all_fd(fd: RawFd, mut data: &[u8]) {
