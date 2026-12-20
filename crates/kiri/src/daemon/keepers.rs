@@ -24,7 +24,7 @@
 mod imp {
     use std::collections::{HashMap, HashSet};
     use std::fs::{DirBuilder, File, OpenOptions};
-    use std::io::{self, Read};
+    use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::os::unix::net::UnixStream;
@@ -35,7 +35,8 @@ mod imp {
 
     use kiri_api_proto::runtime::v1 as pb;
     use kiri_proto::{
-        DAEMON_LOCK_FILE, KEEPER_PROTOCOL, KEEPER_ROOT, KeeperInventoryEntry, KeeperProtocolMismatch,
+        DAEMON_LOCK_FILE, KEEPER_CTL_SOCK_FILE as CTL_SOCK_FILE, KEEPER_LOCK_FILE as LOCK_FILE, KEEPER_PROTOCOL,
+        KEEPER_RECORD_FILE as RECORD_FILE, KEEPER_ROOT, MAX_KEEPER_RECORD_BYTES, KeeperInventoryEntry, KeeperProtocolMismatch,
         KeeperRecord, check_keeper_protocol, is_valid_pod_id,
     };
     use serde_json::{Value, json};
@@ -46,11 +47,7 @@ mod imp {
     use crate::daemon::keeperlink::{KeeperEvent, KeeperLink};
     use crate::daemon::vmlink::LinkId;
 
-    const LOCK_FILE: &str = "lock";
-    const RECORD_FILE: &str = "keeper";
-    const CTL_SOCK_FILE: &str = "ctl.sock";
     const PROCS_DIR: &str = "procs";
-    const MAX_RECORD_BYTES: usize = 16 * 1024;
     const CONNECT_IO_TIMEOUT: Duration = Duration::from_secs(10);
     const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
     const PENDING_RETRY_INTERVAL: Duration = Duration::from_secs(10);
@@ -1411,19 +1408,8 @@ mod imp {
     }
 
     pub fn read_record(dir: &Path) -> io::Result<Option<KeeperRecord>> {
-        let path = dir.join(RECORD_FILE);
-        let f = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        let mut buf = Vec::new();
-        f.take((MAX_RECORD_BYTES + 1) as u64).read_to_end(&mut buf)?;
-        if buf.len() > MAX_RECORD_BYTES {
-            return Ok(None);
-        }
-        let Ok(text) = std::str::from_utf8(&buf) else { return Ok(None) };
-        Ok(KeeperRecord::parse(text))
+        let text = kiri_common::smallfile::read_text(&dir.join(RECORD_FILE), libc::O_NOFOLLOW | libc::O_CLOEXEC, MAX_KEEPER_RECORD_BYTES)?;
+        Ok(text.and_then(|t| KeeperRecord::parse(&t)))
     }
 
     pub fn proc_starttime(pid: u32) -> Option<u64> {

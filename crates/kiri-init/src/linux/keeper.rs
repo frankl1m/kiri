@@ -21,6 +21,9 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use kiri_proto::{
+    KEEPER_CTL_SOCK_FILE as CTL_SOCK_FILE, KEEPER_LOCK_FILE as LOCK_FILE, KEEPER_RECORD_FILE as RECORD_FILE, MAX_KEEPER_RECORD_BYTES,
+};
 use kiri_proto::{DAEMON_LOCK_FILE, Exited, KEEPER_PROTOCOL, KEEPER_ROOT, KeeperRecord, MAX_OUTPUT_CHUNK, Msg, Stream, is_valid_pod_id};
 
 use super::container::{self, NetCtx, Paths, Process, Root};
@@ -41,10 +44,6 @@ pub const STRAY_RETRY_WAIT: Duration = Duration::from_secs(5);
 /// `ctl.sock` before killing it through its pidfd (design.md K1, p8).
 pub const SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-const LOCK_FILE: &str = "lock";
-const RECORD_FILE: &str = "keeper";
-pub const CTL_SOCK_FILE: &str = "ctl.sock";
-const MAX_RECORD_BYTES: usize = 16 * 1024;
 const POLL_STEP: Duration = Duration::from_millis(20);
 
 const STATUS_READY: u8 = 0;
@@ -301,19 +300,8 @@ pub fn write_record_atomic(dir: &Path, rec: &KeeperRecord) -> io::Result<()> {
 /// Reads and parses `dir/keeper`, returning `Ok(None)` if missing, empty, or
 /// unparsable.
 pub fn read_record(dir: &Path) -> io::Result<Option<KeeperRecord>> {
-    let path = dir.join(RECORD_FILE);
-    let f = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let mut buf = Vec::new();
-    f.take((MAX_RECORD_BYTES + 1) as u64).read_to_end(&mut buf)?;
-    if buf.len() > MAX_RECORD_BYTES {
-        return Ok(None);
-    }
-    let Ok(text) = std::str::from_utf8(&buf) else { return Ok(None) };
-    Ok(KeeperRecord::parse(text))
+    let text = kiri_common::smallfile::read_text(&dir.join(RECORD_FILE), libc::O_NOFOLLOW | libc::O_CLOEXEC, MAX_KEEPER_RECORD_BYTES)?;
+    Ok(text.and_then(|t| KeeperRecord::parse(&t)))
 }
 
 /// Removes `dir/keeper` just before a clean keeper exit.

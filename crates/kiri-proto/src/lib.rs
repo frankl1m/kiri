@@ -116,6 +116,14 @@ pub const KEEPER_ROOT: &str = "/run/kiri-keeper";
 /// daemon (or the daemon-down CLI stop path) to authorize `Attach` (R4).
 pub const DAEMON_LOCK_FILE: &str = "daemon.lock";
 
+/// A keeper's files in its folder, `/run/kiri-keeper/<pod-id>`: the lock it
+/// holds while it lives, its [`KeeperRecord`] and its control socket.
+pub const KEEPER_LOCK_FILE: &str = "lock";
+pub const KEEPER_RECORD_FILE: &str = "keeper";
+pub const KEEPER_CTL_SOCK_FILE: &str = "ctl.sock";
+/// The most bytes a [`KeeperRecord`]'s file may have.
+pub const MAX_KEEPER_RECORD_BYTES: usize = 16 * 1024;
+
 /// Whether `id` is a valid 64-character hex pod identifier.
 pub fn is_valid_pod_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())

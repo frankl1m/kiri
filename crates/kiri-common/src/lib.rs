@@ -8,3 +8,5 @@ pub mod host;
 pub mod localtime;
 pub mod mounts;
 pub mod selinux;
+#[cfg(unix)]
+pub mod smallfile;
