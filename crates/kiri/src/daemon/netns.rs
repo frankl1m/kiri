@@ -147,7 +147,7 @@ mod imp {
     fn dial_loopback(port: u16, timeout: Duration) -> io::Result<TcpStream> {
         let deadline = Instant::now() + timeout;
         let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        match TcpStream::connect_timeout(&v4, timeout) {
+        match kiri_common::dial::connect_timeout(&v4, timeout) {
             Ok(s) => Ok(s),
             Err(e) if should_fallback_to_ipv6(&e) => {
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -155,7 +155,7 @@ mod imp {
                     return Err(e);
                 }
                 let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
-                match TcpStream::connect_timeout(&v6, left) {
+                match kiri_common::dial::connect_timeout(&v6, left) {
                     Ok(s) => Ok(s),
                     Err(e6) if e.kind() == io::ErrorKind::ConnectionRefused => Err(e),
                     Err(e6) => Err(e6),

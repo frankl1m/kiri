@@ -399,7 +399,7 @@ fn relay_tcp_conn(
     stop: &AtomicBool,
     conns: &TcpConnMap,
 ) -> io::Result<()> {
-    let backend = match TcpStream::connect_timeout(&target_addr, TCP_CONNECT_TIMEOUT) {
+    let backend = match kiri_common::dial::connect_timeout(&target_addr, TCP_CONNECT_TIMEOUT) {
         Ok(b) => Arc::new(b),
         Err(e) => {
             let _ = client.shutdown(Shutdown::Both);

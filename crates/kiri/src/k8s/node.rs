@@ -206,7 +206,7 @@ pub(crate) fn bound_port(info: &serde_json::Value) -> Option<u16> {
 /// a port held in WSL answers here too.
 pub(crate) fn port_free(port: u16, lan: bool) -> bool {
     let local = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    if std::net::TcpStream::connect_timeout(&local, Duration::from_millis(300)).is_ok() {
+    if kiri_common::dial::connect_timeout(&local, Duration::from_millis(300)).is_ok() {
         return false;
     }
     let ip = if lan { [0, 0, 0, 0] } else { [127, 0, 0, 1] };

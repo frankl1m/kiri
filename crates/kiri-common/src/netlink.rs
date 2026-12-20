@@ -315,4 +315,32 @@ mod tests {
         let marked = queue_verdict(7, 42, NF_ACCEPT, Some(0x0102_0304)).buf;
         assert_eq!(marked[marked.len() - 4..], [1, 2, 3, 4]);
     }
+
+    /// The kernel may hand over a packet before it acknowledges the second
+    /// request: it goes on, and the queue is made all the same.
+    #[test]
+    fn a_packet_that_comes_before_the_ack_goes_on() {
+        use std::os::unix::net::UnixDatagram;
+        let (ours, kernel) = UnixDatagram::pair().unwrap();
+        kernel.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let ack = |seq: u32, errno: i32| {
+            let mut m = Msg::new(2, 0); // NLMSG_ERROR
+            m.raw(&(-errno).to_ne_bytes());
+            m.finish(seq).to_vec()
+        };
+        let mut packet = queue_msg(NFQNL_MSG_PACKET, 0, 7);
+        packet.attr(NFQA_PACKET_HDR, &[0, 0, 0, 42, 8, 0, 1]).attr(NFQA_PAYLOAD, b"packet");
+        for m in [ack(1, 0), packet.finish(0).to_vec(), ack(2, 0)] {
+            kernel.send(&m).unwrap();
+        }
+        Queue::bind(ours.into(), 7, 120).unwrap();
+        let mut buf = [0u8; 256];
+        let mut said = || kernel.recv(&mut buf).map(|n| buf[..n].to_vec()).unwrap();
+        (said(), said()); // The two requests.
+        assert_eq!(said(), queue_verdict(7, 42, NF_ACCEPT, None).finish(0));
+
+        let (ours, kernel) = UnixDatagram::pair().unwrap();
+        kernel.send(&ack(1, 1)).unwrap();
+        assert_eq!(Queue::bind(ours.into(), 7, 120).unwrap_err().raw_os_error(), Some(1), "somebody else's queue");
+    }
 }

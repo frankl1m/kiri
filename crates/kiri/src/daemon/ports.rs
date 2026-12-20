@@ -2600,12 +2600,12 @@ fn relay_host_udp(
 /// The Mac's loopback at `port`: IPv4, then IPv6 for a server on `::1` only (#258).
 fn dial_loopback(port: u16) -> io::Result<TcpStream> {
     let v4 = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-    match TcpStream::connect_timeout(&v4, EGRESS_CONNECT) {
+    match kiri_common::dial::connect_timeout(&v4, EGRESS_CONNECT) {
         Ok(s) => Ok(s),
         Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(e),
         Err(e) => {
             let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
-            TcpStream::connect_timeout(&v6, EGRESS_CONNECT).map_err(|_| e)
+            kiri_common::dial::connect_timeout(&v6, EGRESS_CONNECT).map_err(|_| e)
         }
     }
 }

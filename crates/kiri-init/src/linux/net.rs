@@ -843,25 +843,11 @@ fn install_nat(nat: Nat) -> io::Result<()> {
             },
         )
     };
-    let mut r = attempt();
-    // A rule of a kind the kernel hasn't (nft_queue, nft_reject, nft_tproxy)
-    // takes the whole table with it (ENOENT, as a missing nft_fib or nft_masq
-    // does): built again without it.
-    for (held, udp) in [(false, true), (true, false), (false, false)] {
-        if !nat.redirect || r.as_ref().err().and_then(io::Error::raw_os_error) != Some(libc::ENOENT) {
-            break;
-        }
-        netlink::set_host_rules(held, udp);
-        r = attempt();
-        if r.is_ok() {
-            if !held {
-                eprintln!("kiri-init: this kernel can't hold connections; every port of the host's address looks open, as before");
-            }
-            if !udp {
-                eprintln!("kiri-init: no tproxy in this kernel; UDP to the host's address goes unanswered, as before");
-            }
-        }
-    }
+    let r = if nat.redirect {
+        without_missing_host_rules((netlink::host_held(), netlink::host_udp_taken()), netlink::set_host_rules, attempt)
+    } else {
+        attempt()
+    };
     if r.is_ok() {
         let redirect = nat.redirect;
         *NAT.lock().unwrap_or_else(|e| e.into_inner()) = Some(nat);
@@ -875,6 +861,35 @@ fn install_nat(nat: Nat) -> io::Result<()> {
             let nat6 = NAT6.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let _ = refresh_nat6(&nat6.0, &nat6.1);
         }
+    }
+    r
+}
+
+/// `attempt`, again without the rules for the host address this kernel can't
+/// have. One of a kind it hasn't (nft_queue, nft_reject, nft_tproxy) takes
+/// the whole table with it (ENOENT, as a missing nft_fib or nft_masq does).
+/// `set` says what the next table has, connections held and UDP taken; when
+/// it is something else that's missing, what it had (`was`) stays.
+fn without_missing_host_rules(was: (bool, bool), mut set: impl FnMut(bool, bool), mut attempt: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let missing = |r: &io::Result<()>| r.as_ref().is_err_and(|e| e.raw_os_error() == Some(libc::ENOENT));
+    let mut r = attempt();
+    for (held, udp) in [(false, true), (true, false), (false, false)] {
+        if !missing(&r) {
+            break;
+        }
+        set(held, udp);
+        r = attempt();
+        if r.is_ok() {
+            if !held {
+                eprintln!("kiri-init: this kernel can't hold connections; every port of the host's address looks open, as before");
+            }
+            if !udp {
+                eprintln!("kiri-init: no tproxy in this kernel; UDP to the host's address goes unanswered, as before");
+            }
+        }
+    }
+    if r.is_err() {
+        set(was.0, was.1);
     }
     r
 }
@@ -2152,6 +2167,32 @@ mod tests {
             );
             assert_eq!((r.is_ok(), no_fib.load(Ordering::Relaxed)), (fib_is_missing, fib_is_missing));
         }
+    }
+
+    /// What isn't the cause must not be given up: every later table would be
+    /// without it for as long as the VM runs.
+    #[test]
+    fn the_host_rules_are_left_out_only_if_the_table_loads_without_them() {
+        use std::cell::Cell;
+        let tried = |loads: fn(bool, bool) -> bool, was: (bool, bool), errno: i32| {
+            let (now, times) = (Cell::new(was), Cell::new(0));
+            let r = without_missing_host_rules(
+                was,
+                |held, udp| now.set((held, udp)),
+                || {
+                    times.set(times.get() + 1);
+                    if loads(now.get().0, now.get().1) { Ok(()) } else { Err(io::Error::from_raw_os_error(errno)) }
+                },
+            );
+            (r.is_ok(), now.get(), times.get())
+        };
+        assert_eq!(tried(|_, _| true, (true, true), libc::ENOENT), (true, (true, true), 1));
+        assert_eq!(tried(|held, _| !held, (true, true), libc::ENOENT), (true, (false, true), 2), "no nft_queue");
+        assert_eq!(tried(|_, udp| !udp, (true, true), libc::ENOENT), (true, (true, false), 3), "no nft_tproxy");
+        assert_eq!(tried(|held, udp| !held && !udp, (true, true), libc::ENOENT), (true, (false, false), 4), "neither");
+        assert_eq!(tried(|_, _| false, (true, true), libc::ENOENT), (false, (true, true), 4), "something else is missing");
+        assert_eq!(tried(|_, _| false, (true, false), libc::ENOENT), (false, (true, false), 4), "as it was");
+        assert_eq!(tried(|_, _| false, (true, true), libc::EBUSY), (false, (true, true), 1), "another error");
     }
 
     #[test]

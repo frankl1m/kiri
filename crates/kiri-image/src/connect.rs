@@ -170,7 +170,7 @@ pub(crate) fn race<T: Send + 'static>(addrs: &[SocketAddr], delay: Duration, bud
 }
 
 fn connect_one(addr: SocketAddr, limit: Duration, no_delay: bool) -> io::Result<TcpStream> {
-    let stream = TcpStream::connect_timeout(&addr, limit)?;
+    let stream = kiri_common::dial::connect_timeout(&addr, limit)?;
     if no_delay {
         stream.set_nodelay(true)?;
     }

@@ -950,3 +950,9 @@ tests/ui/toast-no-overlap-updcard.js	#1500	Corner toasts overlapped the update/r
 tests/ui/linux-mono-font.js	#1500	Linux WebKitGTK resolved ui-monospace through Fontconfig to a proportional font, breaking terminal column alignment for ls and monospace text
 crates/kiri-common/src/held.rs::a_retry_read_after_the_accept_is_not_a_new_client	#1357	A first packet sent again while the host answered slowly could reset the connection it had just made
 crates/kiri-init/src/linux/net.rs::nft_fib_counts_as_missing_only_if_the_table_loads_without_it	#1357	A kernel without another nftables module was taken for one without nft_fib, and lost its rules for good
+crates/kiri-common/src/dial.rs::a_connection_that_reaches_itself_is_refused	#1357	A connection to a closed port could get that port as its own, connect to itself and look open
+crates/kiri-init/src/linux/net.rs::the_host_rules_are_left_out_only_if_the_table_loads_without_them	#1357	When something else kept the table from loading, connections to the host were no longer held, nor UDP taken, for as long as the VM ran
+crates/kiri-init/src/linux/relay.rs::a_target_that_reached_itself_is_no_connection	#1357	A published port of a container on the host network could connect to itself and look open with nobody on it
+crates/kiri-common/src/held.rs::a_client_is_the_same_from_whichever_port_its_retry_comes	#1357	Conntrack can give each copy of a client's first packet another source port: the copy was taken for a new client, and the host's service saw a connection nobody used
+crates/kiri/src/forge_mgr.rs::a_forge_just_written_is_found_though_its_file_is_busy	#1508	A Forge just downloaded was taken for broken when another process started meanwhile still had its file open for writing
+guest/kernel/patches/0022-inet-no-lookup-race-on-accept.patch	#1508	A new TCP connection was missing from the kernel's table for a moment as its handshake ended, and its first data, seen by another CPU, got a reset
