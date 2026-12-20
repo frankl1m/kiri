@@ -7,7 +7,7 @@
 #   scripts/mac-check.sh [folder of the sources, this repository if left out]
 set -euo pipefail
 src=$(cd "${1:-$(dirname "$0")/..}" && { pwd -W 2>/dev/null || pwd; })
-command -v docker >/dev/null || PATH="$PATH:${LOCALAPPDATA:-}/Programs/DockerDesktop/resources/bin"
+command -v docker >/dev/null || PATH="$PATH:$(cygpath -u "${LOCALAPPDATA:-}" 2>/dev/null)/Programs/DockerDesktop/resources/bin"
 MSYS_NO_PATHCONV=1 docker run --rm -i --cpus 4 --memory 7g --tmpfs /t:exec,size=4g \
   -v "$src:/src:ro" -v kiri-mac-check:/usr/local/cargo/registry -w /src rust:1-bookworm bash -s <<'IN'
 set -euo pipefail
@@ -18,14 +18,14 @@ chmod +x /fake/cc /fake/ar
 export SDKROOT=/fake CARGO_TARGET_DIR=/t CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
 rc=0
 for t in aarch64-apple-darwin x86_64-apple-darwin; do
-  rustup -q target add "$t" 2>/dev/null
+  rustup -q target add "$t" 2>/t/log || { cat /t/log; exit 1; }
   u=${t//-/_}
   export "CC_$u=/fake/cc" "CXX_$u=/fake/cc" "AR_$u=/fake/ar"
   # kiri-init is the Linux agent and kiri-win is Windows'.
   if cargo check --locked --workspace --exclude kiri-init --exclude kiri-win --tests --target "$t" --message-format short > /t/log 2>&1; then
     echo "$t: ok, $(grep -c ': warning' /t/log || true) warnings"
   else
-    rc=1; echo "$t: FAILED"; grep -E 'error' /t/log | head -40
+    rc=1; echo "$t: FAILED"; grep -m 40 error /t/log || tail -n 40 /t/log
   fi
 done
 exit $rc
