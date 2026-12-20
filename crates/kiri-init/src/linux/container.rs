@@ -3459,17 +3459,11 @@ fn parse_mount_lines_opts<'a>(
             // there already (a file such as /etc/hostname, too) is used as it is.
             // Never create a directory at /etc/localtime or /etc/timezone (#938).
             let norm = kiri_common::path::lexical_clean(Path::new(src));
-            if norm == Path::new("/etc/localtime") {
+            if let Some(repair) = kiri_common::localtime::repair_of(&norm) {
                 if fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_dir())
                     || (flags.contains(&"create") && fs::metadata(src).is_err())
                 {
-                    kiri_common::localtime::ensure_localtime()?;
-                }
-            } else if norm == Path::new("/etc/timezone") {
-                if fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_dir())
-                    || (flags.contains(&"create") && fs::metadata(src).is_err())
-                {
-                    kiri_common::localtime::ensure_timezone()?;
+                    repair(Path::new("/"), std::env::var("TZ").ok().as_deref())?;
                 }
             } else if flags.contains(&"create") && fs::symlink_metadata(src).is_err() {
                 fs::create_dir_all(src)?;

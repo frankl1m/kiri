@@ -3510,11 +3510,8 @@ fn prepare_bind_source_at(
     } else {
         root.join(norm.trim_start_matches('/'))
     };
-    if linux_tz_guard && matches!(norm.as_str(), "/etc/localtime" | "/etc/timezone") {
-        let heal = || match norm.as_str() {
-            "/etc/localtime" => kiri_common::localtime::ensure_localtime_at(root, tz_env).map_err(Error::Io),
-            _ => kiri_common::localtime::ensure_timezone_at(root, tz_env).map_err(Error::Io),
-        };
+    if linux_tz_guard && let Some(repair) = kiri_common::localtime::repair_of(std::path::Path::new(&norm)) {
+        let heal = || repair(root, tz_env).map_err(Error::Io);
         let is_dir = std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_dir());
         if is_dir {
             return heal();
