@@ -488,7 +488,8 @@ fn set(
     k3s_args: Option<Vec<String>>,
     say: &dyn Fn(&str),
 ) -> io::Result<()> {
-    let mut cfg = config();
+    let path = config_path()?;
+    let mut cfg = load_config_for_edit(&path)?;
     let before = cfg.clone();
     cfg.lan = lan;
     let list: Vec<String> = sans.iter().map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()).collect();
@@ -524,7 +525,6 @@ fn set(
     if port != before.api_port() && node.as_ref().and_then(bound_port) != Some(port) && !port_free(port, cfg.lan) {
         return Err(io::Error::other(format!("port {port} is in use on this PC; choose another")));
     }
-    let path = config_path()?;
     save_config_to(&path, &cfg)?;
     say(&format!(
         "API server on {}:{port}; extra certificate names: {}",
@@ -820,6 +820,46 @@ mod tests {
             assert!(super::is_pinned_config(Some(d)), "{d}");
         }
         assert!(!super::is_pinned_config(Some("sha256:bad")));
+    }
+
+    /// In a process of its own, for its settings folder; the engine is a mock
+    /// that has no node.
+    #[test]
+    fn settings_that_cannot_be_read_are_kept_not_replaced() {
+        let set = |lan| super::set(lan, Vec::new(), None, None, None, &|_| {});
+        if std::env::var_os("KIRI_TEST_K8S_SET").is_none() {
+            let dir = std::env::temp_dir().join(format!("kiri-k8s-set-{}", std::process::id()));
+            let path = dir.join("Kiri").join("k8s.json");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let bad = br#"{"lan":true,"port":6445,"tls_san":["#;
+            std::fs::write(&path, bad).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture", "k8s::tests::settings_that_cannot_be_read_are_kept_not_replaced"])
+                .env("KIRI_TEST_K8S_SET", "1")
+                .env("LOCALAPPDATA", &dir)
+                .output()
+                .unwrap();
+            let kept = std::fs::read(&path).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(String::from_utf8_lossy(&kept), String::from_utf8_lossy(bad));
+            return;
+        }
+        crate::client::set_pipe(r"\\.\pipe\kiri-test-no-engine");
+        let path = super::config_path().unwrap();
+        let no_node = b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}";
+        crate::client::mock_reply(no_node);
+        let e = set(false).expect_err("settings that can't be read were replaced").to_string();
+        assert!(e.contains(&path.display().to_string()), "{e}");
+
+        // With no file yet, the first change saves.
+        let bad = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        crate::client::mock_reply(no_node);
+        set(true).unwrap();
+        assert!(super::config().lan);
+        std::fs::write(&path, bad).unwrap();
     }
 
     #[test]

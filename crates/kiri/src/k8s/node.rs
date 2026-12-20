@@ -92,7 +92,7 @@ pub(crate) fn load_config_from(path: &std::path::Path) -> Config {
     std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-/// The settings `kiri k8s set` changes and saves back. Only a missing file is
+/// The settings a change starts from, to save back. Only a missing file is
 /// the defaults: one that can't be read or parsed is an error, not replaced.
 pub(crate) fn load_config_for_edit(path: &std::path::Path) -> io::Result<Config> {
     let bytes = match std::fs::read(path) {
