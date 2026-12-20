@@ -20,6 +20,7 @@
 //!   hold and release `O_PATH` fds on the root's directories, without which
 //!   no inotify watch on `drvfs` hears of anything (`Pins`).
 
+use kiri_common::mounts::automount_root;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
 use std::io::Write;
@@ -117,31 +118,6 @@ impl Pending {
         }
         self.pins.walk_some(root);
     }
-}
-
-/// `[automount] root` from `/etc/wsl.conf`, defaulting to `/mnt/`.
-fn automount_root(conf: &str) -> String {
-    let mut section = String::new();
-    let mut root = None;
-    for line in conf.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if let Some(s) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            section = s.trim().to_ascii_lowercase();
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else { continue };
-        if section == "automount" && key.trim().eq_ignore_ascii_case("root") {
-            let value = value.trim().trim_matches('"').trim();
-            if value.starts_with('/') {
-                root = Some(value.to_owned());
-            }
-        }
-    }
-    let mut root = root.unwrap_or_else(|| "/mnt/".to_owned());
-    if !root.ends_with('/') {
-        root.push('/');
-    }
-    root
 }
 
 fn wsl_automount_root() -> &'static str {

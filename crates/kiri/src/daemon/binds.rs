@@ -3,6 +3,7 @@
 //! drive the engine mount its socket into containers (Testcontainers' Ryuk,
 //! CI runners). Both are made into paths this daemon can mount.
 
+use kiri_common::mounts::automount_root;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -160,31 +161,6 @@ fn detect() -> Option<Wsl> {
         distro_of(String::from_utf8_lossy(&out.stdout).trim())
     });
     Some(Wsl { root, distro })
-}
-
-/// `[automount] root` from /etc/wsl.conf's text, as WSL reads it.
-pub fn automount_root(conf: &str) -> String {
-    let mut section = String::new();
-    let mut root = None;
-    for line in conf.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if let Some(s) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            section = s.trim().to_ascii_lowercase();
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else { continue };
-        if section == "automount" && key.trim().eq_ignore_ascii_case("root") {
-            let value = value.trim().trim_matches('"').trim();
-            if value.starts_with('/') {
-                root = Some(value.to_owned());
-            }
-        }
-    }
-    let mut root = root.unwrap_or_else(|| "/mnt/".to_owned());
-    if !root.ends_with('/') {
-        root.push('/');
-    }
-    root
 }
 
 /// The distro in `\\wsl.localhost\Ubuntu\…` (or `\\wsl$\…`).

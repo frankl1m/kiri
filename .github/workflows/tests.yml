@@ -257,7 +257,7 @@ jobs:
           & (Join-Path $binDir 'docker.exe') --version
           & (Join-Path $binDir 'docker.exe') compose version
       - name: Build and unit tests on Windows
-        run: cargo test --locked --target x86_64-pc-windows-msvc -p kiri-win -p kiri
+        run: cargo test --locked --target x86_64-pc-windows-msvc -p kiri-win -p kiri -p kiri-common
 
   mac-build:
     needs: scope

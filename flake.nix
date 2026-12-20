@@ -21,7 +21,7 @@
 
             cargoLock.lockFile = ./Cargo.lock;
             cargoBuildFlags = [ "-p" "kiri" "-p" "kiri-init" ];
-            cargoTestFlags = [ "-p" "kiri" "-p" "kiri-init" ];
+            cargoTestFlags = [ "-p" "kiri" "-p" "kiri-init" "-p" "kiri-common" ];
 
             # Some unit tests inspect /home or require real root namespaces absent in the Nix build sandbox.
             doCheck = false;

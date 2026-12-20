@@ -3902,26 +3902,6 @@ struct MountInfoEntry {
     options: String,
 }
 
-fn unescape_mount_bytes(raw: &str) -> Vec<u8> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\'
-            && i + 3 < bytes.len()
-            && bytes[i + 1..i + 4].iter().all(|b| (b'0'..=b'7').contains(b))
-        {
-            let val = ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
-            out.push(val);
-            i += 4;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    out
-}
-
 /// Parses `/proc/self/mountinfo` keeping only the topmost active mount for each
 /// mountpoint path, ordered parents-first.
 fn parse_mountinfo(mountinfo: &str) -> Vec<MountInfoEntry> {
@@ -3936,7 +3916,7 @@ fn parse_mountinfo(mountinfo: &str) -> Vec<MountInfoEntry> {
             continue;
         };
         let Some(fstype) = after.split_whitespace().next() else { continue };
-        let mount_point = PathBuf::from(std::ffi::OsString::from_vec(unescape_mount_bytes(mp)));
+        let mount_point = PathBuf::from(std::ffi::OsString::from_vec(kiri_common::mounts::unescape_mount_bytes(mp)));
         active.insert(
             mount_point.clone(),
             MountInfoEntry { mount_point, fstype: fstype.to_owned(), options: mopts.to_owned() },

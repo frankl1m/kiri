@@ -1,0 +1,12 @@
+[package]
+name = "kiri-common"
+description = "Code the engine, the guest agent and the Windows app share; std only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

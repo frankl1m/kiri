@@ -3,6 +3,7 @@
 //! starts the engine whenever WSL boots the distro). The script is built
 //! here and run by crates/kiri-win/src/update.rs; tested on any host.
 
+use kiri_common::mounts::{ReadOnlyKind, proc_mounts_readonly};
 use std::path::Path;
 use std::sync::{Mutex, TryLockError};
 
@@ -215,83 +216,10 @@ pub fn encode_enabled_distros(distros: &[String]) -> Vec<u8> {
     serde_json::to_vec_pretty(&serde_json::json!({ "distros": distros })).unwrap_or_default()
 }
 
-/// Why Kiri's WSL 2 storage filesystem (`/` or `/var/lib/kiri`) is read-only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WslReadOnly {
-    /// Linux ext4 aborted its journal (`errors=remount-ro`) and added `emergency_ro`.
-    EmergencyRo,
-    /// Mounted read-only (`ro`).
-    ReadOnly,
-}
-
-impl WslReadOnly {
-    fn merge(self, other: Self) -> Self {
-        if self == Self::EmergencyRo || other == Self::EmergencyRo {
-            Self::EmergencyRo
-        } else {
-            Self::ReadOnly
-        }
-    }
-}
-
-fn unescape_proc_mount_path(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\'
-            && i + 3 < bytes.len()
-            && bytes[i + 1..i + 4].iter().all(|b| (b'0'..=b'7').contains(b))
-        {
-            let val = ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
-            out.push(val);
-            i += 4;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn parse_mount_opts(opts: &str) -> Option<WslReadOnly> {
-    let mut ro = false;
-    for opt in opts.split(',') {
-        match opt.trim() {
-            "emergency_ro" => return Some(WslReadOnly::EmergencyRo),
-            "ro" => ro = true,
-            _ => {}
-        }
-    }
-    ro.then_some(WslReadOnly::ReadOnly)
-}
-
-fn mount_for_target(proc_mounts: &str, target: &str) -> Option<WslReadOnly> {
-    let mut best: Option<(usize, Option<WslReadOnly>)> = None;
-    for line in proc_mounts.lines() {
-        let mut f = line.split_whitespace();
-        let (Some(_spec), Some(mp_raw), Some(_fstype), Some(opts)) = (f.next(), f.next(), f.next(), f.next()) else {
-            continue;
-        };
-        let mp = unescape_proc_mount_path(mp_raw);
-        let mp_norm = {
-            let t = mp.trim_end_matches('/');
-            if t.is_empty() { "/" } else { t }
-        };
-        let covers = mp_norm == "/"
-            || target == mp_norm
-            || (target.starts_with(mp_norm) && target.as_bytes().get(mp_norm.len()) == Some(&b'/'));
-        if covers && best.is_none_or(|(len, _)| mp_norm.len() >= len) {
-            best = Some((mp_norm.len(), parse_mount_opts(opts)));
-        }
-    }
-    best.and_then(|(_, kind)| kind)
-}
-
 /// Checks `/proc/mounts` text from Kiri's WSL distro for `/` or `/var/lib/kiri`
 /// mounted read-only (`ro` or ext4 `emergency_ro`, #768).
-pub fn parse_wsl_readonly_mounts(proc_mounts: &str) -> Option<WslReadOnly> {
-    match (mount_for_target(proc_mounts, "/"), mount_for_target(proc_mounts, "/var/lib/kiri")) {
+pub fn parse_wsl_readonly_mounts(proc_mounts: &str) -> Option<ReadOnlyKind> {
+    match (proc_mounts_readonly(proc_mounts, Path::new("/")), proc_mounts_readonly(proc_mounts, Path::new("/var/lib/kiri"))) {
         (Some(a), Some(b)) => Some(a.merge(b)),
         (Some(a), None) | (None, Some(a)) => Some(a),
         (None, None) => None,
@@ -299,10 +227,10 @@ pub fn parse_wsl_readonly_mounts(proc_mounts: &str) -> Option<WslReadOnly> {
 }
 
 /// Formats an actionable recovery message naming `vhdx_path` when known.
-pub fn wsl_readonly_message(kind: WslReadOnly, vhdx_path: Option<&Path>) -> String {
+pub fn wsl_readonly_message(kind: ReadOnlyKind, vhdx_path: Option<&Path>) -> String {
     let state = match kind {
-        WslReadOnly::EmergencyRo => "was remounted read-only by Linux (emergency_ro)",
-        WslReadOnly::ReadOnly => "is mounted read-only (emergency_ro)",
+        ReadOnlyKind::EmergencyRo => "was remounted read-only by Linux (emergency_ro)",
+        ReadOnlyKind::ReadOnly => "is mounted read-only (emergency_ro)",
     };
     let vhdx = vhdx_path
         .map(|p| p.display().to_string())
@@ -1124,15 +1052,15 @@ mod ro_tests {
         assert_eq!(parse_wsl_readonly_mounts(healthy), None);
 
         let emergency = "/dev/sdd / ext4 rw,relatime,discard,errors=remount-ro,data=ordered,emergency_ro 0 0\n";
-        assert_eq!(parse_wsl_readonly_mounts(emergency), Some(WslReadOnly::EmergencyRo));
+        assert_eq!(parse_wsl_readonly_mounts(emergency), Some(ReadOnlyKind::EmergencyRo));
 
         let separate_ro = "/dev/sda1 / ext4 rw,relatime 0 0\n/dev/sdb1 /var/lib/kiri ext4 ro,relatime 0 0\n";
-        assert_eq!(parse_wsl_readonly_mounts(separate_ro), Some(WslReadOnly::ReadOnly));
+        assert_eq!(parse_wsl_readonly_mounts(separate_ro), Some(ReadOnlyKind::ReadOnly));
 
         let overmounted_rw = "/dev/sda1 / ext4 rw,relatime 0 0\n/dev/sdb1 /var/lib/kiri ext4 ro,relatime 0 0\n/dev/sdb1 /var/lib/kiri ext4 rw,relatime 0 0\n";
         assert_eq!(parse_wsl_readonly_mounts(overmounted_rw), None);
 
-        let msg = wsl_readonly_message(WslReadOnly::EmergencyRo, Some(Path::new(r"D:\KiriData\ext4.vhdx")));
+        let msg = wsl_readonly_message(ReadOnlyKind::EmergencyRo, Some(Path::new(r"D:\KiriData\ext4.vhdx")));
         assert!(msg.contains(r#"wsl --mount "D:\KiriData\ext4.vhdx" --vhd --bare"#), "{msg}");
         assert!(msg.contains("wsl --shutdown") && msg.contains("e2fsck -f -y -D") && msg.contains("Settings -> Storage"), "{msg}");
     }

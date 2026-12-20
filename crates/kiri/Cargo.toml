@@ -17,6 +17,7 @@ path = "src/bin/kiri_docker_socket.rs"
 
 [dependencies]
 kiri-image = { path = "../kiri-image" }
+kiri-common = { path = "../kiri-common" }
 kiri-proto = { path = "../kiri-proto" }
 kiri-share-proto = { path = "../kiri-share-proto" }
 serde = { version = "1", features = ["derive"] }
