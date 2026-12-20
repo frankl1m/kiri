@@ -1,0 +1,65 @@
+name: Mac check
+on:
+  push:
+    branches: [prueba/mac-pruebas]
+permissions:
+  contents: read
+jobs:
+  rust:
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [prueba/mac-pruebas, fix/verified-publisher-key]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      # The window's Compose tests call the docker CLI and Compose, which a
+      # macOS runner doesn't have. The same versions Kiri.app bundles, each checked
+      # against its SHA-256 in crates/kiri/src/cli_pins.rs.
+      - name: The docker CLI and Compose Kiri ships
+        run: |
+          pin() { sed -n "s/^pub const $1: (&str, &str) = (\"\([^\"]*\)\", \"\([0-9a-f]\{64\}\)\");$/\1 \2/p" crates/kiri/src/cli_pins.rs; }
+          read -r dv dsum <<< "$(pin DOCKER_CLI)"
+          read -r cv csum <<< "$(pin COMPOSE)"
+          [ -n "$dsum" ] && [ -n "$csum" ] || { echo "could not read the pins from cli_pins.rs"; exit 1; }
+          cd "$RUNNER_TEMP"
+          curl -fsSL --proto '=https' -o docker.tgz "https://download.docker.com/mac/static/stable/aarch64/docker-$dv.tgz"
+          curl -fsSL --proto '=https' -o compose "https://github.com/docker/compose/releases/download/$cv/docker-compose-darwin-aarch64"
+          echo "$dsum  docker.tgz" | shasum -a 256 -c
+          echo "$csum  compose" | shasum -a 256 -c
+          mkdir -p bin "$HOME/.docker/cli-plugins"
+          tar -xzf docker.tgz -C bin --strip-components 1 docker/docker
+          install -m 755 compose "$HOME/.docker/cli-plugins/docker-compose"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          bin/docker --version && bin/docker compose version
+      - name: Build and unit tests on a Mac
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.3"
+        run: cargo test --workspace --exclude kiri-init --locked --no-fail-fast
+      - name: The log follower test, 100 times
+        if: always() && matrix.ref == 'prueba/mac-pruebas'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.3"
+        run: |
+          t=daemon::api::ps_port_filter_tests::logs_follow_over_cap_returns_409_conflict
+          bin=$(cargo test --locked -p kiri --bin kiri --no-run --message-format=json 2>/dev/null | python3 -c 'import json,sys; print([m["executable"] for m in map(json.loads, sys.stdin) if m.get("executable") and m["target"]["name"] == "kiri"][-1])')
+          cd crates/kiri; ok=0; bad=0
+          for i in $(seq 1 100); do if "$bin" --exact "$t" > /tmp/one.log 2>&1 && grep -q '1 passed' /tmp/one.log; then ok=$((ok+1)); else bad=$((bad+1)); cat /tmp/one.log; fi; done
+          echo "log follower test: ok=$ok failed=$bad"; [ "$bad" = 0 ]
+  ui:
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [prueba/mac-pruebas, fix/verified-publisher-key]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - run: python3 scripts/ui-test.py
