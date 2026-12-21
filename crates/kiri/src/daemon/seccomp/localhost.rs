@@ -128,13 +128,13 @@ pub fn config_from(toml: Option<&str>) -> Result<Vec<Root>, String> {
                 if root.is_some() {
                     return Err(bad("seccomp_root is set twice".into()));
                 }
-                root = Some(string(value).ok_or_else(|| bad("seccomp_root must be a quoted path without escapes".into()))?);
+                root = Some(crate::node::string_value(value).ok_or_else(|| bad("seccomp_root must be a quoted path without escapes".into()))?);
             }
             At::Top | At::Other => {}
             At::Trusted => {
                 let e = extra.last_mut().expect("a table was opened");
                 match key {
-                    "path" if e.0.is_none() => e.0 = Some(string(value).ok_or_else(|| bad("path must be a quoted path without escapes".into()))?),
+                    "path" if e.0.is_none() => e.0 = Some(crate::node::string_value(value).ok_or_else(|| bad("path must be a quoted path without escapes".into()))?),
                     "owners" if e.1.is_none() => e.1 = Some(uids(value).ok_or_else(|| bad("owners must be a list of uids, such as [0, 65535]".into()))?),
                     "path" | "owners" => return Err(bad(format!("{key} is set twice"))),
                     k => return Err(bad(format!("unknown key {k:?} in [[{TRUSTED}]]"))),
@@ -165,16 +165,6 @@ fn dir(key: &str, p: &str) -> Result<String, String> {
         return Err(format!("{CONFIG}: {key} must not be /: profiles are read only from a directory kept for them"));
     }
     Ok(trimmed.to_owned())
-}
-
-/// A TOML basic ("...") or literal ('...') string with nothing after it
-/// but a comment.
-fn string(v: &str) -> Option<&str> {
-    let q = v.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-    let end = v[1..].find(q)? + 1;
-    let s = &v[1..end];
-    let rest = v[end + 1..].trim();
-    (!(q == '"' && s.contains('\\')) && (rest.is_empty() || rest.starts_with('#'))).then_some(s)
 }
 
 /// A one-line TOML list of uids, not empty, with nothing after it but a

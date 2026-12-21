@@ -58,7 +58,7 @@ pub fn plugins() -> Vec<Plugin> {
             requires: requires.iter().map(|r| format!("{r}.*")).collect(),
             // The CRI runs Linux containers of the engine's architecture.
             platforms: if *id == "cri" || t.ends_with("snapshotter.v1") || t.ends_with("runtime.v2") {
-                vec![Platform { os: "linux".into(), architecture: super::arch().into(), ..Default::default() }]
+                vec![Platform { os: "linux".into(), architecture: kiri_image::Platform::host_arch().into(), ..Default::default() }]
             } else {
                 Vec::new()
             },

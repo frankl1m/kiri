@@ -42,8 +42,9 @@
 # - linux-host: runs tests/linux-host.sh against the static Linux engine in a
 #   privileged container (covering daemon/agent crash recovery, parallel load
 #   and host-engine checks). Runs automatically on same-repo PRs that touch
-#   crates/kiri/src/daemon/**, crates/kiri-init/** or the suites, and on any
-#   PR with `run-tests`.
+#   crates/kiri/src/daemon/**, crates/kiri-init/**, the code both share
+#   (crates/kiri-common/**, crates/kiri-proto/**, crates/kiri-vmm/src/pipe.rs)
+#   or the suites, and on any PR with `run-tests`.
 # - kernel-build: when guest/kernel/** changes, verifies every kernel patch
 #   applies with `--fuzz=0` and builds both arm64 Image and x86_64 bzImage.
 #   Runtime tests of the guest kernel still run on Kiri's own Mac machines,
@@ -257,7 +258,7 @@ jobs:
           & (Join-Path $binDir 'docker.exe') --version
           & (Join-Path $binDir 'docker.exe') compose version
       - name: Build and unit tests on Windows
-        run: cargo test --locked --target x86_64-pc-windows-msvc -p kiri-win -p kiri
+        run: cargo test --locked --target x86_64-pc-windows-msvc -p kiri-win -p kiri -p kiri-common
 
   mac-build:
     needs: scope

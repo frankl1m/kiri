@@ -66,7 +66,7 @@ pub struct Stamps {
 }
 
 fn check(text: &str) -> String {
-    super::store::hex_of(&Sha256::digest(text.as_bytes())[..8])
+    crate::roots::hex(&Sha256::digest(text.as_bytes())[..8])
 }
 
 fn line(hex: &str, s: &Stamp) -> String {

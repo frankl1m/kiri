@@ -39,11 +39,10 @@ mod hostetc;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod hostroots;
 mod hostopts;
+mod hpack;
 pub(crate) mod keeperlink;
 pub(crate) mod keepers;
 mod spec;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) mod localtime;
 pub(crate) mod mirror;
 pub(crate) mod http;
 mod logfile;
@@ -295,7 +294,7 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     let _ = BOUND_SOCKET.set(socket.clone());
     #[cfg(target_os = "linux")]
     if rofs::is_wsl()
-        && let Err(e) = localtime::ensure_localtime()
+        && let Err(e) = kiri_common::localtime::ensure_localtime()
     {
         diag::warn!("could not repair /etc/localtime", error = e);
     }

@@ -36,4 +36,5 @@ pub use registry::{
     configured_proxy_for_url, has_proxy_source, no_proxy_matches_url, set_config_source, set_proxy_source, ureq_proxy,
     ureq_proxy_for_url,
 };
+pub use roots::hex;
 pub use store::{Image, Layer, RunConfig, Store};

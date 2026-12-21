@@ -132,12 +132,16 @@ impl Platform {
 
     /// Linux on this machine's CPU architecture, which is what the guest runs.
     pub fn host_linux() -> Platform {
-        let architecture = match std::env::consts::ARCH {
+        Platform { os: "linux".into(), architecture: Platform::host_arch().into() }
+    }
+
+    /// This machine's CPU architecture as Docker and OCI name it.
+    pub fn host_arch() -> &'static str {
+        match std::env::consts::ARCH {
             "aarch64" => "arm64",
             "x86_64" => "amd64",
             other => other,
-        };
-        Platform { os: "linux".into(), architecture: architecture.into() }
+        }
     }
 
     /// Parses `os/arch[/variant]`, preserving an optional architecture variant

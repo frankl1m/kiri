@@ -32,6 +32,10 @@ daemon: without the virtualization entitlement the VM will not start. The
 guest needs `cargo xtask kernel`, `cargo xtask disk` and `cargo xtask guest`
 once; see the README.
 
+Without a Mac, `scripts/mac-check.sh` type-checks the macOS code and its tests
+in a Linux container, for Apple silicon and Intel, in about three minutes. It
+runs nothing: what the code does still needs a Mac.
+
 `tests/e2e.sh` only removes containers, networks and volumes it created.
 From a source tree it refuses the Kiri in `~/.kiri` (usually the installed
 one): run it with a Dev app's context (`DOCKER_CONTEXT=kiri-dev`), or set

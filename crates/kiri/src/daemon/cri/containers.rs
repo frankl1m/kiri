@@ -902,26 +902,6 @@ fn resolve_existing_mount_path(host_path: &str) -> String {
     }
 }
 
-fn unescape_mountinfo_path(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\'
-            && i + 3 < bytes.len()
-            && bytes[i + 1..i + 4].iter().all(|b| matches!(b, b'0'..=b'7'))
-        {
-            let v = ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
-            out.push(v);
-            i += 4;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Checks `/proc/self/mountinfo` optional fields for the deepest mount
 /// containing `resolved_path`: `shared:` for Bidirectional (`require_shared`),
 /// or `shared:`/`master:` for HostToContainer.
@@ -939,7 +919,7 @@ fn ensure_mount_propagation_in_mountinfo(resolved_path: &str, mountinfo: &str, r
             continue;
         }
         let Some(sep) = fields.iter().position(|f| *f == "-") else { continue };
-        let mp = unescape_mountinfo_path(fields[4]);
+        let mp = kiri_common::mounts::unescape_mount_path(fields[4]);
         let mp_norm = if mp.len() > 1 { mp.trim_end_matches('/') } else { mp.as_str() };
         let matches = mp_norm == "/"
             || target == mp_norm

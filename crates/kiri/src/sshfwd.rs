@@ -808,8 +808,8 @@ fn answer_engine(mut r: impl io::BufRead, s: UnixStream, agents: &BTreeMap<Strin
             Ok(_) => {}
         }
         let sent = match agents.get(line.trim_end_matches('\n')).map(connect) {
-            Some(Ok(fd)) => send_fd(&s, b'1', Some(fd.as_raw_fd())),
-            _ => send_fd(&s, b'0', None),
+            Some(Ok(fd)) => send_fd(&s, b"1", Some(fd.as_raw_fd())),
+            _ => send_fd(&s, b"0", None),
         };
         if sent.is_err() {
             return;
@@ -819,10 +819,9 @@ fn answer_engine(mut r: impl io::BufRead, s: UnixStream, agents: &BTreeMap<Strin
 
 // ---------------------------------------------------------------- descriptors
 
-/// One byte, and `fd` with it when given (SCM_RIGHTS).
-pub fn send_fd(sock: &UnixStream, byte: u8, fd: Option<RawFd>) -> io::Result<()> {
-    let data = [byte];
-    let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut _, iov_len: 1 };
+/// `data`, not empty, and `fd` with it when given (SCM_RIGHTS).
+pub fn send_fd(sock: &UnixStream, data: &[u8], fd: Option<RawFd>) -> io::Result<()> {
+    let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut _, iov_len: data.len() };
     // SAFETY: CMSG_SPACE is a pure size computation.
     let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
     let mut control = vec![0u8; space];
@@ -1082,17 +1081,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn b64(b: &[u8]) -> String {
-        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut s = String::new();
-        for c in b.chunks(3) {
-            let n = c.iter().fold(0u32, |a, b| (a << 8) | *b as u32) << (8 * (3 - c.len()));
-            for i in 0..4 {
-                s.push(if i <= c.len() { A[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
-            }
-        }
-        s
-    }
+    use kiri_common::b64::encode as b64;
 
     /// The session the engine asks for connections over: each id it names
     /// gets a fresh connection to that id's agent, with the descriptor; an

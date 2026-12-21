@@ -73,12 +73,12 @@ TARGET = {
 # The crates each job builds, as the workflow's commands build them:
 #   unit           cargo test --workspace --exclude kiri-init; cargo test -p kiri-init
 #   mac-build      cargo test --workspace --exclude kiri-init
-#   windows-build  cargo test --target x86_64-pc-windows-msvc -p kiri-win -p kiri
+#   windows-build  cargo test --target x86_64-pc-windows-msvc -p kiri-win -p kiri -p kiri-common
 # with the path dependencies each needs on that system. Change this with them.
 JOBS = {
     "linux": {"workspace": True, "exclude": ()},
     "mac": {"workspace": True, "exclude": ("kiri-init",)},
-    "windows": {"workspace": False, "packages": ("kiri-win", "kiri")},
+    "windows": {"workspace": False, "packages": ("kiri-win", "kiri", "kiri-common")},
 }
 
 # Files that are not Rust: the first pattern that matches gives the jobs.
@@ -124,7 +124,10 @@ def linux_host_change(change):
     path = change.path
     if path == "tests/linux-host.sh" or path.startswith("tests/lib/"):
         return True
-    if path.startswith(("crates/kiri/src/daemon/", "crates/kiri-init/")):
+    # The engine, the agent, and the code that moved out of them to be shared.
+    if path == "crates/kiri-vmm/src/pipe.rs" or path.startswith(
+        ("crates/kiri/src/daemon/", "crates/kiri-init/", "crates/kiri-common/", "crates/kiri-proto/")
+    ):
         return "linux" in change.systems
     return False
 

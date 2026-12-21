@@ -63,28 +63,6 @@ pub fn reset_for_test() {
     LAST_WARNED_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
-fn read_limited(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    use std::io::Read as _;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
-    let file = options.open(path)?;
-    let m = file.metadata()?;
-    if !m.is_file() {
-        return Err(std::io::Error::other("not a regular file"));
-    }
-    if m.len() > MAX_BYTES {
-        return Err(std::io::Error::other(format!("larger than {} KiB", MAX_BYTES >> 10)));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(std::io::Error::other(format!("larger than {} KiB", MAX_BYTES >> 10)));
-    }
-    Ok(bytes)
-}
-
 fn without_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
 }
@@ -213,7 +191,7 @@ fn load_settings() -> (Value, Vec<String>) {
     let Some(p) = path() else {
         return (default_settings(), Vec::new());
     };
-    let (settings, problems) = match read_limited(&p) {
+    let (settings, problems) = match super::daemon_json::read_limited(&p, MAX_BYTES) {
         Ok(bytes) => parse_settings(&bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (default_settings(), Vec::new()),
         Err(e) => (default_settings(), vec![format!("{} could not be read: {e}", p.display())]),

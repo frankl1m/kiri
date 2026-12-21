@@ -19,6 +19,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::Mutex;
 
+use kiri_proto::{decode_icmp_frame, encode_icmp_frame};
+
 use super::sys;
 
 /// Netfilter queue number used by `icmp_egress_pre` / `icmp_egress_out`.
@@ -61,7 +63,6 @@ const NF_ACCEPT: u32 = 1;
 const COPY_RANGE: u32 = 2048;
 const MAX_OUT_BUF: usize = 256 * 1024;
 const MAX_IN_BUF: usize = 64 * 1024;
-const FRAME_HDR_LEN: usize = 10;
 /// Cap NFQUEUE reads per poll tick so ICMP bursts cannot starve TCP relays.
 const MAX_NFQ_PER_TICK: usize = 32;
 /// Backoff after a failed vsock dial or disconnect (1 second).
@@ -335,34 +336,6 @@ pub fn icmp_egress_dst_allowed(dst: [u8; 4], host_addr: [u8; 4]) -> bool {
         && !(dst[0] == 169 && dst[1] == 254)
         && dst[0] < 224
         && dst != host_addr
-}
-
-/// Encodes one framed ICMP relay message (`u16 BE len | ip_a | ip_b | ttl | flags | icmp`).
-pub fn encode_icmp_frame(ip_a: [u8; 4], ip_b: [u8; 4], ttl: u8, icmp: &[u8]) -> Option<Vec<u8>> {
-    let body_len = FRAME_HDR_LEN.checked_add(icmp.len())?;
-    if !(kiri_proto::EGRESS_ICMP_MIN_FRAME..=kiri_proto::EGRESS_ICMP_MAX_FRAME).contains(&body_len) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(2 + body_len);
-    out.extend_from_slice(&(body_len as u16).to_be_bytes());
-    out.extend_from_slice(&ip_a);
-    out.extend_from_slice(&ip_b);
-    out.push(ttl);
-    out.push(0);
-    out.extend_from_slice(icmp);
-    Some(out)
-}
-
-/// Decodes one ICMP relay frame body (after the 2-byte length prefix).
-pub fn decode_icmp_frame(body: &[u8]) -> Option<([u8; 4], [u8; 4], u8, &[u8])> {
-    if !(kiri_proto::EGRESS_ICMP_MIN_FRAME..=kiri_proto::EGRESS_ICMP_MAX_FRAME).contains(&body.len()) {
-        return None;
-    }
-    let ip_a = [body[0], body[1], body[2], body[3]];
-    let ip_b = [body[4], body[5], body[6], body[7]];
-    let ttl = body[8];
-    let icmp = &body[FRAME_HDR_LEN..];
-    Some((ip_a, ip_b, ttl, icmp))
 }
 
 fn ipv4_header_checksum(hdr: &[u8; 20]) -> u16 {

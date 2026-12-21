@@ -125,7 +125,7 @@ fn token() -> io::Result<String> {
     use ring::rand::SecureRandom as _;
     let mut b = [0u8; 16];
     ring::rand::SystemRandom::new().fill(&mut b).map_err(|_| io::Error::other("no random bytes for an ssh session"))?;
-    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+    Ok(kiri_image::hex(&b))
 }
 
 fn valid_id(id: &str) -> bool {
@@ -374,11 +374,11 @@ mod tests {
                 let id = l.trim_end().to_owned();
                 asked.push(id.clone());
                 if id == "refuse" {
-                    crate::sshfwd::send_fd(&client, b'0', None).unwrap();
+                    crate::sshfwd::send_fd(&client, b"0", None).unwrap();
                     continue;
                 }
                 let (mut mine, theirs) = UnixStream::pair().unwrap();
-                crate::sshfwd::send_fd(&client, b'1', Some(theirs.as_raw_fd())).unwrap();
+                crate::sshfwd::send_fd(&client, b"1", Some(theirs.as_raw_fd())).unwrap();
                 drop(theirs);
                 std::thread::spawn(move || {
                     let mut asked = [0u8; 1];
@@ -458,7 +458,7 @@ mod tests {
                     return;
                 }
                 let (mine, theirs) = UnixStream::pair().unwrap();
-                crate::sshfwd::send_fd(&client, b'1', Some(theirs.as_raw_fd())).unwrap();
+                crate::sshfwd::send_fd(&client, b"1", Some(theirs.as_raw_fd())).unwrap();
                 held.lock().unwrap().push(mine);
             }
         });

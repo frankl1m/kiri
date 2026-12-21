@@ -1600,14 +1600,18 @@ mod tests {
 
     #[test]
     fn a_failed_test_container_says_why() {
+        use super::{tr, trf};
+        // In the computer's language, as the window says it.
+        let pulling = |why: &str| trf("couldn't pull alpine: {why}", &[("why", &why)]);
+        let running = |why: &str| trf("the test container did not run: {why}", &[("why", &why)]);
         let pull = "Unable to find image 'alpine:latest' locally\ndocker: Error response from daemon: the proxy http://127.0.0.1:7892 refused the connection or closed it: is it running? (network error: io: Connection refused (os error 111)).\nSee 'docker run --help'.\n";
-        assert_eq!(super::test_failure(pull), "couldn't pull alpine: the proxy http://127.0.0.1:7892 refused the connection or closed it: is it running? (network error: io: Connection refused (os error 111))");
+        assert_eq!(super::test_failure(pull), pulling("the proxy http://127.0.0.1:7892 refused the connection or closed it: is it running? (network error: io: Connection refused (os error 111))"));
         let stream = "Unable to find image 'alpine:latest' locally\nlatest: Pulling from library/alpine\ndocker: network error: timeout: connect\n\nRun 'docker run --help' for more information\n";
-        assert_eq!(super::test_failure(stream), "couldn't pull alpine: network error: timeout: connect");
+        assert_eq!(super::test_failure(stream), pulling("network error: timeout: connect"));
         let run = "Unable to find image 'alpine:latest' locally\nlatest: Pulling from library/alpine\nStatus: Downloaded newer image for alpine:latest\ndocker: Error response from daemon: no space left on device.\n";
-        assert_eq!(super::test_failure(run), "the test container did not run: no space left on device");
-        assert_eq!(super::test_failure("something odd\n"), "the test container did not run: something odd");
-        assert_eq!(super::test_failure(""), "the test container did not run");
+        assert_eq!(super::test_failure(run), running("no space left on device"));
+        assert_eq!(super::test_failure("something odd\n"), running("something odd"));
+        assert_eq!(super::test_failure(""), tr("the test container did not run"));
     }
 
     #[test]

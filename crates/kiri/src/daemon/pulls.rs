@@ -72,7 +72,7 @@ pub fn auth_key(header: &str) -> String {
         h.update((field.len() as u64).to_be_bytes());
         h.update(field.as_bytes());
     }
-    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let hex: String = kiri_image::hex(&h.finalize());
     format!("auth:{hex}")
 }
 

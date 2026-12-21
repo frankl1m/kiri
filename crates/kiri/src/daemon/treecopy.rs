@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, Read};
+use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -324,7 +324,7 @@ pub fn verify_tree(src: &Path, dst: &Path, skip: &[&str], progress: &mut Progres
             let blob = s.parent().is_some_and(|p| p.ends_with("blobs/sha256"));
             let hex = name.to_str().filter(|n| n.len() == 64 && n.bytes().all(|b| b.is_ascii_hexdigit()));
             if let (true, Some(hex)) = (blob, hex) {
-                if sha256(&d)? != hex {
+                if crate::tools::sha256(&d)? != hex {
                     return Err(differs("doesn't match its digest"));
                 }
                 progress(m.len())?;
@@ -336,22 +336,6 @@ pub fn verify_tree(src: &Path, dst: &Path, skip: &[&str], progress: &mut Progres
         }
     }
     Ok(())
-}
-
-/// The SHA-256 of a file, in hex.
-pub fn sha256(path: &Path) -> io::Result<String> {
-    use sha2::Digest as _;
-    let mut f = File::open(path)?;
-    let mut h = sha2::Sha256::new();
-    let mut buf = vec![0u8; CHUNK];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// What the folder `dir` takes on its disk (blocks in use, a hard-linked
@@ -497,7 +481,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(sha256(&src).unwrap(), sha256(&dst).unwrap(), "the copy has the same bytes");
+        assert_eq!(crate::tools::sha256(&src).unwrap(), crate::tools::sha256(&dst).unwrap(), "the copy has the same bytes");
         let m = fs::metadata(&dst).unwrap();
         assert_eq!(m.len(), 128 << 20);
         assert!(m.blocks() * 512 < 2 << 20, "the copy takes {} bytes on disk, not under 2 MiB", m.blocks() * 512);
@@ -569,7 +553,7 @@ mod tests {
 
     fn sha256_of(b: &[u8]) -> String {
         use sha2::Digest as _;
-        sha2::Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+        kiri_image::hex(&sha2::Sha256::digest(b))
     }
 
     #[test]

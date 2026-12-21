@@ -104,7 +104,7 @@ pub fn keygen(out_path: &Path) -> Result<String, String> {
         .map_err(|_| "failed to generate Ed25519 keypair".to_owned())?;
     let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
         .map_err(|_| "failed to parse generated Ed25519 keypair".to_owned())?;
-    let pubkey = format!("ed25519:{}", hex_encode(kp.public_key().as_ref()));
+    let pubkey = format!("ed25519:{}", kiri_image::hex(kp.public_key().as_ref()));
 
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent)
@@ -115,7 +115,7 @@ pub fn keygen(out_path: &Path) -> Result<String, String> {
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
     }
-    write_secret_file(out_path, format!("{}\n", hex_encode(pkcs8.as_ref())).as_bytes())?;
+    write_secret_file(out_path, format!("{}\n", kiri_image::hex(pkcs8.as_ref())).as_bytes())?;
     Ok(pubkey)
 }
 
@@ -126,11 +126,11 @@ pub fn sign_dir(dir: &Path, key_path: &Path) -> Result<SignedResult, String> {
     let digest = folder_sha256(dir)?;
     let payload = signing_payload(&manifest.id, &manifest.version, &digest);
     let sig = kp.sign(payload.as_bytes());
-    let pubkey = format!("ed25519:{}", hex_encode(kp.public_key().as_ref()));
+    let pubkey = format!("ed25519:{}", kiri_image::hex(kp.public_key().as_ref()));
     let sig_file = SignatureFile {
         v: 1,
         pubkey: pubkey.clone(),
-        sig: hex_encode(sig.as_ref()),
+        sig: kiri_image::hex(sig.as_ref()),
     };
     let sig_path = dir.join(SIG_FILE);
     let json = serde_json::to_string_pretty(&sig_file)
@@ -200,11 +200,11 @@ pub fn sign_index(index_path: &Path, key_path: &Path) -> Result<(PathBuf, String
     msg.extend_from_slice(b"kiri-directory-v1\n");
     msg.extend_from_slice(&bytes);
     let sig = kp.sign(&msg);
-    let pubkey = format!("ed25519:{}", hex_encode(kp.public_key().as_ref()));
+    let pubkey = format!("ed25519:{}", kiri_image::hex(kp.public_key().as_ref()));
     let sig_file = SignatureFile {
         v: 1,
         pubkey: pubkey.clone(),
-        sig: hex_encode(sig.as_ref()),
+        sig: kiri_image::hex(sig.as_ref()),
     };
     let sig_path = PathBuf::from(format!("{}.sig", index_path.display()));
     let json = serde_json::to_string_pretty(&sig_file)
@@ -320,16 +320,6 @@ pub(crate) fn resolve_catalog_bundle_url(raw: &str) -> Result<String, String> {
     Err(format!("invalid bundle reference \"{raw}\""))
 }
 
-/// The chip this Kiri runs on, as the directory names it. A plugin that runs
-/// as a container is built for one chip, and the engine's chip is this one.
-fn host_chip() -> &'static str {
-    match std::env::consts::ARCH {
-        "aarch64" => "arm64",
-        "x86_64" => "amd64",
-        other => other,
-    }
-}
-
 /// Which bundle of a directory entry to download on `chip`, and the SHA-256 it
 /// must have (when listed). An entry with a `bundles` map names one bundle for
 /// each chip (`{"arm64": {"file": …, "sha256": …}, "amd64": {…}}`) and only the
@@ -361,7 +351,7 @@ pub fn download_catalog_bundle_bytes(plugin_id: &str) -> Result<Vec<u8>, String>
         .iter()
         .find(|p| p.get("id").and_then(serde_json::Value::as_str) == Some(plugin_id))
         .ok_or_else(|| format!("plugin \"{plugin_id}\" not found in official directory"))?;
-    let (raw_bundle, want_sha) = catalog_bundle_ref(entry, host_chip()).map_err(|e| format!("plugin \"{plugin_id}\" {e}"))?;
+    let (raw_bundle, want_sha) = catalog_bundle_ref(entry, kiri_image::Platform::host_arch()).map_err(|e| format!("plugin \"{plugin_id}\" {e}"))?;
     let url = resolve_catalog_bundle_url(&raw_bundle)?;
 
     let tls = kiri_image::tls_config(&kiri_image::roots::trusted());
@@ -389,7 +379,7 @@ pub fn download_catalog_bundle_bytes(plugin_id: &str) -> Result<Vec<u8>, String>
         use sha2::{Digest as _, Sha256};
         let mut h = Sha256::new();
         h.update(&bytes);
-        let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let got: String = kiri_image::hex(&h.finalize());
         if !got.eq_ignore_ascii_case(want) {
             return Err(format!("bundle digest mismatch for {plugin_id}: expected {want}, got {got}"));
         }
@@ -684,16 +674,6 @@ fn write_secret_file(path: &Path, data: &[u8]) -> Result<(), String> {
     {
         fs::write(path, data).map_err(|e| format!("can't write {}: {e}", path.display()))
     }
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
 }
 
 fn hex_decode(s: &str) -> Result<Vec<u8>, String> {

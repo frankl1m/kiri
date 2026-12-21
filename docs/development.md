@@ -129,6 +129,7 @@ kiri UI ────┘
 | `crates/kiri-vmm` | Virtualization.framework VM |
 | `crates/kiri-init` | guest PID 1, agent and container runtime |
 | `crates/kiri-proto` | host ↔ guest wire protocol (no_std, no allocation per message) |
+| `crates/kiri-common` | code the engine, the agent and the Windows app share (`std` only, no other crate) |
 | `crates/kiri-image` | image references, registry client, blob store, archives |
 | [kiri-forge](https://github.com/libracoder/kiri-forge) | Forge, Kiri's own build engine (Dockerfile parser, planner, build context, COPY/ADD, layers, build driver), a library in its own repository, taken at a pinned tag (`crates/kiri/Cargo.toml`); the engine implements its plug-in points (`crates/kiri/src/daemon/buildports.rs`) |
 | `guest/kernel` | kernel config and patches |

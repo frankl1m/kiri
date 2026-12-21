@@ -45,7 +45,7 @@ fn resource(r: Resource) -> Result<(String, String), Error> {
 fn random_id() -> String {
     let mut b = [0u8; 12];
     crate::daemon::engine::random_fill(&mut b);
-    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    let hex: String = kiri_image::hex(&b);
     format!("{}-{hex}", meta::now())
 }
 

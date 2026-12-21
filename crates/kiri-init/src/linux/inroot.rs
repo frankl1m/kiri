@@ -88,30 +88,12 @@ pub(super) fn lookup_walk(root: BorrowedFd<'_>, path: &Path) -> io::Result<Owned
     walk(root, path, Last::Exists, false).map(|f| f.fd)
 }
 
-const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
-const RESOLVE_IN_ROOT: u64 = 0x10;
-
-#[repr(C)]
-struct OpenHow {
-    flags: u64,
-    mode: u64,
-    resolve: u64,
-}
-
 /// [`lookup`] by openat2(RESOLVE_IN_ROOT). Magic links (`/proc/self/...`)
 /// are refused: inside a tree being mounted they can only lead out of it.
 pub(super) fn lookup_openat2(root: BorrowedFd<'_>, path: &Path) -> io::Result<OwnedFd> {
     let rel: std::path::PathBuf = components(path.as_os_str()).into_iter().collect();
     let c = if rel.as_os_str().is_empty() { CString::from(c".") } else { name_c(rel.as_os_str())? };
-    let how = OpenHow { flags: (libc::O_PATH | libc::O_CLOEXEC) as u64, mode: 0, resolve: RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS };
-    // SAFETY: openat2 with a valid dirfd, a NUL-terminated path and an
-    // open_how of the stated size; the result is owned right away.
-    let fd = unsafe { libc::syscall(libc::SYS_openat2, root.as_raw_fd(), c.as_ptr(), &how as *const OpenHow, std::mem::size_of::<OpenHow>()) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: a fresh descriptor nothing else owns.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+    super::sys::openat2(root, &c, libc::O_PATH | libc::O_CLOEXEC, 0, libc::RESOLVE_IN_ROOT | libc::RESOLVE_NO_MAGICLINKS)
 }
 
 fn walk(root: BorrowedFd<'_>, path: &Path, last: Last, make_missing: bool) -> io::Result<Found> {

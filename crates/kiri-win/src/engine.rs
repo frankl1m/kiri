@@ -5,6 +5,7 @@
 //! Terminal, the keychain, /etc/resolver) has a Windows equivalent here or
 //! is reported as not available yet.
 
+use kiri_common::host::public_host;
 use std::io;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -451,36 +452,6 @@ fn safe_plugin_url_host(url: &str) -> Option<String> {
     Some(host.to_ascii_lowercase())
 }
 
-/// A public DNS name: the rule the engine's own `public_host` uses for the
-/// addresses a plugin may have the window open.
-fn public_plugin_host(s: &str) -> bool {
-    let labels: Vec<&str> = s.split('.').collect();
-    if s.len() > 253 || labels.len() < 2 {
-        return false;
-    }
-    let valid_label = |l: &&str| {
-        (1..=63).contains(&l.len())
-            && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            && !l.starts_with('-')
-            && !l.ends_with('-')
-            && !matches!(*l, "localhost" | "localhost4" | "localhost6")
-    };
-    if !labels.iter().all(valid_label) {
-        return false;
-    }
-    let Some(&tld) = labels.last() else {
-        return false;
-    };
-    let valid_tld = (tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_lowercase()))
-        || tld
-            .strip_prefix("xn--")
-            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
-    valid_tld
-        && !matches!(tld, "localdomain" | "localhost" | "local" | "internal" | "lan" | "home" | "corp")
-        && s != "home.arpa"
-        && !s.ends_with(".home.arpa")
-}
-
 /// Plugin `id` may have the window open `url` (whose host is `host`): the page one of
 /// its settings says its value comes from, one of its declared sites, its homepage,
 /// or the address of one of its own live shares.
@@ -490,7 +461,7 @@ fn plugin_may_open(p: &Value, id: &str, url: &str, host: &str) -> bool {
     }
     // A setting's link: that exact address, on a public host. A plugin that is
     // switched off still needs its key made.
-    if public_plugin_host(host)
+    if public_host(host)
         && p["settings"].as_array().is_some_and(|s| s.iter().any(|f| f["link"].as_str().is_some_and(|l| !l.is_empty() && l == url)))
     {
         return true;
@@ -498,7 +469,7 @@ fn plugin_may_open(p: &Value, id: &str, url: &str, host: &str) -> bool {
     p["on"] == true
         && (p["sites"].as_array().is_some_and(|s| s.iter().any(|x| x == host))
             || p["homepage"].as_str().and_then(safe_plugin_url_host).is_some_and(|home| home == host)
-            || (public_plugin_host(host)
+            || (public_host(host)
                 && p["places"]["share"].as_array().is_some_and(|a| !a.is_empty())
                 && p["shares"].as_object().is_some_and(|m| {
                     m.values().any(|s| s["state"] == "live" && s["url"].as_str().and_then(safe_plugin_url_host).is_some_and(|h| h == host))
@@ -3177,7 +3148,7 @@ mod notes_url_tests {
 
 #[cfg(test)]
 mod plugin_open_tests {
-    use super::{plugin_may_open, public_plugin_host, safe_plugin_url_host};
+    use super::{plugin_may_open, public_host, safe_plugin_url_host};
     use serde_json::json;
 
     fn may(p: &serde_json::Value, id: &str, url: &str) -> bool {
@@ -3252,10 +3223,10 @@ mod plugin_open_tests {
     #[test]
     fn public_host_names_only() {
         for ok in ["example.com", "web-8080.example.co.uk", "site.xn--p1ai"] {
-            assert!(public_plugin_host(ok), "{ok}");
+            assert!(public_host(ok), "{ok}");
         }
         for bad in ["", "intranet", "localhost", "app.localhost", "box.local", "svc.internal", "router.lan", "x.home.arpa", "127.0.0.1", "*.example.com", "-a.example.com"] {
-            assert!(!public_plugin_host(bad), "{bad}");
+            assert!(!public_host(bad), "{bad}");
         }
     }
 

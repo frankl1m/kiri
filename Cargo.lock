@@ -1157,6 +1157,7 @@ dependencies = [
  "gtk",
  "javascriptcore-rs",
  "kiri-api-proto",
+ "kiri-common",
  "kiri-image",
  "kiri-proto",
  "kiri-share-proto",
@@ -1202,10 +1203,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiri-common"
+version = "0.0.0"
+
+[[package]]
 name = "kiri-image"
 version = "0.0.0"
 dependencies = [
  "flate2",
+ "kiri-common",
  "kiri-proto",
  "kiri-zstd",
  "libc",
@@ -1229,6 +1235,7 @@ name = "kiri-init"
 version = "0.0.0"
 dependencies = [
  "flate2",
+ "kiri-common",
  "kiri-proto",
  "kiri-zstd",
  "libc",
@@ -1266,6 +1273,7 @@ name = "kiri-win"
 version = "0.0.0"
 dependencies = [
  "embed-resource",
+ "kiri-common",
  "kiri-share-proto",
  "libc",
  "rcgen",

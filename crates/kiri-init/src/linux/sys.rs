@@ -1,9 +1,11 @@
 //! Thin wrappers over the syscalls the guest uses. Everything unsafe lives
 //! here or right next to the one call that needs it.
 
+pub use kiri_common::mounts::{ReadOnlyKind, is_wsl, unescape_mount_path};
+use kiri_common::mounts::{ZFS_SUPER_MAGIC, format_readonly_storage_error, is_on_zfs, mountinfo_readonly, proc_mounts_readonly};
 use std::ffi::{CStr, CString};
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -195,9 +197,6 @@ const CGROUP_SUPER_MAGIC: i64 = 0x27_e0eb;
 /// Linux's `CGROUP2_SUPER_MAGIC` (`<linux/magic.h>`).
 const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
 
-/// OpenZFS's `ZFS_SUPER_MAGIC` (`zpl_super.c`).
-pub const ZFS_SUPER_MAGIC: i64 = 0x2fc1_2fc1;
-
 fn fs_magic(path: &Path) -> Option<i64> {
     let c = cstr(path).ok()?;
     // SAFETY: `st` is plain zero-initialized data; `c` is a valid C string.
@@ -351,158 +350,34 @@ pub fn is_statfs_zfs(path: &Path) -> bool {
     unsafe { libc::statfs(c.as_ptr(), &mut st) == 0 && st.f_type as i64 == ZFS_SUPER_MAGIC }
 }
 
-/// Why a container storage filesystem is read-only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReadOnlyKind {
-    /// Linux ext4 aborted its journal (`errors=remount-ro`) and added `emergency_ro`.
-    EmergencyRo,
-    /// Mounted read-only (`ro` / `ST_RDONLY`), or overlayfs fell back to read-only.
-    ReadOnly,
-}
-
-impl ReadOnlyKind {
-    pub fn merge(self, other: Self) -> Self {
-        if self == Self::EmergencyRo || other == Self::EmergencyRo {
-            Self::EmergencyRo
-        } else {
-            Self::ReadOnly
-        }
-    }
-}
-
-/// Unescapes `/proc/mounts` and `/proc/self/mountinfo` octal escapes (`\040`, `\011`, `\012`, `\134`).
-pub fn unescape_mount_path(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\'
-            && i + 3 < bytes.len()
-            && bytes[i + 1..i + 4].iter().all(|b| (b'0'..=b'7').contains(b))
-        {
-            let val = ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
-            out.push(val);
-            i += 4;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn norm_mount_path(p: &str) -> &str {
-    let trimmed = p.trim_end_matches('/');
-    if trimmed.is_empty() { "/" } else { trimmed }
-}
-
-fn mount_covers(mp: &str, target: &str) -> bool {
-    let mp = norm_mount_path(mp);
-    let target = norm_mount_path(target);
-    mp == "/" || target == mp || (target.starts_with(mp) && target.as_bytes().get(mp.len()) == Some(&b'/'))
-}
-
-/// Parses comma-separated mount options (`rw,...,emergency_ro` or `ro,...`)
-/// into `ReadOnlyKind`, ignoring substrings such as `errors=remount-ro`.
-pub fn parse_opts_readonly(opts: &str) -> Option<ReadOnlyKind> {
-    let mut ro = false;
-    for opt in opts.split(',') {
-        match opt.trim() {
-            "emergency_ro" => return Some(ReadOnlyKind::EmergencyRo),
-            "ro" => ro = true,
-            _ => {}
-        }
-    }
-    ro.then_some(ReadOnlyKind::ReadOnly)
-}
-
-/// Inspects `/proc/mounts` text for the active mount covering `target`.
-/// Picks the longest ancestor mountpoint, with later lines winning ties (overmounts).
-pub fn proc_mounts_readonly(proc_mounts: &str, target: &Path) -> Option<ReadOnlyKind> {
-    let target_str = target.to_string_lossy();
-    let mut best: Option<(usize, Option<ReadOnlyKind>)> = None;
-    for line in proc_mounts.lines() {
-        let mut fields = line.split_whitespace();
-        let (Some(_spec), Some(mp_raw), Some(_fstype), Some(opts)) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        let mp = unescape_mount_path(mp_raw);
-        let mp_norm = norm_mount_path(&mp);
-        if mount_covers(mp_norm, &target_str) && best.is_none_or(|(len, _)| mp_norm.len() >= len) {
-            best = Some((mp_norm.len(), parse_opts_readonly(opts)));
-        }
-    }
-    best.and_then(|(_, kind)| kind)
-}
-
-/// Inspects `/proc/self/mountinfo` text for the active mount covering `target`.
-pub fn mountinfo_readonly(mountinfo: &str, target: &Path) -> Option<ReadOnlyKind> {
-    let target_str = target.to_string_lossy();
-    let mut best: Option<(usize, Option<ReadOnlyKind>)> = None;
-    for line in mountinfo.lines() {
-        let Some((before, after)) = line.split_once(" - ") else { continue };
-        let mut b = before.split_whitespace();
-        let (Some(_id), Some(_parent), Some(_dev), Some(_root), Some(mp_raw), Some(mopts)) =
-            (b.next(), b.next(), b.next(), b.next(), b.next(), b.next())
-        else {
-            continue;
-        };
-        let mut a = after.split_whitespace();
-        let (Some(_fstype), Some(_src), Some(sopts)) = (a.next(), a.next(), a.next()) else { continue };
-        let mp = unescape_mount_path(mp_raw);
-        let mp_norm = norm_mount_path(&mp);
-        if mount_covers(mp_norm, &target_str) && best.is_none_or(|(len, _)| mp_norm.len() >= len) {
-            let kind = match (parse_opts_readonly(mopts), parse_opts_readonly(sopts)) {
-                (Some(a), Some(b)) => Some(a.merge(b)),
-                (Some(a), None) | (None, Some(a)) => Some(a),
-                (None, None) => None,
-            };
-            best = Some((mp_norm.len(), kind));
-        }
-    }
-    best.and_then(|(_, kind)| kind)
-}
-
-/// Inspects `/proc/self/mountinfo` text for the filesystem type of the active
-/// mount covering `target` (longest ancestor mountpoint, with later lines
-/// winning ties for overmounts).
-pub fn mountinfo_fstype<'a>(mountinfo: &'a str, target: &Path) -> Option<&'a str> {
-    let target_str = target.to_string_lossy();
-    let mut best: Option<(usize, &'a str)> = None;
-    for line in mountinfo.lines() {
-        let Some((before, after)) = line.split_once(" - ") else { continue };
-        let Some(mp_raw) = before.split_whitespace().nth(4) else { continue };
-        let Some(fstype) = after.split_whitespace().next() else { continue };
-        let mp = unescape_mount_path(mp_raw);
-        let mp_norm = norm_mount_path(&mp);
-        if mount_covers(mp_norm, &target_str) && best.is_none_or(|(len, _)| mp_norm.len() >= len) {
-            best = Some((mp_norm.len(), fstype));
-        }
-    }
-    best.map(|(_, fstype)| fstype)
-}
-
-/// Whether `/proc/self/mountinfo` reports fstype `"zfs"` for the active mount covering `target`.
-pub fn is_zfs_mountinfo(mountinfo: &str, target: &Path) -> bool {
-    mountinfo_fstype(mountinfo, target) == Some("zfs")
-}
-
 /// Whether `path` (or its nearest existing ancestor) sits on a ZFS filesystem,
 /// checked via `statfs(ZFS_SUPER_MAGIC)` with `/proc/self/mountinfo` fallback.
 pub fn is_zfs(path: &Path) -> bool {
-    let Some(existing) = path.ancestors().find(|p| !p.as_os_str().is_empty() && p.exists()) else {
-        return false;
-    };
-    if is_statfs_zfs(existing) {
+    is_on_zfs(path, is_statfs_zfs)
+}
+
+/// Whether this process runs in a user namespace other than the first, read
+/// as Docker reads it (moby/sys/userns): the first user namespace's
+/// /proc/self/uid_map is `0 0 4294967295`. No such file means a kernel
+/// without user namespaces.
+pub fn in_user_namespace() -> bool {
+    match std::fs::read_to_string("/proc/self/uid_map") {
+        Ok(map) => uid_map_in_user_namespace(map.lines().next().unwrap_or("")),
+        Err(_) => false,
+    }
+}
+
+pub fn uid_map_in_user_namespace(first_line: &str) -> bool {
+    // Empty: a namespace just made, its map not written yet.
+    if first_line.is_empty() {
         return true;
     }
-    let Ok(mi) = std::fs::read_to_string("/proc/self/mountinfo") else {
-        return false;
-    };
-    let canon = existing.canonicalize().ok();
-    is_zfs_mountinfo(&mi, canon.as_deref().unwrap_or(existing))
+    let mut fields = first_line.split_whitespace().map(|f| f.parse::<u64>());
+    match (fields.next(), fields.next(), fields.next()) {
+        (Some(Ok(inside)), Some(Ok(outside)), Some(Ok(count))) => (inside, outside, count) != (0, 0, 4294967295),
+        // Not a map: taken as the first namespace, as Docker takes it.
+        _ => false,
+    }
 }
 
 /// Whether `statvfs(2)` reports `ST_RDONLY` on `path`.
@@ -549,62 +424,6 @@ pub fn detect_readonly_fs(path: &Path) -> Option<ReadOnlyKind> {
     }
 }
 
-/// Pure helper testing whether `osrelease` or WSL interop markers indicate WSL.
-pub fn is_wsl_env(osrelease: &str, interop_exists: bool) -> bool {
-    if interop_exists {
-        return true;
-    }
-    let lower = osrelease.to_ascii_lowercase();
-    lower.contains("microsoft") || lower.contains("wsl")
-}
-
-/// True when running inside WSL 2 (Microsoft or custom WSL kernel / WSLInterop).
-pub fn is_wsl() -> bool {
-    static WSL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *WSL.get_or_init(|| {
-        let interop = Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists()
-            || Path::new("/proc/sys/fs/binfmt_misc/WSLInterop-late").exists()
-            || Path::new("/run/WSL").is_dir();
-        let osrelease = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
-        is_wsl_env(&osrelease, interop)
-    })
-}
-
-/// Formats an actionable error message for a read-only container storage filesystem.
-pub fn format_readonly_storage_error(kind: ReadOnlyKind, wsl: bool, host_process: bool) -> String {
-    if wsl {
-        let state = match kind {
-            ReadOnlyKind::EmergencyRo => "was remounted read-only by Linux (emergency_ro)",
-            ReadOnlyKind::ReadOnly => "is mounted read-only (emergency_ro)",
-        };
-        format!(
-            "Kiri's WSL2 disk (ext4.vhdx) {state} after an unclean shutdown or filesystem error. \
-             To recover: 1) run `wsl --shutdown` in PowerShell; \
-             2) attach the disk bare with `wsl --mount <path>\\ext4.vhdx --vhd --bare` (default `%LOCALAPPDATA%\\Kiri\\wsl\\kiri\\ext4.vhdx`); \
-             3) from another Linux distro in WSL, find the device with `lsblk` and run `sudo e2fsck -f -y -D /dev/<disk>`, then `wsl --unmount`; \
-             or move/recreate storage in Settings -> Storage."
-        )
-    } else if host_process {
-        match kind {
-            ReadOnlyKind::EmergencyRo => {
-                "Kiri's container storage filesystem (/var/lib/kiri) was remounted read-only by Linux (emergency_ro) after a filesystem error: check `dmesg` and run `fsck` to repair the filesystem, then restart Kiri.".to_owned()
-            }
-            ReadOnlyKind::ReadOnly => {
-                "Kiri's container storage filesystem (/var/lib/kiri) is mounted read-only: check `dmesg` and mount options, or run `fsck` to repair the filesystem, then restart Kiri.".to_owned()
-            }
-        }
-    } else {
-        match kind {
-            ReadOnlyKind::EmergencyRo => {
-                "Kiri's container storage filesystem (/var/lib/kiri) was remounted read-only by Linux (emergency_ro) after a filesystem error: check `dmesg`, restart Kiri, or run `fsck` on the VM data disk.".to_owned()
-            }
-            ReadOnlyKind::ReadOnly => {
-                "Kiri's container storage filesystem (/var/lib/kiri) is mounted read-only: check `dmesg`, restart Kiri, or run `fsck` on the VM data disk.".to_owned()
-            }
-        }
-    }
-}
-
 pub fn readonly_storage_error(kind: ReadOnlyKind) -> io::Error {
     let msg = format_readonly_storage_error(kind, is_wsl(), super::transport::is_host_process());
     io::Error::new(io::Error::from_raw_os_error(libc::EROFS).kind(), msg)
@@ -627,6 +446,134 @@ pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     check(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } as _, "pipe2")?;
     // SAFETY: pipe2 succeeded, so both descriptors are fresh and ours.
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// openat2(2): `path` opened from `dir`, resolved as the `RESOLVE_*` flags in
+/// `resolve` say. `flags` and `mode` go to the kernel as they are.
+pub fn openat2(dir: BorrowedFd<'_>, path: &CStr, flags: i32, mode: u64, resolve: u64) -> io::Result<OwnedFd> {
+    // SAFETY: `open_how` is plain data; all-zero is valid before filling it in.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = flags as u64;
+    how.mode = mode;
+    how.resolve = resolve;
+    // SAFETY: a valid descriptor, a NUL-terminated path and an open_how of the
+    // stated size.
+    let fd = unsafe { libc::syscall(libc::SYS_openat2, dir.as_raw_fd(), path.as_ptr(), &raw const how, std::mem::size_of::<libc::open_how>()) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a fresh descriptor nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+/// `statfs.f_type` of procfs.
+const PROC_SUPER_MAGIC: i64 = 0x9fa0;
+
+/// Refuses, with `message`, a descriptor that is not on procfs.
+fn check_procfs(fd: BorrowedFd<'_>, message: &str) -> io::Result<()> {
+    // SAFETY: fstatfs fills a zeroed struct for an open descriptor.
+    let st = unsafe {
+        let mut st: libc::statfs = std::mem::zeroed();
+        if libc::fstatfs(fd.as_raw_fd(), &mut st) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        st
+    };
+    #[allow(clippy::unnecessary_cast)]
+    if st.f_type as i64 != PROC_SUPER_MAGIC {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
+    }
+    Ok(())
+}
+
+/// Opens a file of /proc for writing, strictly inside procfs: no mount
+/// boundary is crossed and no symlink followed (blocks CVE-2025-52881
+/// bind-mount redirection over `/proc/thread-self/attr/*`).
+fn open_proc_attr(rel: &str) -> io::Result<OwnedFd> {
+    // SAFETY: open with a constant path; the result is owned right away.
+    let fd = unsafe { libc::open(c"/proc".as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a fresh descriptor.
+    let proc_dir = unsafe { OwnedFd::from_raw_fd(fd) };
+    check_procfs(proc_dir.as_fd(), "/proc is not procfs")?;
+    let rel = CString::new(rel).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_XDEV | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS;
+    openat2(proc_dir.as_fd(), &rel, libc::O_WRONLY | libc::O_CLOEXEC, 0, resolve)
+}
+
+/// Opens for writing the calling thread's attribute `file` (`exec` or
+/// `current`) of a security module, `lsm` being its name as people write it:
+/// `attr/<lsm>/<file>`, or `attr/<file>` on kernels without that directory.
+/// Neither a volume nor a bind-mounted procfs file can redirect the write.
+pub fn open_thread_attr(lsm: &str, file: &str) -> io::Result<std::fs::File> {
+    // SAFETY: getpid and gettid have no preconditions.
+    let (pid, tid) = unsafe { (libc::getpid(), libc::syscall(libc::SYS_gettid)) };
+    let fd = match open_proc_attr(&format!("{pid}/task/{tid}/attr/{}/{file}", lsm.to_ascii_lowercase())) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => open_proc_attr(&format!("{pid}/task/{tid}/attr/{file}"))?,
+        r => r?,
+    };
+    check_procfs(fd.as_fd(), &format!("the {lsm} attribute file is not on procfs"))?;
+    Ok(fd.into())
+}
+
+/// Waits, for at most 5 seconds, until no writer of the pipe is left:
+/// `poll` reports POLLHUP on the read end then, whatever the events
+/// asked for. Tests run as threads of one process, and a child another
+/// test forks holds a copy of every open descriptor until it execs or
+/// exits, so a write end dropped here is not yet closed for the reader.
+/// The real agent is single-threaded, so this cannot happen there.
+#[cfg(test)]
+pub fn wait_all_writers_gone(read_end: RawFd) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let mut pfd = libc::pollfd { fd: read_end, events: 0, revents: 0 };
+        // SAFETY: one valid pollfd.
+        let n = unsafe { libc::poll(&mut pfd, 1, left.as_millis().min(i32::MAX as u128) as i32) };
+        if n > 0 && pfd.revents & libc::POLLHUP != 0 {
+            return;
+        }
+        if n < 0 {
+            assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::Interrupted, "poll failed");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the write end is still held somewhere 5 s after it was dropped"
+        );
+    }
+}
+
+/// Writes all of `data`, giving up silently on an error: a status byte or
+/// message to a peer that may already have gone.
+pub fn write_all_fd(fd: RawFd, mut data: &[u8]) {
+    while !data.is_empty() {
+        // SAFETY: valid readable slice and open descriptor.
+        let n = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
+        if n > 0 {
+            data = &data[n as usize..];
+        } else if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Blocks `signals` and returns a signalfd that becomes readable when one arrives.
+pub fn signal_fd(signals: &[libc::c_int]) -> io::Result<OwnedFd> {
+    // SAFETY: sigset manipulation on a local set, then plain syscalls.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for &s in signals {
+            libc::sigaddset(&mut set, s);
+        }
+        check(libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) as _, "sigprocmask")?;
+        let fd = check(libc::signalfd(-1, &set, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK) as _, "signalfd")?;
+        Ok(OwnedFd::from_raw_fd(fd as RawFd))
+    }
 }
 
 pub fn write_file(p: &str, contents: &str) -> io::Result<()> {
@@ -1385,30 +1332,5 @@ mod tests {
             let n = libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER as libc::c_ulong, &prog);
             assert_eq!(n, 0, "seccomp: {}", io::Error::last_os_error());
         }
-    }
-
-    #[test]
-    fn parses_readonly_mounts_and_formats_wsl_and_linux_diagnostics() {
-        use std::path::Path;
-        let healthy = "/dev/sdd / ext4 rw,relatime,discard,errors=remount-ro,data=ordered 0 0\n";
-        assert_eq!(super::proc_mounts_readonly(healthy, Path::new("/var/lib/kiri")), None);
-
-        let emergency = "/dev/sdd / ext4 rw,relatime,discard,errors=remount-ro,data=ordered,emergency_ro 0 0\ntmpfs /run tmpfs rw,nosuid,nodev,mode=755 0 0\n";
-        assert_eq!(super::proc_mounts_readonly(emergency, Path::new("/var/lib/kiri/containers/abc")), Some(super::ReadOnlyKind::EmergencyRo));
-        assert_eq!(super::proc_mounts_readonly(emergency, Path::new("/run/kiri")), None);
-
-        let mountinfo = "25 1 8:48 / / rw,relatime - ext4 /dev/sdd rw,discard,errors=remount-ro,data=ordered,emergency_ro\n";
-        assert_eq!(super::mountinfo_readonly(mountinfo, Path::new("/var/lib/kiri")), Some(super::ReadOnlyKind::EmergencyRo));
-
-        assert!(super::is_wsl_env("6.6.87.2-microsoft-standard-WSL2\n", false));
-        assert!(super::is_wsl_env("6.18.58.1-1\n", true));
-        assert!(!super::is_wsl_env("6.18.58.1-1-generic\n", false));
-
-        let wsl = super::format_readonly_storage_error(super::ReadOnlyKind::EmergencyRo, true, true);
-        assert!(wsl.contains("ext4.vhdx") && wsl.contains("emergency_ro") && wsl.contains("e2fsck -f -y -D"), "{wsl}");
-        let host = super::format_readonly_storage_error(super::ReadOnlyKind::EmergencyRo, false, true);
-        assert!(host.contains("/var/lib/kiri") && host.contains("fsck"), "{host}");
-        let vm = super::format_readonly_storage_error(super::ReadOnlyKind::ReadOnly, false, false);
-        assert!(vm.contains("VM data disk"), "{vm}");
     }
 }

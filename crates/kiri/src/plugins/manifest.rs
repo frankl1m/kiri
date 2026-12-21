@@ -2,6 +2,7 @@
 //! limit, and turned into the permission lines and the `Plugin` object.
 //! Nothing here touches the engine: `kiri plugin check` runs it alone.
 
+pub use kiri_common::host::public_host;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -455,39 +456,6 @@ pub fn valid_site(s: &str) -> bool {
         && labels.iter().all(|l| (1..=63).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') && !l.starts_with('-') && !l.ends_with('-'))
         && labels.last().is_some_and(|tld| tld.bytes().any(|b| b.is_ascii_lowercase()))
         && !matches!(*labels.last().unwrap_or(&""), "localhost" | "local" | "internal")
-}
-
-/// A public DNS host name: at least two lowercase a-z/0-9/"-" labels with no
-/// leading or trailing "-", a last label of at least two a-z letters or an
-/// `xn--` IDN top level, no `localhost`, `localhost4` or `localhost6` label,
-/// and not `.localdomain`, `.localhost`, `.local`, `.internal`, `.lan`,
-/// `.home`, `.corp`, `home.arpa` or `.home.arpa`.
-pub fn public_host(s: &str) -> bool {
-    let labels: Vec<&str> = s.split('.').collect();
-    if s.len() > 253 || labels.len() < 2 {
-        return false;
-    }
-    let valid_label = |l: &&str| {
-        (1..=63).contains(&l.len())
-            && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            && !l.starts_with('-')
-            && !l.ends_with('-')
-            && !matches!(*l, "localhost" | "localhost4" | "localhost6")
-    };
-    if !labels.iter().all(valid_label) {
-        return false;
-    }
-    let Some(&tld) = labels.last() else {
-        return false;
-    };
-    let valid_tld = (tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_lowercase()))
-        || tld
-            .strip_prefix("xn--")
-            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
-    valid_tld
-        && !matches!(tld, "localdomain" | "localhost" | "local" | "internal" | "lan" | "home" | "corp")
-        && s != "home.arpa"
-        && !s.ends_with(".home.arpa")
 }
 
 /// Checks if `host` matches an allowlisted site entry (exact match or `*.domain.tld`).

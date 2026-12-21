@@ -28,11 +28,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use kiri_common::path::lexical_clean;
+use kiri_common::selinux::{MCS_CATEGORIES, is_forbidden_relabel, resolve_deepest, valid_ident, valid_level};
+
 /// `statfs.f_type` of `selinuxfs` (`<linux/magic.h>`).
 const SELINUX_MAGIC: i64 = 0xf97c_ff8c;
-
-/// Number of MCS categories (`c0`..`c1023`), matching `go-selinux`.
-const MCS_CATEGORIES: u16 = 1024;
 
 /// A four-field SELinux security context (`user:role:type:level`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,47 +151,7 @@ pub fn guest_shared_line(label: &str) -> String {
 /// non-empty, `<= 128` bytes, ASCII `[A-Za-z0-9._-]` only (never colons,
 /// commas, quotes, slashes, whitespace, or control characters).
 pub fn validate_ident(what: &str, val: &str) -> Result<(), String> {
-    if val.is_empty()
-        || val.len() > 128
-        || !val.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err(format!("invalid SELinux {what} {val:?}"));
-    }
-    Ok(())
-}
-
-fn valid_mcs_cat(tok: &str) -> bool {
-    let parse_one = |s: &str| -> Option<u16> {
-        let digits = s.strip_prefix('c')?;
-        if digits.is_empty() || digits.len() > 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let n: u16 = digits.parse().ok()?;
-        (n < MCS_CATEGORIES).then_some(n)
-    };
-    match tok.split_once('.') {
-        None => parse_one(tok).is_some(),
-        Some((a, b)) => match (parse_one(a), parse_one(b)) {
-            (Some(lo), Some(hi)) => lo <= hi,
-            _ => false,
-        },
-    }
-}
-
-fn valid_mls_half(half: &str) -> bool {
-    let (sens, cats) = match half.split_once(':') {
-        Some((s, c)) => (s, Some(c)),
-        None => (half, None),
-    };
-    let Some(s_digits) = sens.strip_prefix('s') else { return false };
-    if s_digits.is_empty() || s_digits.len() > 5 || !s_digits.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    match cats {
-        None => true,
-        Some(c) if c.is_empty() => false,
-        Some(c) => c.split(',').all(valid_mcs_cat),
-    }
+    if valid_ident(val) { Ok(()) } else { Err(format!("invalid SELinux {what} {val:?}")) }
 }
 
 /// Validates an MLS/MCS level (`s0`, `s0:c12,c34`, `s0-s0:c0.c1023`):
@@ -199,17 +159,7 @@ fn valid_mls_half(half: &str) -> bool {
 /// optionally `-high`) so malformed levels such as `s0,c4,c5` and mount-option
 /// injection characters are strictly rejected.
 pub fn validate_level(val: &str) -> Result<(), String> {
-    if val.is_empty() || val.len() > 128 {
-        return Err(format!("invalid SELinux level {val:?}"));
-    }
-    let ok = match val.split_once('-') {
-        None => valid_mls_half(val),
-        Some((lo, hi)) => !hi.contains('-') && valid_mls_half(lo) && valid_mls_half(hi),
-    };
-    if !ok {
-        return Err(format!("invalid SELinux level {val:?}"));
-    }
-    Ok(())
+    if valid_level(val) { Ok(()) } else { Err(format!("invalid SELinux level {val:?}")) }
 }
 
 /// Validates a full SELinux security context against the loaded kernel policy
@@ -567,110 +517,6 @@ pub fn labels_for(
 ) -> Result<(Option<String>, Option<String>), String> {
     let mut pool = global_pool().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     labels_for_in(security_opt, unconfined_by_mode, host(), &mut pool)
-}
-
-/// System paths that `:z` and `:Z` must never relabel when SELinux is active,
-/// matching `opencontainers/selinux` (`excludePaths` in `selinux_linux.go`)
-/// while allowing subdirectories such as `/home/alice/data`, `/tmp/work`, or
-/// `/var/tmp/build`.
-const FORBIDDEN_RELABEL_TARGETS: &[&str] = &[
-    "/",
-    "/bin",
-    "/boot",
-    "/dev",
-    "/etc",
-    "/etc/passwd",
-    "/etc/pki",
-    "/etc/shadow",
-    "/home",
-    "/lib",
-    "/lib32",
-    "/lib64",
-    "/libx32",
-    "/media",
-    "/opt",
-    "/proc",
-    "/root",
-    "/run",
-    "/sbin",
-    "/srv",
-    "/sys",
-    "/tmp",
-    "/usr",
-    "/usr/bin",
-    "/usr/lib",
-    "/usr/lib32",
-    "/usr/lib64",
-    "/usr/libx32",
-    "/usr/sbin",
-    "/var",
-    "/var/lib",
-    "/var/lib/kiri",
-    "/var/log",
-    "/var/run",
-];
-
-fn lexical_clean(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut parts: Vec<Component<'_>> = Vec::new();
-    let mut is_abs = false;
-    for c in path.components() {
-        match c {
-            Component::RootDir => {
-                is_abs = true;
-                parts.clear();
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(parts.last(), Some(Component::Normal(_))) {
-                    parts.pop();
-                } else if !is_abs {
-                    parts.push(c);
-                }
-            }
-            Component::Normal(_) | Component::Prefix(_) => parts.push(c),
-        }
-    }
-    let mut out = PathBuf::new();
-    if is_abs {
-        out.push("/");
-    }
-    for p in parts {
-        out.push(p.as_os_str());
-    }
-    out
-}
-
-fn resolve_deepest(path: &Path) -> PathBuf {
-    let cur = lexical_clean(path);
-    let mut prefix = cur.clone();
-    let mut tail = Vec::new();
-    while prefix != Path::new("/") {
-        if std::fs::symlink_metadata(&prefix).is_ok() {
-            break;
-        }
-        let Some(name) = prefix.file_name().map(std::ffi::OsStr::to_os_string) else {
-            break;
-        };
-        tail.push(name);
-        if !prefix.pop() {
-            break;
-        }
-    }
-    match std::fs::canonicalize(&prefix) {
-        Ok(mut real) => {
-            for comp in tail.into_iter().rev() {
-                real.push(comp);
-            }
-            real
-        }
-        Err(_) => cur,
-    }
-}
-
-fn is_forbidden_relabel(p: &Path) -> bool {
-    let Some(s) = p.to_str() else { return false };
-    FORBIDDEN_RELABEL_TARGETS.contains(&s)
 }
 
 /// Guards `:z` / `:Z` bind-mount sources so `/` and top-level system directories

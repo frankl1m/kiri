@@ -423,10 +423,6 @@ fn hold_locks<'l>(locks: &'l [Arc<Mutex<()>>], cancel: &Cancel) -> Option<Vec<Mu
     Some(held)
 }
 
-fn hexs(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
 /// Calls `f` with whether a step uses a cache folder (by name) now; no step
 /// takes one meanwhile. For prune.
 pub(super) fn cache_folders_in_use(f: &mut super::buildcache::Visitor<'_>) {
@@ -806,7 +802,7 @@ impl Ports {
     }
 
     fn cache_folder(&self, id: &str, sharing: Sharing, locks: &mut Vec<Arc<Mutex<()>>>) -> CacheUse {
-        let key = hexs(&Sha256::digest(id.as_bytes()));
+        let key = kiri_image::hex(&Sha256::digest(id.as_bytes()));
         if sharing == Sharing::Locked {
             let lock = CACHE_LOCKS.lock().unwrap_or_else(|e| e.into_inner()).entry(key.clone()).or_default().clone();
             if !locks.iter().any(|l| Arc::ptr_eq(l, &lock)) {
@@ -921,7 +917,7 @@ impl Ports {
                             }
                             hexes.push(l.0.trim_start_matches("sha256:").to_owned());
                         }
-                        seeded = format!(",seed={},seedpath={}", hexes.join(":"), hexs(path.as_bytes()));
+                        seeded = format!(",seed={},seedpath={}", hexes.join(":"), kiri_image::hex(path.as_bytes()));
                     }
                     let u = self.cache_folder(id, *sharing, &mut locks);
                     let prune = if *prune_first { ",prune" } else { "" };
@@ -938,7 +934,7 @@ impl Ports {
                     if data.len() > MAX_SECRET {
                         return Err(Error::Refused(format!("secret for {} is {} bytes; at most {MAX_SECRET} can be mounted", m.target, data.len())));
                     }
-                    mount_lines.push(format!("\t{}\tsecret={},uid={uid},gid={gid},mode={:o}", m.target, hexs(data), mode & 0o7777));
+                    mount_lines.push(format!("\t{}\tsecret={},uid={uid},gid={gid},mode={:o}", m.target, kiri_image::hex(data), mode & 0o7777));
                 }
             }
         }

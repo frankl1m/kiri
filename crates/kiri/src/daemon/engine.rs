@@ -1614,6 +1614,47 @@ pub struct Container {
 }
 
 impl Container {
+    /// A container that has not run: callers set only what differs.
+    fn new(link: LinkId, id: String, name: String, layers: Vec<String>, log: super::logfile::Log, spec: Spec) -> Self {
+        Container {
+            lifecycle: Arc::new(Mutex::new(0)),
+            names_sync: Arc::default(),
+            start_gate: Arc::default(),
+            link,
+            id,
+            name,
+            spec,
+            layers,
+            created: SystemTime::now(),
+            status: Status::Created,
+            started: None,
+            finished: None,
+            exit_code: 0,
+            oom_killed: false,
+            vm_stopped: false,
+            stopped_by_user: false,
+            restart_count: 0,
+            restart_pending: false,
+            exits: 0,
+            size: None,
+            ip: None,
+            pid: 0,
+            forwards: None,
+            live: false,
+            early_input: Vec::new(),
+            early_close: false,
+            start_owed: false,
+            paused: false,
+            extra_ips: Vec::new(),
+            first_if: None,
+            extra_ifs: Vec::new(),
+            ip6: None,
+            extra_ip6s: Vec::new(),
+            log: Arc::new(Mutex::new(log)),
+            attached: Vec::new(),
+        }
+    }
+
     /// Begins a start: a new gate (see `StartGate`), shut. Under the engine
     /// lock, with the container's lifecycle lock held, which serialises the
     /// starts of one container: the old gate is open by then, its start's
@@ -5013,14 +5054,9 @@ impl Engine {
             let mut st = self.lock();
             for s in saved {
                 let was_running = s.status == Status::Running;
+                let log = super::logfile::Log::new(super::logfile::dir(self.store.root(), &s.id), &s.spec.log_config);
+                // A field added to `Saved` must be set here too: `new` gives it a fresh container's value.
                 let mut c = Container {
-                    lifecycle: Arc::new(Mutex::new(0)),
-                    names_sync: Arc::default(),
-                    start_gate: Arc::default(),
-                    link: LinkId::AGENT,
-                    id: s.id.clone(),
-                    name: s.name,
-                    layers: s.layers,
                     created: from_ns(s.created_ns),
                     status: if was_running { Status::Exited } else { s.status },
                     started: s.started_ns.map(from_ns),
@@ -5030,25 +5066,7 @@ impl Engine {
                     vm_stopped: was_running || s.vm_stopped,
                     stopped_by_user: s.stopped_by_user,
                     restart_count: s.restart_count,
-                    restart_pending: false,
-                    exits: 0,
-                    size: None,
-                ip: None,
-                pid: 0,
-                forwards: None,
-                live: false,
-                early_input: Vec::new(),
-                early_close: false,
-                start_owed: false,
-                paused: false,
-                extra_ips: Vec::new(),
-                first_if: None,
-                extra_ifs: Vec::new(),
-                ip6: None,
-                extra_ip6s: Vec::new(),
-                    log: Arc::new(Mutex::new(super::logfile::Log::new(super::logfile::dir(self.store.root(), &s.id), &s.spec.log_config))),
-                    attached: Vec::new(),
-                    spec: s.spec,
+                    ..Container::new(LinkId::AGENT, s.id.clone(), s.name, s.layers, log, s.spec)
                 };
                 if let Some(mut health) = s.health {
                     // Its monitor stopped with the daemon; Docker reports that as unhealthy.
@@ -6792,46 +6810,9 @@ impl Engine {
         } else {
             super::selinux::reserve_container_labels(&spec.process_label, &spec.mount_label);
         }
-        st.containers.insert(
-            id.clone(),
-            Container {
-                lifecycle: Arc::new(Mutex::new(0)),
-                names_sync: Arc::default(),
-                start_gate: Arc::default(),
-                link: LinkId::AGENT,
-                id: id.clone(),
-                name,
-                layers: image.layers.iter().rev().map(|l| l.digest.clone()).collect(),
-                spec,
-                created: SystemTime::now(),
-                status: Status::Created,
-                started: None,
-                finished: None,
-                exit_code: 0,
-                oom_killed: false,
-                vm_stopped: false,
-                stopped_by_user: false,
-                restart_count: 0,
-                restart_pending: false,
-                exits: 0,
-                size: None,
-                ip: None,
-                pid: 0,
-                forwards: None,
-                live: false,
-                early_input: Vec::new(),
-                early_close: false,
-                start_owed: false,
-                paused: false,
-                extra_ips: Vec::new(),
-                first_if: None,
-                extra_ifs: Vec::new(),
-                ip6: None,
-                extra_ip6s: Vec::new(),
-                log: Arc::new(Mutex::new(super::logfile::Log::new(log_dir, &log_config))),
-                attached: Vec::new(),
-            },
-        );
+        let layers = image.layers.iter().rev().map(|l| l.digest.clone()).collect();
+        let log = super::logfile::Log::new(log_dir, &log_config);
+        st.containers.insert(id.clone(), Container::new(LinkId::AGENT, id.clone(), name, layers, log, spec));
         drop(st);
         if persist {
             self.save();
@@ -6906,47 +6887,8 @@ impl Engine {
             super::selinux::reserve_container_labels(&spec.process_label, &spec.mount_label);
         }
         let log_dir = super::logfile::dir(self.store.root(), id);
-        let log = Arc::new(Mutex::new(super::logfile::Log::new(log_dir, &super::logfile::LogConfig { kind: "none".into(), ..Default::default() })));
-        st.containers.insert(
-            id.to_owned(),
-            Container {
-                lifecycle: Arc::new(Mutex::new(0)),
-                names_sync: Arc::default(),
-                start_gate: Arc::default(),
-                link,
-                id: id.to_owned(),
-                name: format!("{OWNED_KEY}{id}"),
-                layers,
-                spec,
-                created: SystemTime::now(),
-                status: Status::Created,
-                started: None,
-                finished: None,
-                exit_code: 0,
-                oom_killed: false,
-                vm_stopped: false,
-                stopped_by_user: false,
-                restart_count: 0,
-                restart_pending: false,
-                exits: 0,
-                size: None,
-                ip: None,
-                pid: 0,
-                forwards: None,
-                live: false,
-                early_input: Vec::new(),
-                early_close: false,
-                start_owed: false,
-                paused: false,
-                extra_ips: Vec::new(),
-                first_if: None,
-                extra_ifs: Vec::new(),
-                ip6: None,
-                extra_ip6s: Vec::new(),
-                log,
-                attached: Vec::new(),
-            },
-        );
+        let log = super::logfile::Log::new(log_dir, &super::logfile::LogConfig { kind: "none".into(), ..Default::default() });
+        st.containers.insert(id.to_owned(), Container::new(link, id.to_owned(), format!("{OWNED_KEY}{id}"), layers, log, spec));
         self.owned.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned());
         Ok(())
     }
@@ -6969,49 +6911,18 @@ impl Engine {
         }
         let mut st = self.lock();
         let log_dir = super::logfile::dir(self.store.root(), id);
-        let log = Arc::new(Mutex::new(super::logfile::Log::new(
-            log_dir,
-            &super::logfile::LogConfig { kind: "none".into(), ..Default::default() },
-        )));
+        let log = super::logfile::Log::new(log_dir, &super::logfile::LogConfig { kind: "none".into(), ..Default::default() });
         let now = SystemTime::now();
         st.containers.insert(
             id.to_owned(),
             Container {
-                lifecycle: Arc::new(Mutex::new(0)),
-                names_sync: Arc::default(),
-                start_gate: Arc::default(),
-                link,
-                id: id.to_owned(),
-                name: format!("{OWNED_KEY}{id}"),
-                layers,
-                spec,
                 created: now,
                 status: if running { Status::Running } else { Status::Created },
                 started: running.then_some(now),
-                finished: None,
-                exit_code: 0,
-                oom_killed: false,
-                vm_stopped: false,
-                stopped_by_user: false,
-                restart_count: 0,
-                restart_pending: false,
-                exits: 0,
-                size: None,
-                ip: None,
                 pid,
-                forwards: None,
                 live: running,
-                early_input: Vec::new(),
-                early_close: false,
-                start_owed: false,
                 paused,
-                extra_ips: Vec::new(),
-                first_if: None,
-                extra_ifs: Vec::new(),
-                ip6: None,
-                extra_ip6s: Vec::new(),
-                log,
-                attached: Vec::new(),
+                ..Container::new(link, id.to_owned(), format!("{OWNED_KEY}{id}"), layers, log, spec)
             },
         );
         self.owned.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned());
@@ -10848,7 +10759,7 @@ fn resolve(st: &State, key: &str) -> Result<String, Error> {
 pub fn random_hex(bytes: usize) -> String {
     let mut b = vec![0u8; bytes];
     random_fill(&mut b);
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    kiri_image::hex(&b)
 }
 
 /// Fills `b` from the system's generator (getrandom, getentropy,
@@ -12749,13 +12660,9 @@ mod vm_recovery_tests {
     fn rm_kill_and_stop_cancel_a_start_that_never_finishes() {
         let dir = std::env::temp_dir().join(format!("kiri-cancel-start-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let engine = Engine::boot(Store::open(&dir).unwrap()).unwrap();
+        let engine = boot_without_vm(&dir);
         // No real VM: the start below stands in for the guest's answers.
-        engine.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
-        let image = Image { mirror: None,
-            name: "test:local".into(), digest: "sha256:test".into(), index_digest: None, config_digest: "sha256:test".into(),
-            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
-        };
+        let image = test_image();
         for op in ["rm -f", "kill", "kill TERM", "stop"] {
             let spec: Spec = serde_json::from_value(serde_json::json!({
                 "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
@@ -12843,13 +12750,9 @@ mod vm_recovery_tests {
     fn a_stop_or_kill_during_a_healthy_start_waits_for_it() {
         let dir = std::env::temp_dir().join(format!("kiri-signal-during-start-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let engine = Engine::boot(Store::open(&dir).unwrap()).unwrap();
+        let engine = boot_without_vm(&dir);
         // No real VM: the threads below stand in for the guest.
-        engine.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
-        let image = Image { mirror: None,
-            name: "test:local".into(), digest: "sha256:test".into(), index_digest: None, config_digest: "sha256:test".into(),
-            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
-        };
+        let image = test_image();
         let start_takes = Duration::from_millis(150);
         assert!(start_takes < REMOVE_GRACE && REMOVE_GRACE < START_GRACE);
         for op in ["kill", "kill TERM", "kill USR1", "stop", "rm -f"] {
@@ -12960,10 +12863,7 @@ mod vm_recovery_tests {
     fn a_policy_start_waits_while_kiri_stops() {
         let dir = std::env::temp_dir().join(format!("kiri-vm-parking-{}", std::process::id()));
         let engine = Engine::boot(Store::open(&dir).unwrap()).unwrap();
-        let image = Image { mirror: None,
-            name: "test:local".into(), digest: "sha256:test".into(), index_digest: None, config_digest: "sha256:test".into(),
-            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
-        };
+        let image = test_image();
         let spec: Spec = serde_json::from_value(serde_json::json!({
             "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
             "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
@@ -13004,10 +12904,7 @@ mod vm_recovery_tests {
         let engine = Engine::boot(store).unwrap();
         // Prevent any real VM boot: this test supplies the guest events.
         engine.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
-        let image = Image { mirror: None,
-            name: "test:local".into(), digest: "sha256:test".into(), index_digest: None, config_digest: "sha256:test".into(),
-            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
-        };
+        let image = test_image();
         let cases = [
             ("always-live", "always", Status::Running, false),
             ("unless-live", "unless-stopped", Status::Running, false),
@@ -13202,19 +13099,7 @@ mod vm_recovery_tests {
         engine.lock_networks().reserve("link-net", ip_a).unwrap();
         engine.lock_networks().reserve("link-net", ip_b).unwrap();
 
-        let image = Image {
-            mirror: None,
-            name: "test:local".into(),
-            digest: "sha256:test".into(),
-            index_digest: None,
-            config_digest: "sha256:test".into(),
-            layers: Vec::new(),
-            size: 0,
-            platform: "linux/arm64".into(),
-            created: String::new(),
-            pulled_at: 0,
-            config: Default::default(),
-        };
+        let image = test_image();
         let make_spec = || -> Spec {
             serde_json::from_value(serde_json::json!({
                 "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
@@ -13314,19 +13199,7 @@ mod vm_recovery_tests {
         let store = Store::open(&dir).unwrap();
         let engine = Engine::boot(store).unwrap();
         engine.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
-        let image = Image {
-            mirror: None,
-            name: "test:local".into(),
-            digest: "sha256:test".into(),
-            index_digest: None,
-            config_digest: "sha256:test".into(),
-            layers: Vec::new(),
-            size: 0,
-            platform: "linux/arm64".into(),
-            created: String::new(),
-            pulled_at: 0,
-            config: Default::default(),
-        };
+        let image = test_image();
         let make_spec = |auto_remove: bool| -> Spec {
             serde_json::from_value(serde_json::json!({
                 "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "300"],
@@ -13619,6 +13492,24 @@ mod start_exit_tests {
     }
 }
 
+/// An image with no layers, for containers that never start.
+#[cfg(test)]
+fn test_image() -> Image {
+    Image {
+        mirror: None,
+        name: "test:local".into(),
+        digest: "sha256:test".into(),
+        index_digest: None,
+        config_digest: "sha256:test".into(),
+        layers: Vec::new(),
+        size: 0,
+        platform: "linux/arm64".into(),
+        created: String::new(),
+        pulled_at: 0,
+        config: Default::default(),
+    }
+}
+
 /// An engine that never boots a VM, for tests outside this file.
 #[cfg(test)]
 pub fn boot_without_vm(root: &std::path::Path) -> Arc<Engine> {
@@ -13679,13 +13570,6 @@ mod records_tests {
     use super::*;
     use std::path::Path;
 
-    fn image() -> Image {
-        Image { mirror: None,
-            name: "test:local".into(), digest: "sha256:test".into(), index_digest: None, config_digest: "sha256:test".into(),
-            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
-        }
-    }
-
     fn boot(root: &Path) -> Arc<Engine> {
         let engine = Engine::boot(Store::open(root).unwrap()).unwrap();
         // Nothing here may boot a real VM.
@@ -13712,7 +13596,7 @@ mod records_tests {
                 "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
                 "restart": {"name": "no", "max_retries": 0}
             })).unwrap();
-            let id = engine.create(Some(n.into()), spec, &image()).unwrap();
+            let id = engine.create(Some(n.into()), spec, &test_image()).unwrap();
             engine.lock().containers.get_mut(&id).unwrap().status = Status::Exited;
         }
         engine.save();
@@ -14094,12 +13978,8 @@ mod save_speed_tests {
     fn back_to_back_saves_leave_syncing_to_the_syncer() {
         let root = std::env::temp_dir().join(format!("kiri-save-speed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let engine = Engine::boot(Store::open(&root).unwrap()).unwrap();
-        engine.stopped.store(true, Ordering::SeqCst);
-        let image = Image { mirror: None,
-            name: "test:local".into(), digest: "sha256:test".into(), index_digest: None, config_digest: "sha256:test".into(),
-            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
-        };
+        let engine = boot_without_vm(&root);
+        let image = test_image();
         for i in 0..20 {
             let spec: Spec = serde_json::from_value(serde_json::json!({
                 "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["true"],
@@ -14198,12 +14078,8 @@ mod start_wait_tests {
     fn engine(name: &str) -> (Arc<Engine>, String, PathBuf) {
         let dir = std::env::temp_dir().join(format!("kiri-start-wait-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let engine = Engine::boot(Store::open(&dir).unwrap()).unwrap();
-        engine.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
-        let image = Image { mirror: None,
-            name: "test:local".into(), digest: "sha256:test".into(), index_digest: None, config_digest: "sha256:test".into(),
-            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
-        };
+        let engine = boot_without_vm(&dir);
+        let image = test_image();
         let spec: Spec = serde_json::from_value(serde_json::json!({
             "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
             "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
@@ -14689,10 +14565,7 @@ mod start_wait_tests {
     /// C fills v1 for a long time; B uses v2; A uses both.
     fn three(name: &str) -> (Arc<Engine>, [String; 3], PathBuf) {
         let (engine, c, dir) = engine(name);
-        let image = Image { mirror: None,
-            name: "test:local".into(), digest: "sha256:test".into(), index_digest: None, config_digest: "sha256:test".into(),
-            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
-        };
+        let image = test_image();
         let base = engine.lock().containers[&c].spec.clone();
         let with = |vols: &[&str]| {
             let mut s = base.clone();
@@ -14861,16 +14734,12 @@ mod leave_first_network_tests {
     fn engine(name: &str, nets: &[(&str, bool)]) -> (Arc<Engine>, String, PathBuf) {
         let dir = std::env::temp_dir().join(format!("kiri-leave-first-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let engine = Engine::boot(Store::open(&dir).unwrap()).unwrap();
-        engine.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        let engine = boot_without_vm(&dir);
         for (i, (net, internal)) in nets.iter().enumerate() {
             let ipam = parse_ipam(&serde_json::json!({"Config": [{"Subnet": format!("10.98.{i}.0/24")}]})).unwrap();
             engine.lock_networks().create(net, Settings { ipam, internal: *internal, ..Default::default() }).unwrap();
         }
-        let image = Image { mirror: None,
-            name: "test:local".into(), digest: "sha256:test".into(), index_digest: None, config_digest: "sha256:test".into(),
-            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
-        };
+        let image = test_image();
         let spec: Spec = serde_json::from_value(serde_json::json!({
             "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "30"],
             "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "bridge", "labels": {},
@@ -15483,22 +15352,6 @@ mod internal_port_isolation_tests {
     use std::net::{IpAddr, Ipv4Addr, TcpListener};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn test_image() -> Image {
-        Image {
-            mirror: None,
-            name: "test:local".into(),
-            digest: "sha256:test".into(),
-            index_digest: None,
-            config_digest: "sha256:test".into(),
-            layers: Vec::new(),
-            size: 0,
-            platform: "linux/arm64".into(),
-            created: String::new(),
-            pulled_at: 0,
-            config: Default::default(),
-        }
-    }
-
     fn setup_engine(
         name: &str,
         nets: &[(&str, bool, Option<&str>)],
@@ -16036,48 +15889,13 @@ mod layer_gc_tests {
             "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
         }))
         .unwrap();
+        let log = super::super::logfile::Log::new(super::super::logfile::dir(engine.store.root(), id), &Default::default());
         let mut st = engine.lock();
         st.containers.insert(
             id.into(),
             Container {
-                lifecycle: Arc::new(Mutex::new(0)),
-                names_sync: Arc::default(),
-                start_gate: Arc::default(),
-                link: LinkId::AGENT,
-                id: id.into(),
-                name: format!("c-{id}"),
-                layers,
-                spec,
-                created: SystemTime::now(),
                 status,
-                started: None,
-                finished: None,
-                exit_code: 0,
-                oom_killed: false,
-                vm_stopped: false,
-                stopped_by_user: false,
-                restart_count: 0,
-                restart_pending: false,
-                exits: 0,
-                size: None,
-                ip: None,
-                pid: 0,
-                forwards: None,
-                live: false,
-                early_input: Vec::new(),
-                early_close: false,
-                start_owed: false,
-                paused: false,
-                extra_ips: Vec::new(),
-                first_if: None,
-                extra_ifs: Vec::new(),
-                ip6: None,
-                extra_ip6s: Vec::new(),
-                log: Arc::new(Mutex::new(super::super::logfile::Log::new(
-                    super::super::logfile::dir(engine.store.root(), id),
-                    &Default::default(),
-                ))),
-                attached: Vec::new(),
+                ..Container::new(LinkId::AGENT, id.into(), format!("c-{id}"), layers, log, spec)
             },
         );
     }
@@ -16365,19 +16183,7 @@ mod exit_log_tests {
         let dir = std::env::temp_dir().join(format!("kiri-exit-log-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let engine = boot_without_vm(&dir);
-        let image = Image {
-            mirror: None,
-            name: "test:local".into(),
-            digest: "sha256:test".into(),
-            index_digest: None,
-            config_digest: "sha256:test".into(),
-            layers: Vec::new(),
-            size: 0,
-            platform: "linux/arm64".into(),
-            created: String::new(),
-            pulled_at: 0,
-            config: Default::default(),
-        };
+        let image = test_image();
         let spec: Spec = serde_json::from_value(serde_json::json!({
             "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
             "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
@@ -16867,22 +16673,6 @@ mod awake_hold_tests {
 mod volume_remove_tests {
     use super::*;
 
-    fn test_image() -> Image {
-        Image {
-            mirror: None,
-            name: "test:local".into(),
-            digest: "sha256:test".into(),
-            index_digest: None,
-            config_digest: "sha256:test".into(),
-            layers: Vec::new(),
-            size: 0,
-            platform: "linux/arm64".into(),
-            created: String::new(),
-            pulled_at: 0,
-            config: Default::default(),
-        }
-    }
-
     fn container_with_volumes(engine: &Engine, image: &Image, name: &str, volumes: Vec<String>, anon_volumes: Vec<String>) -> String {
         let spec: Spec = serde_json::from_value(serde_json::json!({
             "image": image.name, "image_id": image.config_digest, "entrypoint": [], "cmd": ["true"],
@@ -17161,21 +16951,8 @@ mod exit_forwards_tests {
     fn engine_running(name: &str) -> (Arc<Engine>, String, PathBuf) {
         let dir = std::env::temp_dir().join(format!("kiri-exit-fwd-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let engine = Engine::boot(Store::open(&dir).unwrap()).unwrap();
-        engine.stopped.store(true, Ordering::SeqCst);
-        let image = Image {
-            mirror: None,
-            name: "test:local".into(),
-            digest: "sha256:test".into(),
-            index_digest: None,
-            config_digest: "sha256:test".into(),
-            layers: Vec::new(),
-            size: 0,
-            platform: "linux/arm64".into(),
-            created: String::new(),
-            pulled_at: 0,
-            config: Default::default(),
-        };
+        let engine = boot_without_vm(&dir);
+        let image = test_image();
         let spec: Spec = serde_json::from_value(serde_json::json!({
             "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
             "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
@@ -17544,45 +17321,14 @@ mod exit_forwards_tests {
             assert_eq!(super::k8s_timer_slack_opt(&app.name, &app.spec), None);
             assert_eq!(super::k8s_rootfs_rshared_opt(&app.name, &app.spec), None);
 
+            let k8s_id = "k8s00000000000000000000000000000";
+            let log = super::super::logfile::Log::new(super::super::logfile::dir(engine.store.root(), k8s_id), &app.spec.log_config);
             let mut k8s = Container {
-                lifecycle: Arc::new(Mutex::new(0)),
-                names_sync: Arc::default(),
-                start_gate: Arc::default(),
-                link: LinkId::AGENT,
-                id: "k8s00000000000000000000000000000".into(),
-                name: "kiri-k8s".into(),
-                layers: Vec::new(),
-                spec: app.spec.clone(),
-                created: SystemTime::now(),
                 status: Status::Running,
                 started: Some(SystemTime::now()),
-                finished: None,
-                exit_code: 0,
-                oom_killed: false,
-                vm_stopped: false,
-                stopped_by_user: false,
-                restart_count: 0,
-                restart_pending: false,
-                exits: 0,
-                size: None,
-                ip: None,
                 pid: 42,
-                forwards: None,
-                paused: false,
-                extra_ips: Vec::new(),
-                first_if: None,
-                extra_ifs: Vec::new(),
-                ip6: None,
-                extra_ip6s: Vec::new(),
                 live: true,
-                early_input: Vec::new(),
-                early_close: false,
-                start_owed: false,
-                log: Arc::new(Mutex::new(super::super::logfile::Log::new(
-                    super::super::logfile::dir(engine.store.root(), "k8s00000000000000000000000000000"),
-                    &app.spec.log_config,
-                ))),
-                attached: Vec::new(),
+                ..Container::new(LinkId::AGENT, k8s_id.into(), "kiri-k8s".into(), Vec::new(), log, app.spec.clone())
             };
             k8s.spec.privileged = true;
             k8s.spec.labels = serde_json::json!({"dev.kiri.k8s": "1"});

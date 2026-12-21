@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use crate::Share;
 
 use super::mem::GuestMemory;
-use super::virtio::{VIRTIO_F_VERSION_1, VRING_DESC_F_WRITE, VirtQueue, VirtioDevice};
+use super::virtio::{VIRTIO_F_VERSION_1, VRING_DESC_F_WRITE, VirtQueue, VirtioDevice, config_bytes};
 
 const FUSE_KERNEL_VERSION: u32 = 7;
 const FUSE_KERNEL_MINOR_VERSION: u32 = 31;
@@ -1341,14 +1341,7 @@ impl VirtioDevice for VirtioFs {
         let mut cfg = [0u8; 40];
         cfg[0..36].copy_from_slice(&self.tag);
         cfg[36..40].copy_from_slice(&1u32.to_le_bytes()); // num_request_queues = 1
-        let off = offset as usize;
-        let mut val = 0u64;
-        for i in 0..size.min(8) {
-            if let Some(&b) = cfg.get(off + i) {
-                val |= (b as u64) << (i * 8);
-            }
-        }
-        val
+        config_bytes(&cfg, offset, size)
     }
 
     fn handle_queue(&mut self, queue_idx: usize, q: &mut VirtQueue, mem: &GuestMemory) -> bool {

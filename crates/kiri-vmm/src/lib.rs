@@ -3,7 +3,12 @@
 //! host's own kernel runs the containers. Both give the daemon the same
 //! types: a guest that dials in, and ports to connect to or listen on.
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod pipe;
 mod stop;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use pipe::{pipe, wake_pipe};
 
 use std::path::PathBuf;
 

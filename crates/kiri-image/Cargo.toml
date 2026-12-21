@@ -10,6 +10,7 @@ publish.workspace = true
 # flate2: plain-tar layers are gzipped on their way out (save, push), as
 # BuildKit's are; already in the workspace for pulls and ADD.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+kiri-common = { path = "../kiri-common" }
 kiri-proto = { path = "../kiri-proto" }
 kiri-zstd = { path = "../kiri-zstd" }
 serde = { version = "1", features = ["derive"] }

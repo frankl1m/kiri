@@ -48,13 +48,6 @@ fn source() -> PathBuf {
     PathBuf::from(format!("/Library/PrivilegedHelperTools/{LABEL}.source"))
 }
 
-/// This binary's SHA-256, as hex.
-fn digest(path: &Path) -> io::Result<String> {
-    use sha2::{Digest, Sha256};
-    let bytes = std::fs::read(path)?;
-    Ok(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
-}
-
 /// Whether the installed helper was copied from this Kiri. (Not compared
 /// byte for byte: the copy is signed again on its own, see `install`.)
 fn current() -> bool {
@@ -62,7 +55,7 @@ fn current() -> bool {
         return false;
     }
     let (Ok(me), Ok(installed)) = (std::env::current_exe(), std::fs::read_to_string(source())) else { return false };
-    digest(&me).is_ok_and(|d| d == installed.trim())
+    crate::tools::sha256(&me).is_ok_and(|d| d == installed.trim())
 }
 
 /// Installs (or replaces) the helper: the one administrator prompt.
@@ -71,7 +64,7 @@ fn install() -> io::Result<()> {
     let (bin, plist, label) = (binary(), plist(), LABEL.get());
     // SAFETY: getuid has no preconditions.
     let uid = unsafe { libc::getuid() };
-    let sum = digest(&me)?;
+    let sum = crate::tools::sha256(&me)?;
     let mut command = install_script(&me, &bin, &source(), &plist, label, uid, &sum)?;
     if !crate::flavor::dev()
         && let Some(mig) = crate::setup::docker_socket_migration_script()
@@ -196,7 +189,7 @@ pub fn reattach(location: &str, name: &str, speed: u32, devid: u32) -> io::Resul
 
 fn attach_through(helper: UnixStream, location: &str, name: &str, speed: u32, devid: u32) -> io::Result<()> {
     let (stream, _reader) = super::usbip::connect(&crate::client::socket()?, location, name, speed, devid)?;
-    send_fd(&helper, format!("attach {location}\n").as_bytes(), stream.as_raw_fd())?;
+    crate::sshfwd::send_fd(&helper, format!("attach {location}\n").as_bytes(), Some(stream.as_raw_fd()))?;
     // The helper and its server hold the connection now.
     drop(stream);
     helper.set_read_timeout(Some(Duration::from_secs(30)))?;
@@ -319,30 +312,6 @@ fn spawn(exe: &Path, location: &str, conn: OwnedFd, status: UnixStream) -> io::R
 
 // --- Descriptor passing ------------------------------------------------------------
 
-fn send_fd(sock: &UnixStream, data: &[u8], fd: RawFd) -> io::Result<()> {
-    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
-    let mut control = vec![0u8; space];
-    let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut _, iov_len: data.len() };
-    // SAFETY: a msghdr over buffers that outlive the call, with one
-    // SCM_RIGHTS header written inside `control`.
-    unsafe {
-        let mut msg: libc::msghdr = std::mem::zeroed();
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = control.as_mut_ptr().cast();
-        msg.msg_controllen = space as _;
-        let c = libc::CMSG_FIRSTHDR(&msg);
-        (*c).cmsg_level = libc::SOL_SOCKET;
-        (*c).cmsg_type = libc::SCM_RIGHTS;
-        (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
-        std::ptr::write_unaligned(libc::CMSG_DATA(c).cast::<RawFd>(), fd);
-        if libc::sendmsg(sock.as_raw_fd(), &msg, 0) < 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(())
-}
-
 /// One request line and the descriptor sent with it, if any.
 fn recv_fd(sock: &UnixStream) -> io::Result<(Vec<u8>, Option<OwnedFd>)> {
     let mut buf = vec![0u8; 256];
@@ -398,9 +367,7 @@ fn recv_fd(sock: &UnixStream) -> io::Result<(Vec<u8>, Option<OwnedFd>)> {
     Ok((buf, fd))
 }
 
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
+use kiri_common::sh::quote as sh_quote;
 
 #[cfg(test)]
 mod tests {
@@ -410,7 +377,7 @@ mod tests {
     fn a_descriptor_crosses_with_its_line() {
         let (a, b) = UnixStream::pair().unwrap();
         let (x, mut y) = UnixStream::pair().unwrap();
-        send_fd(&a, b"attach 0x01100000\n", x.as_raw_fd()).unwrap();
+        crate::sshfwd::send_fd(&a, b"attach 0x01100000\n", Some(x.as_raw_fd())).unwrap();
         drop(x);
         let (line, fd) = recv_fd(&b).unwrap();
         assert_eq!(line, b"attach 0x01100000\n");
