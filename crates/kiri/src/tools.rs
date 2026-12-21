@@ -279,22 +279,22 @@ fn slot_replaceable(slot: &Path, kiri_cli: &Path, root: &Path) -> bool {
 #[cfg(any(target_os = "linux", test))]
 fn is_running_version_ok(bin: &Path) -> bool {
     use std::process::{Command, Stdio};
-    for _ in 0..50 {
-        match Command::new(bin)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-        {
-            Ok(s) => return s.success(),
-            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(_) => return false,
+    let mut cmd = Command::new(bin);
+    cmd.arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    once_written(|| cmd.status()).is_ok_and(|s| s.success())
+}
+
+/// `run`, which starts a program that may have just been written, again while
+/// its file is busy: a child started meanwhile has it open for writing until
+/// it runs its own program.
+pub fn once_written<T>(mut run: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    for _ in 0..200 {
+        match run() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => std::thread::sleep(std::time::Duration::from_millis(10)),
+            done => return done,
         }
     }
-    false
+    run()
 }
 
 /// Whether a working non-Kiri `docker` CLI is already installed on `PATH` (or

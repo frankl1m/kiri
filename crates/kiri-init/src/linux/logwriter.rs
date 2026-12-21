@@ -23,7 +23,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 
 use kiri_proto::Stream;
@@ -53,15 +53,6 @@ struct OpenHow {
     flags: u64,
     mode: u64,
     resolve: u64,
-}
-
-/// Optional test hook: when non-zero, records the writer thread's Linux TID
-/// right before it enters its zero-allocation loop.
-static WRITER_TID: AtomicI32 = AtomicI32::new(0);
-
-#[allow(dead_code)]
-pub fn writer_tid() -> i32 {
-    WRITER_TID.load(Ordering::Acquire)
 }
 
 /// Per-stream (stdout or stderr) 64 KiB lock-free SPSC byte ring + 16 KiB
@@ -528,8 +519,7 @@ unsafe fn free_container_target(ptr: *mut ContainerLogTarget) {
 
 /// Entry point of the dedicated log-writer thread.
 ///
-/// Blocks all signals, records its TID for allocator-trap tests, and executes
-/// [`writer_loop`] which performs ZERO heap allocations, ZERO frees, and ZERO
+/// Blocks all signals and executes [`writer_loop`] which performs ZERO heap allocations, ZERO frees, and ZERO
 /// mutex locks.
 fn writer_entry(shared: Arc<SharedRings>) {
     // SAFETY: block every signal on this thread so only the keeper loop handles them.
@@ -537,13 +527,8 @@ fn writer_entry(shared: Arc<SharedRings>) {
         let mut all: libc::sigset_t = std::mem::zeroed();
         libc::sigfillset(&mut all);
         libc::pthread_sigmask(libc::SIG_BLOCK, &all, std::ptr::null_mut());
-        let tid = libc::syscall(libc::SYS_gettid) as i32;
-        WRITER_TID.store(tid, Ordering::Release);
     }
     writer_loop(&shared);
-    // Clear TID before `Arc<SharedRings>` drops (in case this thread happens to
-    // run last, though the loop owns the primary `Arc` and joins before drop).
-    WRITER_TID.store(0, Ordering::Release);
 }
 
 /// Pure zero-allocation, zero-free, zero-lock writer loop.

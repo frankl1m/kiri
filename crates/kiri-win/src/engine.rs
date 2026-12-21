@@ -5,7 +5,7 @@
 //! Terminal, the keychain, /etc/resolver) has a Windows equivalent here or
 //! is reported as not available yet.
 
-use kiri_common::host::public_host;
+use kiri_common::host::{public_host, valid_plugin_id};
 use std::io;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -43,6 +43,22 @@ mod logins;
 mod weblogin;
 #[path = "../../kiri/src/ui/storage_prune.rs"]
 mod storage_prune_seq;
+// One request to the engine and its answer, the Mac's own file.
+#[path = "../../kiri/src/ui/engine_cmds.rs"]
+mod engine_cmds;
+pub(crate) use engine_cmds::{brand, expect_ok, forge_check_bg, path_escape};
+use engine_cmds::{builder_settings, event_changes_state, forge_check, forge_update, native_build, published, set_env, spawn_volume_sizes};
+// The plugins' commands, also the Mac's file.
+#[path = "../../kiri/src/ui/plugin_cmds.rs"]
+mod plugin_cmds;
+use plugin_cmds::handle_plugin_cmd;
+
+// What those two files have from each system.
+use crate::app::pick_folder;
+use crate::serve::is_stopped as asking_starts_it;
+use crate::win::spawn_logged;
+use notice as toast;
+const NO_ENV: &str = "This engine can't change a container's environment yet: update Kiri's engine in WSL and try again.";
 
 /// How often the VM panel's figures refresh. The lists refresh on events.
 const TICK: Duration = Duration::from_secs(2);
@@ -403,12 +419,6 @@ fn engine(rx: &Receiver<Cmd>, tx: Sender<Cmd>) {
     }
 }
 
-/// Whether an engine `/events` line can alter container, image, volume or
-/// network state (`exec_*` lifecycle events never do).
-fn event_changes_state(ev: &serde_json::Value) -> bool {
-    !ev["Action"].as_str().is_some_and(|a| a.starts_with("exec_"))
-}
-
 /// Follows the daemon's event stream on its own thread; each state-changing
 /// event asks the engine for a refresh. Reconnects when the daemon comes back.
 fn watch_plugins() {
@@ -421,14 +431,6 @@ fn watch_plugins() {
         }
         std::thread::sleep(Duration::from_secs(1));
     });
-}
-
-fn valid_plugin_id(id: &str) -> bool {
-    let b = id.as_bytes();
-    (2..=32).contains(&b.len())
-        && b[0].is_ascii_lowercase()
-        && b[b.len() - 1] != b'-'
-        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
 fn safe_plugin_url_host(url: &str) -> Option<String> {
@@ -450,6 +452,20 @@ fn safe_plugin_url_host(url: &str) -> Option<String> {
         return None;
     }
     Some(host.to_ascii_lowercase())
+}
+
+/// Opens `url` if plugin `id` may have the window open it.
+fn open_link(id: &str, url: &str) {
+    if valid_plugin_id(id)
+        && let Some(host) = safe_plugin_url_host(url)
+        && let Ok(r) = client::request("GET", "/kiri/plugins", None)
+        && r.ok()
+    {
+        let allowed = r.json()["plugins"].as_array().is_some_and(|arr| arr.iter().any(|p| plugin_may_open(p, id, url, &host)));
+        if allowed {
+            crate::app::open_url(url);
+        }
+    }
 }
 
 /// Plugin `id` may have the window open `url` (whose host is `host`): the page one of
@@ -476,187 +492,6 @@ fn plugin_may_open(p: &Value, id: &str, url: &str, host: &str) -> bool {
                 })))
 }
 
-fn handle_plugin_cmd(action: String, id: String, value: Value) {
-    if action == "pick" {
-        crate::app::pick_folder(&tr("Choose a plugin folder"), |path| {
-            if let Some(p) = path {
-                let p_str = p.to_string_lossy().into_owned();
-                crate::win::spawn_logged("kiri-plugin-prompt", move || {
-                    let body = json!({ "path": p_str });
-                    let ev = match client::request("POST", "/kiri/plugins/prompt", Some(&body)) {
-                        Ok(r) if r.ok() => json!({ "type": "plugin-prompt", "plugin": r.json()["plugin"], "path": p_str }),
-                        Ok(r) => json!({ "type": "plugin-prompt", "error": r.error() }),
-                        Err(e) => json!({ "type": "plugin-prompt", "error": e.to_string() }),
-                    };
-                    emit(ev.to_string());
-                });
-            }
-        });
-        return;
-    }
-    crate::win::spawn_logged("kiri-plugin-cmd", move || match action.as_str() {
-        "list" => {
-            if let Ok(r) = client::request("GET", "/kiri/plugins", None) && r.ok() {
-                emit(json!({ "type": "plugins", "plugins": r.json()["plugins"] }).to_string());
-            }
-        }
-        "job" => {
-            let req = value["req"].as_str().unwrap_or("").to_owned();
-            if !valid_plugin_id(&id) {
-                emit(json!({ "type": "plugin-result", "req": req, "ok": false, "error": "invalid plugin id" }).to_string());
-                return;
-            }
-            let ev = match client::request("POST", &format!("/kiri/plugins/{id}/job"), Some(&value)) {
-                Ok(r) if r.ok() => {
-                    let v = r.json();
-                    if let Some(err) = v.get("error").and_then(Value::as_str) {
-                        json!({ "type": "plugin-result", "req": req, "ok": false, "error": err })
-                    } else {
-                        json!({ "type": "plugin-result", "req": req, "ok": true, "result": v["result"] })
-                    }
-                }
-                Ok(r) => json!({ "type": "plugin-result", "req": req, "ok": false, "error": r.error() }),
-                Err(e) => json!({ "type": "plugin-result", "req": req, "ok": false, "error": e.to_string() }),
-            };
-            emit(ev.to_string());
-        }
-        "on" | "off" => {
-            if valid_plugin_id(&id) {
-                let _ = client::request("POST", &format!("/kiri/plugins/{id}/{action}"), None);
-            }
-        }
-        "remove" => {
-            if valid_plugin_id(&id) {
-                let _ = client::request("DELETE", &format!("/kiri/plugins/{id}"), None);
-            }
-        }
-        "set" => {
-            // The window waits for one of the two answers before it lets go
-            // of what was typed, so every outcome sends one.
-            if !valid_plugin_id(&id) {
-                emit(json!({ "type": "plugin-settings-error", "id": id, "errors": {} }).to_string());
-                return;
-            }
-            match client::request("PUT", &format!("/kiri/plugins/{id}/settings"), Some(&value)) {
-                Ok(r) if r.ok() => emit(json!({ "type": "plugin-settings-saved", "id": id }).to_string()),
-                Ok(r) => {
-                    let v = r.json();
-                    if let Some(errs) = v.get("errors").filter(|e| e.is_object()) {
-                        emit(json!({ "type": "plugin-settings-error", "id": id, "errors": errs }).to_string());
-                    } else {
-                        emit(json!({ "type": "plugin-settings-error", "id": id, "errors": {} }).to_string());
-                        emit(notice("error", &r.error()));
-                    }
-                }
-                Err(e) => {
-                    emit(json!({ "type": "plugin-settings-error", "id": id, "errors": {} }).to_string());
-                    emit(notice("error", &e.to_string()));
-                }
-            }
-        }
-        "prompt" => {
-            let req = value["req"].as_str().unwrap_or("").to_owned();
-            let path = value["path"].as_str().unwrap_or("").to_owned();
-            let dir_id = if path.is_empty() {
-                value["id"].as_str().filter(|s| !s.is_empty()).unwrap_or(&id).to_owned()
-            } else {
-                String::new()
-            };
-            if path.is_empty() && !valid_plugin_id(&dir_id) {
-                emit(json!({ "type": "plugin-prompt", "req": req, "error": "invalid plugin id" }).to_string());
-                return;
-            }
-            let mut body = value.clone();
-            if path.is_empty() {
-                body["id"] = json!(dir_id);
-            }
-            let ev = match client::request("POST", "/kiri/plugins/prompt", Some(&body)) {
-                Ok(r) if r.ok() => json!({ "type": "plugin-prompt", "req": req, "plugin": r.json()["plugin"], "path": path, "id": dir_id }),
-                Ok(r) => json!({ "type": "plugin-prompt", "req": req, "error": r.error() }),
-                Err(e) => json!({ "type": "plugin-prompt", "req": req, "error": e.to_string() }),
-            };
-            emit(ev.to_string());
-        }
-        "install" => {
-            let mut body = value;
-            let path = body["path"].as_str().unwrap_or("");
-            if path.is_empty() {
-                let dir_id = body["id"].as_str().filter(|s| !s.is_empty()).unwrap_or(&id).to_owned();
-                if !valid_plugin_id(&dir_id) {
-                    emit(notice("error", "invalid plugin id"));
-                    return;
-                }
-                body["id"] = json!(dir_id);
-            }
-            match client::request("POST", "/kiri/plugins/install", Some(&body)) {
-                Ok(r) if r.ok() => {}
-                Ok(r) => emit(notice("error", &r.error())),
-                Err(e) => emit(notice("error", &e.to_string())),
-            }
-        }
-        "open" => {
-            let url = value["url"].as_str().unwrap_or("");
-            if valid_plugin_id(&id)
-                && let Some(host) = safe_plugin_url_host(url)
-                && let Ok(r) = client::request("GET", "/kiri/plugins", None)
-                && r.ok()
-            {
-                let allowed = r.json()["plugins"].as_array().is_some_and(|arr| arr.iter().any(|p| plugin_may_open(p, &id, url, &host)));
-                if allowed {
-                    crate::app::open_url(url);
-                }
-            }
-        }
-        "activity" => {
-            let mut qs: Vec<String> = Vec::new();
-            if !id.is_empty() {
-                if !valid_plugin_id(&id) {
-                    return;
-                }
-                qs.push(format!("id={id}"));
-            }
-            let filter = value.get("filter").and_then(serde_json::Value::as_str).filter(|s| matches!(*s, "all" | "http" | "problems"));
-            if let Some(f) = filter {
-                qs.push(format!("filter={f}"));
-            }
-            let offset = value.get("offset").and_then(serde_json::Value::as_u64).map(|n| n as usize);
-            if let Some(o) = offset {
-                qs.push(format!("offset={o}"));
-            }
-            let limit = value.get("limit").and_then(serde_json::Value::as_u64).map(|n| n as usize);
-            if let Some(l) = limit {
-                qs.push(format!("limit={l}"));
-            }
-            // Echoed back, so the window can tell which of its requests a reply answers.
-            let seq = value.get("seq").and_then(serde_json::Value::as_u64);
-            let path = if qs.is_empty() {
-                "/kiri/plugins/activity".to_owned()
-            } else {
-                format!("/kiri/plugins/activity?{}", qs.join("&"))
-            };
-            if let Ok(r) = client::request("GET", &path, None) && r.ok() {
-                let j = r.json();
-                emit(json!({
-                    "type": "plugin-activity",
-                    "id": id,
-                    "filter": filter.unwrap_or("all"),
-                    "offset": j["offset"].as_u64().unwrap_or(0),
-                    "total": j["total"].as_u64(),
-                    "seq": seq,
-                    "counts": j["counts"],
-                    "lines": j["lines"],
-                }).to_string());
-            }
-        }
-        "catalog" => {
-            if let Ok(r) = client::request("GET", "/kiri/plugins/catalog", None) && r.ok() {
-                emit(json!({ "type": "plugin-catalog", "plugins": r.json()["plugins"] }).to_string());
-            }
-        }
-        _ => {}
-    });
-}
-
 fn watch(tx: Sender<Cmd>) {
     crate::win::spawn_logged("kiri-ui-events", move || loop {
         if !crate::serve::is_stopped() && client::alive_quick() {
@@ -681,11 +516,6 @@ fn watch(tx: Sender<Cmd>) {
     });
 }
 
-pub fn expect_ok(r: io::Result<client::Response>) -> io::Result<()> {
-    let r = r?;
-    if r.ok() { Ok(()) } else { Err(io::Error::other(r.error())) }
-}
-
 /// A container action's answer, as on the Mac and Linux: Docker's 304 is
 /// "already so" (Stop on a stopped container, Start on a running one), and
 /// 404 on Stop or Remove means an auto-removed (`--rm`) container already
@@ -703,10 +533,6 @@ fn act(result: io::Result<()>) {
     if let Err(e) = result {
         emit(notice("error", &e.to_string()));
     }
-}
-
-pub(crate) fn path_escape(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~:/@".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 /// Start, or a launch: the daemon is made to answer (so `docker` gets an
@@ -1028,21 +854,6 @@ fn unanswered(kind: io::ErrorKind, shown: bool) -> Option<&'static str> {
     }
 }
 
-/// The brand logo for an image name like `bitnami/redis:7`: first by the
-/// whole repository path, then by its last component.
-pub(crate) fn brand(name: &str) -> Option<[&'static str; 2]> {
-    let name = name.split_once('@').map_or(name, |(n, _)| n);
-    let repo = match name.rfind(':') {
-        Some(i) if !name[i..].contains('/') => &name[..i],
-        _ => name,
-    };
-    let last = repo.rsplit('/').next().unwrap_or(repo);
-    let slug = [repo, last].into_iter().find_map(|key| brands::IMAGES.binary_search_by_key(&key, |(k, _)| k).ok().map(|i| brands::IMAGES[i].1))?;
-    let i = brands::BRANDS.binary_search_by_key(&slug, |(s, _, _)| s).ok()?;
-    let (_, hex, path) = brands::BRANDS[i];
-    Some([hex, path])
-}
-
 /// A pull the page asked for, from the moment it asks: its image, whether
 /// its thread has taken it, its connection once open, and whether Cancel
 /// was pressed. A pull's entry is the oldest untaken one with its name.
@@ -1206,17 +1017,6 @@ fn pull(name: String) {
     }
 }
 
-/// Where a published port answers: `localhost:<port>`, the handy URL, noting
-/// that the bind is every interface (the default, as Docker's), or else the
-/// address it was bound to (`-p 127.0.0.1:8080:80`).
-fn published(b: &Value) -> Option<String> {
-    let p = b["HostPort"].as_str()?;
-    Some(match b["HostIp"].as_str().unwrap_or("") {
-        "" | "0.0.0.0" | "::" => format!("localhost:{p} (all interfaces)"),
-        ip => format!("{ip}:{p}"),
-    })
-}
-
 fn host_ports(info: &Value, with_inner: bool) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(map) = info["NetworkSettings"]["Ports"].as_object() {
@@ -1236,22 +1036,6 @@ fn set_ports(id: &str, ports: Value) -> io::Result<()> {
     crate::ports::sync_now();
     let now = host_ports(&client::get(&format!("/containers/{id}/json"))?, true);
     emit(notice("ok", &if now.is_empty() { tr("Ports removed") } else { trf("Ports saved: {ports}", &[("ports", &now.join(", "))]) }));
-    Ok(())
-}
-
-/// A container's environment, as the Mac's: the engine restarts it with the
-/// new one if it was running, or starts it with it if it had stopped.
-fn set_env(id: &str, env: Vec<String>) -> io::Result<()> {
-    let r = client::request("POST", &format!("/kiri/containers/{id}/env"), Some(&json!({"env": env})))?;
-    if r.status == 404 && !r.error().contains("No such container") {
-        return Err(io::Error::other("This engine can't change a container's environment yet: update Kiri's engine in WSL and try again."));
-    }
-    expect_ok(Ok(r))?;
-    let info = client::get(&format!("/containers/{id}/json"))?;
-    let name = info["Name"].as_str().unwrap_or_default().trim_start_matches('/');
-    let text = if info["State"]["Running"].as_bool() == Some(true) { trf("{name} restarted with the new environment", &[("name", &name)]) } else { trf("{name} has the new environment", &[("name", &name)]) };
-    emit(notice("ok", &text));
-    emit(json!({"type": "inspect", "id": id, "info": info}).to_string());
     Ok(())
 }
 
@@ -2842,79 +2626,6 @@ fn router_ports(set: Option<Value>) {
     emit(v.to_string());
 }
 
-/// Settings → Builds: whether `kiri build` uses Forge, Kiri's own build engine (the
-/// engine's setting, as `kiri builder use` sets it); with a value, switches
-/// it first.
-fn native_build(set: Option<bool>) {
-    if let Some(on) = set
-        && let Err(e) = expect_ok(client::request("POST", "/kiri/builder", Some(&json!({"native": on}))))
-    {
-        emit(notice("error", &trf("Couldn't change the builder kiri build uses: {error}", &[("error", &e)])));
-    }
-    let mut v = client::get("/kiri/builder").unwrap_or_else(|e| json!({"error": e.to_string()}));
-    v["type"] = json!("nativebuild");
-    emit(v.to_string());
-}
-
-fn forge_check() {
-    match client::request("GET", "/kiri/builder/check", None) {
-        Ok(r) if r.ok() => {
-            let mut v = r.json();
-            let has_upd = v["update_available"].as_bool() == Some(true);
-            v["type"] = json!("forgecheck");
-            v["manual"] = json!(true);
-            emit(v.to_string());
-            if has_upd {
-                native_build(None);
-            }
-        }
-        Ok(r) => emit(json!({"type": "forgecheck", "manual": true, "error": r.error()}).to_string()),
-        Err(e) => emit(json!({"type": "forgecheck", "manual": true, "error": e.to_string()}).to_string()),
-    }
-}
-
-/// Checks for a standalone `kiri-forge` update in the background without waking
-/// a stopped engine or emitting transient errors on startup.
-pub fn forge_check_bg(manual: bool) {
-    if !manual && (prefs()["updateAuto"] == false || crate::update::no_update_check_env() || crate::serve::is_stopped()) {
-        return;
-    }
-    if let Ok(mut v) = client::get_background("/kiri/builder/check") {
-        let has_upd = v["update_available"].as_bool() == Some(true);
-        v["type"] = json!("forgecheck");
-        v["manual"] = json!(manual);
-        emit(v.to_string());
-        if has_upd && let Ok(mut nv) = client::get_background("/kiri/builder") {
-            nv["type"] = json!("nativebuild");
-            emit(nv.to_string());
-        }
-    }
-}
-
-fn forge_update() {
-    let began = std::time::Instant::now();
-    match client::request("POST", "/kiri/builder/update", None) {
-        Ok(r) if r.ok() => {
-            let mut v = r.json();
-            let ver = v["updated_to"].as_str().or_else(|| v["forge"]["version"].as_str()).unwrap_or_default().to_owned();
-            v["type"] = json!("nativebuild");
-            emit(v.to_string());
-            emit(json!({"type": "forgeupdated", "updated_to": ver, "ms": began.elapsed().as_millis() as u64}).to_string());
-            emit(notice("ok", &format!("Forge {ver} · {}", tr("Installed"))));
-        }
-        Ok(r) => {
-            let err = r.error();
-            emit(json!({"type": "forgeupdated", "error": err}).to_string());
-            emit(notice("error", &trf("Couldn't download it: {error}", &[("error", &err)])));
-        }
-        Err(e) => {
-            let err = e.to_string();
-            emit(json!({"type": "forgeupdated", "error": err}).to_string());
-            emit(notice("error", &trf("Couldn't download it: {error}", &[("error", &err)])));
-        }
-    }
-}
-
 /// Settings → Network: the daemon's proxy settings.
 fn proxy(set: Option<Value>) {
     send_windows_proxy();
@@ -2974,65 +2685,6 @@ fn storage_prune() {
     emit(ev.to_string());
     crate::storage::emit_report();
     send(Cmd::Refresh);
-}
-
-fn builder_settings(save: Option<Value>) {
-    if let Some(body) = save {
-        match client::request("POST", "/kiri/builder", Some(&body)) {
-            Ok(r) if r.ok() => {
-                let mut v = r.json();
-                v["type"] = json!("buildersettings");
-                emit(v.to_string());
-                emit(notice("ok", &tr("Builder settings saved")));
-                return;
-            }
-            Ok(r) => emit(notice("error", &trf("Could not save builder settings: {error}", &[("error", &r.error())]))),
-            Err(e) => emit(notice("error", &trf("Could not save builder settings: {error}", &[("error", &e)]))),
-        }
-    }
-    let mut ev = client::get_background("/kiri/builder").unwrap_or_else(|e| json!({"error": e.to_string()}));
-    ev["type"] = json!("buildersettings");
-    emit(ev.to_string());
-}
-
-/// Volumes view: reads each volume's disk usage asynchronously without waking
-/// a sleeping VM or touching WSL while stopped. Single-flight with coalesced
-/// re-run so repeated UI messages never accumulate background threads.
-fn spawn_volume_sizes() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static BUSY: AtomicBool = AtomicBool::new(false);
-    static RERUN: AtomicBool = AtomicBool::new(false);
-
-    if BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
-        RERUN.store(true, Ordering::Release);
-        return;
-    }
-    if !crate::win::spawn_logged("kiri-vol-sizes", || {
-        struct Guard<'a>(&'a AtomicBool);
-        impl Drop for Guard<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
-        let _guard = Guard(&BUSY);
-        loop {
-            RERUN.store(false, Ordering::Release);
-            let sizes = if crate::serve::is_stopped() {
-                json!({})
-            } else {
-                client::get_background("/kiri/volumes/sizes")
-                    .ok()
-                    .and_then(|v| v.get("sizes").filter(|s| s.is_object()).cloned())
-                    .unwrap_or_else(|| json!({}))
-            };
-            emit(json!({"type": "volumesizes", "sizes": sizes}).to_string());
-            if !RERUN.swap(false, Ordering::AcqRel) {
-                break;
-            }
-        }
-    }) {
-        BUSY.store(false, Ordering::Release);
-    }
 }
 
 /// The tray's commands.
@@ -3218,6 +2870,18 @@ mod plugin_open_tests {
         no_share["places"]["share"] = json!([]);
         assert!(!may(&no_share, "cf", "https://web-80.example.com/"));
         assert!(may(&no_share, "cf", "https://api.cloudflare.com/x"));
+    }
+
+    /// The engine installs a plugin called `1password`, so its buttons work too.
+    #[test]
+    fn plugin_ids_are_the_ones_the_engine_takes() {
+        for ok in ["1password", "cf", "a1", "my-plugin-2"] {
+            assert!(super::valid_plugin_id(ok), "{ok}");
+        }
+        let long = "a".repeat(33);
+        for bad in ["", "a", "-ab", "ab-", "Ab", "a_b", "..", "../x", "a/b", "a\\b", "a b", "a%2f", "a\r\nb", "caf\u{e9}", long.as_str()] {
+            assert!(!super::valid_plugin_id(bad), "{bad:?}");
+        }
     }
 
     #[test]

@@ -103,13 +103,6 @@ pub(crate) fn user_agent_for(role: UpdateClient) -> &'static str {
     }
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) fn no_update_check_env() -> bool {
-    std::env::var("KIRI_NO_UPDATE_CHECK")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-}
-
 #[cfg_attr(not(any(unix, test)), allow(dead_code))]
 const UPDATE_AUTO_PREF_FILE: &str = "update-auto.json";
 
@@ -211,7 +204,7 @@ pub(crate) fn spawn_daemon_recheck() {
         crate::flavor::dev(),
         in_wsl,
         has_override,
-        no_update_check_env(),
+        crate::version::no_update_check_env(),
         false,
     ) {
         return;
@@ -234,7 +227,7 @@ pub(crate) fn spawn_daemon_recheck() {
                     crate::flavor::dev(),
                     in_wsl,
                     has_override,
-                    no_update_check_env(),
+                    crate::version::no_update_check_env(),
                     prefs_update_auto_disabled(),
                 )
             {

@@ -213,12 +213,6 @@ pub fn buildkit_missing_for(needs: Option<&str>, explicit_builder: bool) -> Opti
     buildkit_gap(docker.as_deref().unwrap_or_else(|| std::path::Path::new("docker")), backend.is_some(), builder, needs)
 }
 
-#[cfg(unix)]
-#[allow(dead_code)]
-pub fn buildkit_missing(needs: Option<&str>) -> Option<String> {
-    buildkit_missing_for(needs, false)
-}
-
 /// The docker CLI builds with buildx: the plugin answers, and
 /// DOCKER_BUILDKIT does not ask for the legacy builder.
 #[cfg(unix)]

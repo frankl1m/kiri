@@ -9,39 +9,36 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::{brand, brands, emit, notice};
+use super::live;
+use super::{brand, brands, emit, ensure_daemon, notice, tr};
 use crate::client;
-use crate::k8s::NAME;
+use crate::k8s::{DEFAULT_VERSION, NAME, bound_port, config, manifests_dir};
 
 // The lists as the page shows them, and the names it may send: shared with the Windows window,
 // which includes the file too; `brand` and `brands` above are for it.
 #[path = "k8s_items.rs"]
 mod items;
-use items::{summarize, valid};
+use items::valid;
+// The lists, Delete and the commands one at a time.
+#[path = "k8s_lists.rs"]
+mod lists;
+#[path = "podlog.rs"]
+mod podlog;
+use podlog::PodLog;
+use lists::{delete, list, op};
 
-/// A list is being read: the page asks every few seconds, and a slow
-/// answer must not pile up more.
-static LISTING: AtomicBool = AtomicBool::new(false);
-/// After a list that got no answer, the next waits this long (unix seconds):
-/// asking a node that is struggling (a memory-starved VM) every few seconds
-/// would only pile more kubectl processes onto it.
-static QUIET_UNTIL: AtomicU64 = AtomicU64::new(0);
-/// The `kiri k8s` command running for the window ("start", "stop", "set",
-/// "deletecluster"), one at a time.
-static OP: Mutex<Option<&'static str>> = Mutex::new(None);
 /// The one pod log stream the page shows, as detail.rs keeps the container's.
-static LOGS: Mutex<Option<UnixStream>> = Mutex::new(None);
-static LOGS_GEN: AtomicU64 = AtomicU64::new(0);
-/// The node's process for the stream: closing the connection doesn't end an
-/// exec, so a stop kills it.
-static LOGS_PID: Mutex<Option<u32>> = Mutex::new(None);
+static LOGS: PodLog<UnixStream> = PodLog::new(
+    |s| {
+        let _ = s.shutdown(std::net::Shutdown::Both);
+    },
+    kill,
+);
 
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new().name(name.into()).spawn(f);
@@ -52,9 +49,9 @@ pub fn handle(action: &str, value: &Value) {
     let arg = |k: &str| value[k].as_str().unwrap_or_default().to_owned();
     match action {
         "list" => list(),
-        "start" => op("start", vec!["start".into()]),
-        "stop" => op("stop", vec!["stop".into()]),
-        "deletecluster" => op("deletecluster", vec!["delete".into()]),
+        "start" => op("start", run(vec!["start".into()])),
+        "stop" => op("stop", run(vec!["stop".into()])),
+        "deletecluster" => op("deletecluster", run(vec!["delete".into()])),
         // Settings → Kubernetes: saved, and the node recreated with them.
         "set" => {
             let sans: Vec<&str> = value["tls_san"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -77,17 +74,19 @@ pub fn handle(action: &str, value: &Value) {
                     }
                 }
             }
-            op("set", args);
+            op("set", run(args));
         }
         "manifests" => {
-            if let Ok(dir) = crate::k8s::manifests_dir() {
+            if let Ok(dir) = manifests_dir() {
                 let _ = std::fs::create_dir_all(&dir);
                 super::open(&dir);
             }
         }
         "delete" => delete(arg("ns"), arg("pod")),
         "logs" => logs(arg("ns"), arg("pod"), arg("container"), value["previous"] == true),
-        "logsstop" => stop_logs(),
+        "logsstop" => {
+            stop_logs();
+        }
         "copy" => copy(value["text"].as_str().unwrap_or("")),
         _ => {}
     }
@@ -133,66 +132,11 @@ fn write_request(s: &mut UnixStream, method: &str, path: &str, body: Option<&Val
     )
 }
 
-/// The status line and the headers that matter here.
-fn read_head(r: &mut impl BufRead) -> io::Result<(u16, Option<usize>, bool)> {
-    let mut line = String::new();
-    r.read_line(&mut line)?;
-    let status = line.split_whitespace().nth(1).and_then(|s| s.parse().ok()).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad status line"))?;
-    let (mut len, mut chunked) = (None, false);
-    loop {
-        line.clear();
-        if r.read_line(&mut line)? == 0 || line.trim_end().is_empty() {
-            break;
-        }
-        if let Some((k, v)) = line.trim_end().split_once(':') {
-            match k.to_ascii_lowercase().as_str() {
-                "content-length" => len = v.trim().parse().ok(),
-                "transfer-encoding" => chunked = v.trim().eq_ignore_ascii_case("chunked"),
-                _ => {}
-            }
-        }
-    }
-    Ok((status, len, chunked))
-}
-
 fn request(method: &str, path: &str, body: Option<&Value>) -> io::Result<(u16, Value)> {
     let mut s = connect()?;
     write_request(&mut s, method, path, body, "Connection: close\r\n")?;
-    let mut r = BufReader::new(s);
-    let (status, len, chunked) = read_head(&mut r)?;
-    let mut buf = Vec::new();
-    if status == 204 || status == 304 {
-        return Ok((status, Value::Null));
-    }
-    if chunked {
-        loop {
-            let mut size = String::new();
-            r.read_line(&mut size)?;
-            let n = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            let mut chunk = vec![0; n + 2];
-            r.read_exact(&mut chunk)?;
-            buf.extend_from_slice(&chunk[..n]);
-        }
-    } else if let Some(n) = len {
-        buf.resize(n, 0);
-        r.read_exact(&mut buf)?;
-    } else {
-        r.read_to_end(&mut buf)?;
-    }
-    Ok((status, serde_json::from_slice(&buf).unwrap_or(Value::Null)))
-}
-
-/// The node container's state: "running", "exited", …, or "absent".
-/// The node's state, and the Mac port its API server is published on.
-fn node_state() -> io::Result<(String, Option<u16>)> {
-    let (status, info) = request("GET", &format!("/containers/{NAME}/json"), None)?;
-    if status == 404 {
-        return Ok(("absent".into(), None));
-    }
-    Ok((info["State"]["Status"].as_str().unwrap_or("unknown").to_owned(), crate::k8s::bound_port(&info)))
+    let r = client::answer(s)?;
+    Ok((r.status, r.json()))
 }
 
 /// Starts `cmd` in the node container and returns the connection its
@@ -207,7 +151,7 @@ fn exec_start(cmd: &[&str]) -> io::Result<(BufReader<UnixStream>, String)> {
     let mut s = connect()?;
     write_request(&mut s, "POST", &format!("/exec/{id}/start"), Some(&json!({"Detach": false, "Tty": true})), "Connection: Upgrade\r\nUpgrade: tcp\r\n")?;
     let mut r = BufReader::new(s);
-    let (status, _, _) = read_head(&mut r)?;
+    let (status, _, _) = client::head(&mut r)?;
     if status != 101 && status != 200 {
         return Err(io::Error::other(format!("exec: HTTP {status}")));
     }
@@ -228,193 +172,86 @@ fn kubectl(args: &[&str]) -> io::Result<(i64, String)> {
     Ok((code, String::from_utf8_lossy(&out).replace("\r\n", "\n")))
 }
 
-// --- the lists ------------------------------------------------------------------------
-
-/// Pods and Services, or why there are none: `{"type":"k8s","state":…}`.
-fn list() {
-    if LISTING.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    spawn("kiri-k8s-list", || {
-        let event = read_lists();
-        LISTING.store(false, Ordering::SeqCst);
-        emit(event.to_string());
-    });
-}
-
-fn current_op() -> Option<&'static str> {
-    *OP.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn read_lists() -> Value {
-    let mut v = read_state();
-    v["want_port"] = json!(crate::k8s::config().api_port());
-    // What Settings → Kubernetes shows: the context, the network settings, a command running.
-    v["op"] = json!(current_op());
-    v["context"] = json!(crate::flavor::CONTEXT.get());
-    v["config"] = json!(crate::k8s::config());
-    v["default_version"] = json!(crate::k8s::DEFAULT_VERSION);
-    if let Ok(dir) = crate::k8s::manifests_dir() {
-        v["manifests_dir"] = json!(dir);
-    }
-    v
-}
-
-fn read_state() -> Value {
-    let starting = current_op() == Some("start");
-    let (state, port) = match node_state() {
-        Ok(s) => s,
-        Err(e) => return json!({"type": "k8s", "state": "unreachable", "starting": starting, "error": e.to_string()}),
-    };
-    // The port in the node's real binding, so the page shows the one in use.
-    let mut v = read_running(&state, starting);
-    v["port"] = json!(port);
-    v
-}
-
-fn read_running(state: &str, starting: bool) -> Value {
-    if state != "running" {
-        return json!({"type": "k8s", "state": state, "starting": starting});
-    }
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    if now < QUIET_UNTIL.load(Ordering::SeqCst) {
-        return json!({"type": "k8s", "state": "running", "ready": false, "starting": starting, "error": "the API server didn't answer; asking again shortly"});
-    }
-    // Warnings go to stderr, which the terminal mixes in: the JSON starts at
-    // the first line that opens an object.
-    let parsed = kubectl(&["get", "pods,services", "--all-namespaces", "-o", "json", "--request-timeout=20s"]).and_then(|(code, out)| {
-        let at = out.find("\n{").map(|i| i + 1).or_else(|| out.starts_with('{').then_some(0));
-        match at.and_then(|i| serde_json::from_str::<Value>(&out[i..]).ok()) {
-            Some(v) if code == 0 => Ok(v),
-            // Killed by `timeout`: the API server never answered.
-            _ if code == 137 => Err(io::Error::new(io::ErrorKind::TimedOut, "kubectl got no answer in 30 s")),
-            _ => Err(io::Error::other(out.trim().lines().last().unwrap_or("kubectl failed").to_owned())),
-        }
-    });
-    match parsed {
-        Ok(v) => summarize(&v, starting),
-        // Up, but the API server isn't answering yet (it takes a few seconds after a start).
-        Err(e) => {
-            // A timeout (the node itself not answering) waits 30 s; a quick refusal, while the API starts, doesn't.
-            if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) {
-                QUIET_UNTIL.store(now + 30, Ordering::SeqCst);
-            }
-            let error = if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) { "the node didn't answer in 30 s".to_owned() } else { e.to_string() };
-            json!({"type": "k8s", "state": "running", "ready": false, "starting": starting, "error": error})
-        }
-    }
-}
-
-
 // --- actions --------------------------------------------------------------------------
-
-/// Deletes a pod without waiting for it to go; the next list shows it terminating.
-fn delete(ns: String, pod: String) {
-    if !valid(&ns) || !valid(&pod) {
-        return;
-    }
-    spawn("kiri-k8s-delete", move || {
-        match kubectl(&["delete", "pod", "-n", &ns, &pod, "--wait=false"]) {
-            Ok((0, _)) => emit(notice("ok", &format!("Deleting pod {pod}"))),
-            Ok((_, out)) => emit(notice("error", out.trim().lines().last().unwrap_or("kubectl delete failed"))),
-            Err(e) => emit(notice("error", &e.to_string())),
-        }
-        list();
-    });
-}
 
 /// `kiri k8s …`, as its own process, as the command line runs it: each line
 /// it prints is the page's progress, and its last error line the toast.
-fn op(name: &'static str, args: Vec<String>) {
-    {
-        let mut running = OP.lock().unwrap_or_else(|e| e.into_inner());
-        if running.is_some() {
-            return emit(notice("error", &super::tr("Kubernetes is busy with another change; try again in a moment")));
+fn run(args: Vec<String>) -> impl FnOnce(&dyn Fn(&str)) -> io::Result<()> + Send + 'static {
+    move |say| {
+        let exe = std::env::current_exe()?;
+        let mut child = std::process::Command::new(exe)
+            .arg("k8s")
+            .args(&args)
+            // Its lines (and its requests to the engine) under this op.
+            .env("KIRI_OP", crate::diag::op().unwrap_or_default())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let stderr = child.stderr.take();
+        let err = std::thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(mut e) = stderr {
+                let _ = e.read_to_string(&mut s);
+            }
+            s
+        });
+        if let Some(out) = child.stdout.take() {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                say(&line);
+            }
         }
-        *running = Some(name);
+        let status = child.wait()?;
+        let err = err.join().unwrap_or_default();
+        if status.success() {
+            return Ok(());
+        }
+        let why = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("kiri k8s failed").trim();
+        Err(io::Error::other(why.strip_prefix("kiri: ").unwrap_or(why).to_owned()))
     }
-    spawn("kiri-k8s-op", move || {
-        let _op = crate::diag::enter_op(crate::diag::new_op(&format!("k8s{name}")));
-        crate::diag::info!("action started", action = format!("k8s {name}"));
-        let result = (|| -> io::Result<()> {
-            let exe = std::env::current_exe()?;
-            // Make sure the engine is up; the cluster's own requests then wake the VM.
-            super::ensure_daemon()?;
-            let mut child = std::process::Command::new(exe)
-                .arg("k8s")
-                .args(&args)
-                // Its lines (and its requests to the engine) under this op.
-                .env("KIRI_OP", crate::diag::op().unwrap_or_default())
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()?;
-            let stderr = child.stderr.take();
-            let err = std::thread::spawn(move || {
-                let mut s = String::new();
-                if let Some(mut e) = stderr {
-                    let _ = e.read_to_string(&mut s);
-                }
-                s
-            });
-            if let Some(out) = child.stdout.take() {
-                for line in BufReader::new(out).lines().map_while(Result::ok) {
-                    emit(json!({"type": "k8sop", "op": name, "state": "progress", "line": line.trim_end_matches('…')}).to_string());
-                }
-            }
-            let status = child.wait()?;
-            let err = err.join().unwrap_or_default();
-            if status.success() {
-                return Ok(());
-            }
-            let why = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("kiri k8s failed").trim();
-            Err(io::Error::other(why.strip_prefix("kiri: ").unwrap_or(why).to_owned()))
-        })();
-        *OP.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        // A new or restarted node answers at once: no waiting out an earlier timeout.
-        QUIET_UNTIL.store(0, Ordering::SeqCst);
-        match result {
-            Ok(()) => {
-                // The port the node really got, for the notice.
-                let port = node_state().ok().filter(|(state, _)| state == "running").and_then(|(_, p)| p);
-                emit(json!({"type": "k8sop", "op": name, "state": "done", "context": crate::flavor::CONTEXT.get(), "port": port, "want_port": crate::k8s::config().api_port()}).to_string())
-            }
-            Err(e) => {
-                crate::diag::warn!("action failed", action = format!("k8s {name}"), error = e);
-                emit(json!({"type": "k8sop", "op": name, "state": "error", "error": e.to_string(), "logop": crate::diag::op()}).to_string())
-            }
-        }
-        list();
-    });
+}
+
+/// The command's lines in the log go under one op, which the page's error
+/// shows.
+fn logged(name: &str, f: impl FnOnce()) {
+    let _op = crate::diag::enter_op(crate::diag::new_op(&format!("k8s{name}")));
+    crate::diag::info!("action started", action = format!("k8s {name}"));
+    f();
+}
+
+fn log_failed(name: &str, e: &io::Error) -> Option<String> {
+    crate::diag::warn!("action failed", action = format!("k8s {name}"), error = e);
+    crate::diag::op()
+}
+
+fn context() -> &'static str {
+    crate::flavor::CONTEXT.get()
 }
 
 /// Follows a pod container's log: the last lines, then as they come, in
 /// batches of a few milliseconds as the container page's logs. `previous`
 /// shows the run before the last restart instead (a crash loop's reason).
 fn logs(ns: String, pod: String, container: String, previous: bool) {
-    stop_logs();
+    let generation = stop_logs();
     if !valid(&ns) || !valid(&pod) || !valid(&container) {
         return;
     }
-    let generation = LOGS_GEN.load(Ordering::SeqCst);
     let key = format!("{ns}/{pod}/{container}{}", if previous { "/previous" } else { "" });
     spawn("kiri-k8s-logs", move || {
         let which = if previous { "--previous" } else { "-f" };
         // The shell says its pid first, then becomes kubectl.
         let (mut r, _) = match exec_start(&["sh", "-c", "echo $$; exec kubectl logs \"$@\"", "logs", which, "--tail=2000", "-n", &ns, &pod, "-c", &container]) {
             Ok(s) => s,
-            Err(e) => return emit(notice("error", &super::trf("Logs: {error}", &[("error", &e)]))),
-        };
-        let mut first = String::new();
-        let _ = r.read_line(&mut first);
-        if let Ok(pid) = first.trim().parse::<u32>() {
-            if LOGS_GEN.load(Ordering::SeqCst) != generation {
-                return kill(pid);
+            Err(e) => {
+                if LOGS.is(generation) {
+                    emit(notice("error", &super::trf("Logs: {error}", &[("error", &e)])));
+                }
+                return;
             }
-            *LOGS_PID.lock().unwrap_or_else(|e| e.into_inner()) = Some(pid);
-        }
-        if let Ok(closer) = r.get_ref().try_clone() {
-            *LOGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(closer);
+        };
+        let closer = r.get_ref().try_clone().ok();
+        if !LOGS.opened(generation, &mut r, closer) {
+            return;
         }
         // No read timeout: a quiet pod can say nothing for minutes.
         let _ = r.get_ref().set_read_timeout(None);
@@ -423,7 +260,7 @@ fn logs(ns: String, pod: String, container: String, previous: bool) {
         spawn("kiri-k8s-logs-emit", move || {
             super::lastlogs::run_paced_loop(
                 rx,
-                || LOGS_GEN.load(Ordering::SeqCst) == generation,
+                || LOGS.is(generation),
                 |parts| emit(json!({"type": "k8slogs", "key": flush_key, "parts": parts}).to_string()),
                 || emit(json!({"type": "k8slogs-end", "key": flush_key}).to_string()),
             );
@@ -433,16 +270,13 @@ fn logs(ns: String, pod: String, container: String, previous: bool) {
             match r.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if LOGS_GEN.load(Ordering::SeqCst) != generation || tx.send((false, buf[..n].to_vec())).is_err() {
+                    if !LOGS.is(generation) || tx.send((false, buf[..n].to_vec())).is_err() {
                         break;
                     }
                 }
             }
         }
-        // Ended by itself: its pid may be another process's soon.
-        if LOGS_GEN.load(Ordering::SeqCst) == generation {
-            LOGS_PID.lock().unwrap_or_else(|e| e.into_inner()).take();
-        }
+        LOGS.ended(generation);
     });
 }
 
@@ -454,14 +288,9 @@ fn kill(pid: u32) {
     });
 }
 
-pub(super) fn stop_logs() {
-    LOGS_GEN.fetch_add(1, Ordering::SeqCst);
-    if let Some(pid) = LOGS_PID.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        kill(pid);
-    }
-    if let Some(s) = LOGS.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        let _ = s.shutdown(std::net::Shutdown::Both);
-    }
+/// Ends the pod log on the page; the generation of the next.
+pub(super) fn stop_logs() -> u64 {
+    LOGS.stop()
 }
 
 #[cfg(test)]
@@ -473,7 +302,7 @@ mod tests {
         if std::env::var_os("KIRI_LIVE_K8S").is_none() {
             return;
         }
-        let v = super::read_lists();
+        let v = super::lists::read_lists();
         assert_eq!((v["state"].as_str(), v["ready"].as_bool()), (Some("running"), Some(true)), "{v}");
         let pods = v["pods"].as_array().unwrap();
         assert!(pods.iter().any(|p| p["ns"] == "kube-system" && p["name"].as_str().unwrap().starts_with("coredns")), "{pods:?}");

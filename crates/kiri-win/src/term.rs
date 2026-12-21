@@ -20,11 +20,9 @@ use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
-#[path = "../../kiri/src/ui/termwire.rs"]
-mod termwire;
-use termwire::Shell;
+use crate::termwire::{self, Shell};
 
-pub use termwire::{COPY_MAX, paste as paste_event, web_link};
+pub use crate::termwire::{COPY_MAX, paste as paste_event, web_link};
 
 /// A pseudo console, closed once: by the page closing it, or after its
 /// shell exits.

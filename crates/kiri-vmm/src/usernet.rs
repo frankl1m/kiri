@@ -979,11 +979,6 @@ impl NetHost {
         self.state().rx_frames.push_front(frame);
     }
 
-    /// Whether frames are waiting for the guest.
-    pub fn has_rx(&self) -> bool {
-        !self.state().rx_frames.is_empty()
-    }
-
     /// An Ethernet frame the guest sent.
     pub fn from_guest(&self, frame: &[u8]) {
         self.state().handle_tx_frame(frame);

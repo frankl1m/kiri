@@ -5,6 +5,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 /// A loop device over a file and the folder it is mounted on; both are let go
 /// when it is dropped.
@@ -69,13 +70,12 @@ impl LoopMountGuard {
     pub fn umount(&mut self) {
         if self.mounted {
             let mnt_c = super::sys::cstr(&self.mnt).unwrap();
-            assert_eq!(
-                unsafe { libc::umount2(mnt_c.as_ptr(), 0) },
-                0,
-                "umount {}: {}",
-                self.mnt.display(),
-                io::Error::last_os_error()
-            );
+            let until = Instant::now() + Duration::from_secs(5);
+            while unsafe { libc::umount2(mnt_c.as_ptr(), 0) } != 0 {
+                let e = io::Error::last_os_error();
+                assert!(e.raw_os_error() == Some(libc::EBUSY) && Instant::now() < until, "umount {}: {e}", self.mnt.display());
+                std::thread::sleep(Duration::from_millis(20));
+            }
             self.mounted = false;
         }
     }
@@ -117,4 +117,25 @@ pub fn format_ext4(img: &Path, size_bytes: u64, args: &[&str]) {
         .output()
         .unwrap();
     assert!(out.status.success(), "mkfs.ext4 failed: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A child another test starts holds this process's open files until it runs its
+/// own program, so a file closed here can keep the mount busy for a moment.
+#[test]
+fn a_child_that_holds_a_file_for_a_moment_does_not_fail_the_unmount() {
+    if unsafe { libc::geteuid() } != 0 || super::sys::in_user_namespace() || !Path::new("/dev/loop-control").exists() {
+        return;
+    }
+    let base = std::env::temp_dir().join(format!("kiri-looptest-{}", std::process::id()));
+    fs::create_dir_all(&base).unwrap();
+    let img = base.join("a.img");
+    format_ext4(&img, 16 << 20, &[]);
+    let mut guard = LoopMountGuard::attach(&img, base.join("mnt"));
+    guard.mount_ext4();
+    let held = fs::File::create(guard.mnt.join("held")).unwrap();
+    let mut child = Command::new("sleep").arg("0.3").stdin(held).spawn().unwrap();
+    guard.umount();
+    child.wait().unwrap();
+    drop(guard);
+    let _ = fs::remove_dir_all(&base);
 }

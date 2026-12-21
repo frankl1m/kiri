@@ -68,11 +68,6 @@ pub fn kill_verified_pgid(pgid: u32, expected_starttime: u64) -> bool {
 /// When `only_ids` is `Some(ids)`, only cleans up pods present in that startup
 /// snapshot so a brand-new `RunPodSandbox` arriving concurrently right after
 /// adoption is never torn down mid-CNI-ADD.
-#[allow(dead_code)]
-pub fn cleanup_creating_pods(ctx: &Ctx) -> usize {
-    cleanup_creating_pods_in(ctx, None)
-}
-
 pub fn cleanup_creating_pods_in(ctx: &Ctx, only_ids: Option<&HashSet<String>>) -> usize {
     let creating: Vec<_> = ctx
         .cri

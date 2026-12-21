@@ -1,4 +1,4 @@
-//! Host names a plugin may have the window open.
+//! What a plugin may be called, and the host names it may have the window open.
 
 /// A public DNS host name: at least two lowercase a-z/0-9/"-" labels with no
 /// leading or trailing "-", a last label of at least two a-z letters or an
@@ -31,4 +31,9 @@ pub fn public_host(s: &str) -> bool {
         && !matches!(tld, "localdomain" | "localhost" | "local" | "internal" | "lan" | "home" | "corp")
         && s != "home.arpa"
         && !s.ends_with(".home.arpa")
+}
+
+/// A plugin's id: `a-z 0-9 -`, starting with a letter or digit: an id safe as a file name.
+pub fn valid_plugin_id(s: &str) -> bool {
+    (2..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') && !s.starts_with('-') && !s.ends_with('-')
 }

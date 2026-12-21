@@ -171,19 +171,6 @@ pub fn error_to_json(e: &Error) -> Value {
     json!({ "kind": kind, "message": message })
 }
 
-/// Decodes [`Error`] from `{"kind": ..., "message": ...}`.
-#[allow(dead_code)]
-pub fn error_from_json(v: &Value) -> Error {
-    let msg = v["message"].as_str().unwrap_or("rpc error").to_owned();
-    match v["kind"].as_str() {
-        Some("not_found") => Error::NotFound(msg),
-        Some("refused") => Error::Refused(msg),
-        Some("mismatch") => Error::Mismatch(msg),
-        Some("unsupported") => Error::Unsupported(msg),
-        _ => Error::Io(io::Error::other(msg)),
-    }
-}
-
 /// Cooperative cancellation token for a build or step.
 #[derive(Debug, Clone, Default)]
 pub struct Cancel(Arc<CancelState>);

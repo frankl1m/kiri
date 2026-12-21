@@ -1324,7 +1324,7 @@ fn step_layer(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::Re
             return reply_error(conn, &format!("layer {d} is not unpacked"));
         }
         let h = super::layers::hex(d)?;
-        // As mount_rootfs: overlayfs refuses a folder listed twice.
+        // As mount_rootfs_opts_userns: overlayfs refuses a folder listed twice.
         if !lowers.contains(&h) {
             lowers.push(h);
         }
@@ -1341,7 +1341,7 @@ fn step_layer(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::Re
                 sys::check(libc::unshare(libc::CLONE_NEWNS) as _, "unshare")?;
             }
             sys::mount(c"none", c"/", c"", libc::MS_REC | libc::MS_PRIVATE, None)?;
-            // Relative to the layer store, as mount_rootfs keeps the option short.
+            // Relative to the layer store, as mount_rootfs_opts_userns keeps the option short.
             std::env::set_current_dir(&paths.layers)?;
             let lowers: Vec<String> = lowers.iter().map(|l| l.to_string()).collect();
             sys::mount_overlay(&below, &lowers, ",index=off,redirect_dir=nofollow,metacopy=off", libc::MS_RDONLY)?;
