@@ -131,20 +131,33 @@ pub fn valid_distro_name(name: &str) -> bool {
         && !name.bytes().any(|b| b.is_ascii_control())
 }
 
-/// Decodes `wsl.exe` output (UTF-16LE with or without BOM, or UTF-8),
-/// dropping any leading BOM and NUL bytes.
+/// WSL's own messages are UTF-16LE, in the language of the Windows it runs
+/// on; what a Linux program prints through wsl.exe is UTF-8. WSL's UTF-16
+/// always has ASCII in it (its `Wsl/...` error codes, CRLFs, spaces), whose
+/// units carry a NUL high byte at an odd offset; UTF-8 text has none. So a
+/// byte-order mark, or such NULs in at least a quarter of the units, reads
+/// as UTF-16LE, and anything else as UTF-8. UTF-16 with no ASCII and no BOM
+/// at all is the one thing this cannot tell from UTF-8. NULs and a leading
+/// BOM are dropped either way.
 pub fn wsl_text(bytes: &[u8]) -> String {
     let (bytes, bom) = bytes.strip_prefix(&[0xFF, 0xFE]).map_or((bytes, false), |rest| (rest, true));
-    let units = bytes.len() / 2;
-    let ascii = bytes.as_chunks::<2>().0.iter().filter(|&&[lo, hi]| lo != 0 && hi == 0).count();
-    let looks_utf16 = ascii >= 2 && ascii * 4 >= units;
-    let text = if bom || looks_utf16 {
+    let text = if bom || looks_utf16(bytes) {
+        // Output cut short mid-unit leaves a lone byte: half a code unit, dropped.
         let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|&p| u16::from_le_bytes(p)).collect();
         String::from_utf16_lossy(&units)
     } else {
         String::from_utf8_lossy(bytes).into_owned()
     };
     text.trim_start_matches('\u{feff}').replace('\0', "")
+}
+
+/// Whether `bytes` (no BOM) has the odd-offset NULs of UTF-16LE ASCII units
+/// in at least a quarter of its units. Two at least: a stray NUL in short
+/// UTF-8 is not UTF-16.
+fn looks_utf16(bytes: &[u8]) -> bool {
+    let units = bytes.len() / 2;
+    let ascii = bytes.as_chunks::<2>().0.iter().filter(|&&[lo, hi]| lo != 0 && hi == 0).count();
+    ascii >= 2 && ascii * 4 >= units
 }
 
 /// Whether `distro` is an existing user WSL distro that also runs Kiri's

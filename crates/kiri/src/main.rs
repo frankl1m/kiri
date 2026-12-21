@@ -64,7 +64,7 @@ mod daemon {
 mod diag;
 #[cfg(any(unix, windows))]
 mod docker;
-#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "window"), windows, test))]
+#[cfg(any(unix, windows))]
 #[cfg_attr(not(any(target_os = "macos", all(target_os = "linux", feature = "window"))), allow(dead_code))]
 mod dockerctx;
 // `kiri doctor`: whether this installation works (Windows: docker here, the engine in WSL).

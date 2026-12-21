@@ -78,7 +78,7 @@ pub fn run(autostart: bool, view: Option<String>) -> io::Result<()> {
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
 
     set_appearance(prefs()["theme"].as_str().unwrap_or("system"));
-    super::seed_last_seen();
+    super::last_seen();
     app.setMainMenu(Some(&main_menu(mtm)));
     status_item(mtm, &delegate);
     let window = make_window(mtm, tx, autostart, view)?;

@@ -230,28 +230,15 @@ fn use_service_daemon() -> bool {
         && crate::client::alive()
 }
 
-#[cfg(unix)]
-fn query_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
-}
-
 #[cfg(target_os = "linux")]
 fn daemon_history(name: &str) -> io::Result<Value> {
-    crate::client::get(&format!("/kiri/images/scans?name={}", query_escape(name)))
+    crate::client::get(&format!("/kiri/images/scans?name={}", kiri_common::url::escape_query(name)))
 }
 
 #[cfg(unix)]
 fn daemon_scan(name: &str, progress: &mut dyn FnMut(&str, u8)) -> io::Result<Value> {
     let mut end = None;
-    let status = crate::client::post_lines_unbounded(&format!("/kiri/images/scan?name={}", query_escape(name)), |v| {
+    let status = crate::client::post_lines_unbounded(&format!("/kiri/images/scan?name={}", kiri_common::url::escape_query(name)), |v| {
         if let Some(phase) = v["phase"].as_str() {
             progress(phase, v["pct"].as_u64().unwrap_or(0).min(100) as u8);
         } else if let Some(e) = v["error"].as_str() {

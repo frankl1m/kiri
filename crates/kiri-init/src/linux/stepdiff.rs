@@ -300,7 +300,7 @@ impl Stubs {
             // Found inside `upper` with no symlink on the way: a stub whose
             // folder is no longer a folder is no stub to remove.
             let Some((dir, name)) = in_upper(&root, rel)? else { continue };
-            let before = fstat(dir.as_raw_fd())?;
+            let before = sys::fstat(dir.as_raw_fd())?;
             let at = super::inroot::at_path(std::os::fd::AsFd::as_fd(&dir), &name);
             match lstat_at(dir.as_raw_fd(), &name) {
                 Ok(m) if m.st_mode & libc::S_IFMT == libc::S_IFDIR => super::rmtree::remove_all(Path::new(OsStr::from_bytes(at.to_bytes())))?,
@@ -354,13 +354,6 @@ fn in_upper(root: &OwnedFd, rel: &[u8]) -> io::Result<Option<(OwnedFd, CString)>
         Err(e) if matches!(e.kind(), io::ErrorKind::NotADirectory | io::ErrorKind::NotFound) || e.to_string().ends_with("(os error 40)") => Ok(None),
         Err(e) => Err(e),
     }
-}
-
-fn fstat(fd: RawFd) -> io::Result<libc::stat> {
-    // SAFETY: fstat of a valid descriptor (O_PATH ones too) into a zeroed stat.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    sys::check(unsafe { libc::fstat(fd, &mut st) } as _, "stat")?;
-    Ok(st)
 }
 
 fn lstat_at(dir: RawFd, name: &std::ffi::CStr) -> io::Result<libc::stat> {

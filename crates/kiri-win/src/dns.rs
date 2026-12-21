@@ -8,7 +8,10 @@ use std::io;
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const SUFFIX: &str = "kiri.local";
+use kiri_common::dns::SUFFIX;
+
+/// How long an answer may be kept, in seconds.
+const TTL: u32 = 5;
 /// Where Windows keeps local NRPT rules.
 const RULES: &str = r"HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig";
 
@@ -30,7 +33,7 @@ pub fn start() -> io::Result<()> {
         let mut buf = [0u8; 512];
         loop {
             let Ok((n, from)) = socket.recv_from(&mut buf) else { continue };
-            if let Some(reply) = answer(&buf[..n]) {
+            if let Some(reply) = kiri_common::dns::answer(&buf[..n], TTL) {
                 let _ = socket.send_to(&reply, from);
             }
         }
@@ -77,46 +80,6 @@ fn bind_exclusive() -> io::Result<UdpSocket> {
     }
 }
 
-/// The reply to one query: 127.0.0.1 for an A record under kiri.local, no
-/// records for its other types, and REFUSED for any other name.
-fn answer(q: &[u8]) -> Option<Vec<u8>> {
-    if q.len() < 12 || q[2] & 0x80 != 0 || u16::from_be_bytes([q[4], q[5]]) != 1 {
-        return None;
-    }
-    // The question: labels, then type and class.
-    let mut i = 12;
-    let mut labels = Vec::new();
-    loop {
-        let len = *q.get(i)? as usize;
-        i += 1;
-        if len == 0 {
-            break;
-        }
-        if len > 63 {
-            return None;
-        }
-        labels.push(String::from_utf8_lossy(q.get(i..i + len)?).to_ascii_lowercase());
-        i += len;
-    }
-    let qtype = u16::from_be_bytes([*q.get(i)?, *q.get(i + 1)?]);
-    let question = q.get(12..i + 4)?;
-    let name = labels.join(".");
-    let ours = name == SUFFIX || name.ends_with(&format!(".{SUFFIX}"));
-    let a = ours && qtype == 1;
-    let mut r = Vec::with_capacity(question.len() + 28);
-    r.extend_from_slice(&q[0..2]);
-    // Response, the query's opcode and RD, authoritative; REFUSED if not ours.
-    r.push(0x80 | (q[2] & 0x79) | 0x04);
-    r.push(if ours { 0 } else { 5 });
-    r.extend_from_slice(&[0, 1, 0, u8::from(a), 0, 0, 0, 0]);
-    r.extend_from_slice(question);
-    if a {
-        // The name (a pointer to the question's), A, IN, TTL 5 s, 127.0.0.1.
-        r.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 5, 0, 4, 127, 0, 0, 1]);
-    }
-    Some(r)
-}
-
 /// Whether Windows sends `.kiri.local` lookups here.
 pub fn installed() -> bool {
     let mut cmd = crate::win::tool("reg");
@@ -146,33 +109,5 @@ pub fn install(on: bool) -> io::Result<()> {
         // As before: a declined approval, or anything else that kept it from starting.
         Ok(2) | Err(_) => Err(io::Error::other("canceled")),
         Ok(_) => Err(io::Error::other(format!("the DNS rule could not be {}", if on { "added" } else { "removed" }))),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    fn query(name: &str, qtype: u16) -> Vec<u8> {
-        let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
-        for l in name.split('.') {
-            q.push(l.len() as u8);
-            q.extend_from_slice(l.as_bytes());
-        }
-        q.push(0);
-        q.extend_from_slice(&qtype.to_be_bytes());
-        q.extend_from_slice(&[0, 1]);
-        q
-    }
-
-    #[test]
-    fn answers_kiri_local_only() {
-        let r = super::answer(&query("Web.Kiri.Local", 1)).unwrap();
-        assert_eq!(&r[0..2], &[0x12, 0x34]);
-        assert_eq!(r[3] & 0x0f, 0);
-        assert_eq!(&r[r.len() - 4..], &[127, 0, 0, 1]);
-        let aaaa = super::answer(&query("web.kiri.local", 28)).unwrap();
-        assert_eq!(u16::from_be_bytes([aaaa[6], aaaa[7]]), 0);
-        let other = super::answer(&query("example.com", 1)).unwrap();
-        assert_eq!(other[3] & 0x0f, 5);
-        assert!(super::answer(&query("evil.kiri.local.example.com", 1)).unwrap()[3] & 0x0f == 5);
     }
 }

@@ -3570,35 +3570,12 @@ fn prepare_bind_source_at(
     Ok(())
 }
 
-/// Validates `VolumeOptions.Subpath` against Go's `filepath.IsLocal` rules
-/// plus separator and wire control-character guards:
-/// - must be relative (no leading `/`)
-/// - no Windows backslashes or NUL/tab/CR/LF control characters
-/// - no `..` path traversal segment that escapes above the volume root
+/// `VolumeOptions.Subpath` has to stay within its volume.
 fn validate_volume_subpath(subpath: &str) -> Result<(), Error> {
-    let bad = || {
-        Error::BadRequest(format!(
-            "invalid subpath {subpath:?}: subpath must be relative and within the volume"
-        ))
-    };
-    if subpath.is_empty()
-        || subpath.starts_with('/')
-        || subpath.bytes().any(|b| matches!(b, b'\\' | b'\0' | b'\t' | b'\n' | b'\r'))
-    {
-        return Err(bad());
+    if kiri_common::path::local_subpath(subpath) {
+        return Ok(());
     }
-    let mut depth = 0usize;
-    for seg in subpath.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => match depth.checked_sub(1) {
-                Some(d) => depth = d,
-                None => return Err(bad()),
-            },
-            _ => depth += 1,
-        }
-    }
-    Ok(())
+    Err(Error::BadRequest(format!("invalid subpath {subpath:?}: subpath must be relative and within the volume")))
 }
 
 /// `-v`, `--mount`, `--tmpfs`, `--volumes-from`, `-v /path` and the image's

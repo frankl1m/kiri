@@ -340,13 +340,9 @@ pub fn download(name: String, path: String) {
     });
 }
 
-fn escape(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
-}
-
 /// One regular file's contents, from the archive API's tar.
 fn read_file(container: &str, file: &str) -> std::io::Result<Vec<u8>> {
-    let r = client::request("GET", &format!("/containers/{container}/archive?path={}", escape(file)), None)?;
+    let r = client::request("GET", &format!("/containers/{container}/archive?path={}", crate::engine::path_escape(file)), None)?;
     if !r.ok() {
         return Err(std::io::Error::other(r.error()));
     }

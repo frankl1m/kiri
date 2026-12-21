@@ -2327,21 +2327,6 @@ const UNPACK_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const UNPACK_QUEUE_CHUNKS: usize = 512;
 const UNPACK_QUEUE_BYTES: usize = 8 << 20;
 
-fn set_unpack_timeouts(fd: std::os::fd::RawFd, timeout: Duration) -> io::Result<()> {
-    let tv = libc::timeval {
-        tv_sec: timeout.as_secs() as _,
-        tv_usec: timeout.subsec_micros() as _,
-    };
-    let len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
-    for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
-        // SAFETY: `tv` is valid for the call and `fd` is an owned socket descriptor.
-        if unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, opt, (&tv as *const libc::timeval).cast(), len) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(())
-}
-
 impl kiri_image::registry::LayerTee for GuestUnpack<'_> {
     fn open(&self, layer: &kiri_image::Layer) -> Option<Box<dyn kiri_image::registry::LayerSink>> {
         use std::os::fd::AsRawFd;
@@ -2355,7 +2340,7 @@ impl kiri_image::registry::LayerTee for GuestUnpack<'_> {
         let pin = self.engine.pin_layers_owned(std::slice::from_ref(&layer.digest));
         self.pins.lock().unwrap_or_else(|e| e.into_inner()).push(pin);
         let stream = vm.connect(kiri_proto::COPY_PORT).ok()?;
-        set_unpack_timeouts(stream.fd.as_raw_fd(), UNPACK_IO_TIMEOUT).ok()?;
+        super::ports::set_timeouts(stream.fd.as_raw_fd(), UNPACK_IO_TIMEOUT).ok()?;
         let f = std::fs::File::from(stream.fd.try_clone().ok()?);
         let mut header = Vec::new();
         kiri_proto::encode_copy::<&str>(
@@ -17651,7 +17636,7 @@ mod unpack_answer_tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = kiri_image::Store::open(&dir).unwrap();
         let (host_sock, _stalled_peer) = UnixStream::pair().unwrap();
-        super::set_unpack_timeouts(host_sock.as_raw_fd(), super::UNPACK_IO_TIMEOUT).unwrap();
+        crate::daemon::ports::set_timeouts(host_sock.as_raw_fd(), super::UNPACK_IO_TIMEOUT).unwrap();
         let f = std::fs::File::from(OwnedFd::from(host_sock));
 
         let mut sink = super::UnpackSink::spawn(
@@ -17694,7 +17679,7 @@ mod unpack_answer_tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = kiri_image::Store::open(&dir).unwrap();
         let (host_sock, mut guest_sock) = UnixStream::pair().unwrap();
-        super::set_unpack_timeouts(host_sock.as_raw_fd(), super::UNPACK_IO_TIMEOUT).unwrap();
+        crate::daemon::ports::set_timeouts(host_sock.as_raw_fd(), super::UNPACK_IO_TIMEOUT).unwrap();
         let f = std::fs::File::from(OwnedFd::from(host_sock));
 
         let digest = "sha256:966f707b259aa61fc53a7ec930c3a880e250cfd3be3b2eee35fbb827ab67336a";

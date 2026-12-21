@@ -72,13 +72,6 @@ impl From<&libc::stat> for Meta {
     }
 }
 
-fn stat_fd(fd: RawFd) -> io::Result<libc::stat> {
-    // SAFETY: fstat into a zeroed stat.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    sys::check(unsafe { libc::fstat(fd, &mut st) } as _, "stat")?;
-    Ok(st)
-}
-
 /// Whether `fd` is on one of the kernel's own filesystems: proc, sysfs and
 /// what is mounted under them (cgroup, debugfs, tracefs, securityfs, bpf,
 /// pstore, configfs, binfmt_misc, fusectl), devpts and mqueue.
@@ -107,7 +100,7 @@ fn open_shown(root: RawFd, path: &str, flags: i32) -> io::Result<OwnedFd> {
 pub fn stat(rootfs: &Path, path: &str) -> io::Result<Meta> {
     let root = root_of(rootfs)?;
     let fd = open_shown(root.as_raw_fd(), path, libc::O_PATH | libc::O_NOFOLLOW)?;
-    Ok(Meta::from(&stat_fd(fd.as_raw_fd())?))
+    Ok(Meta::from(&sys::fstat(fd.as_raw_fd())?))
 }
 
 /// Where the link `path` points, as it says it.
@@ -127,7 +120,7 @@ pub fn read_link(rootfs: &Path, path: &str, buf: &mut Vec<u8>) -> io::Result<()>
 pub fn list(rootfs: &Path, path: &str) -> io::Result<Vec<(String, Meta)>> {
     let root = root_of(rootfs)?;
     let dir = open_shown(root.as_raw_fd(), path, libc::O_RDONLY | libc::O_DIRECTORY)?;
-    let dev = stat_fd(dir.as_raw_fd())?.st_dev;
+    let dev = sys::fstat(dir.as_raw_fd())?.st_dev;
     let mut out = Vec::new();
     // /proc/self/fd/N names the directory we already resolved safely.
     for entry in std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
@@ -169,7 +162,7 @@ pub fn list(rootfs: &Path, path: &str) -> io::Result<Vec<(String, Meta)>> {
 pub fn read(rootfs: &Path, path: &str, offset: u64, len: usize, buf: &mut Vec<u8>) -> io::Result<()> {
     let root = root_of(rootfs)?;
     let found = open_shown(root.as_raw_fd(), path, libc::O_PATH)?;
-    if stat_fd(found.as_raw_fd())?.st_mode & libc::S_IFMT != libc::S_IFREG {
+    if sys::fstat(found.as_raw_fd())?.st_mode & libc::S_IFMT != libc::S_IFREG {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
     }
     // The file found, opened by its descriptor: no path is resolved again.

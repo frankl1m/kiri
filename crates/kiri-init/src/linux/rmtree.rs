@@ -32,6 +32,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use super::sys::{MountId, mount_id, mount_id_at, same_mount};
+
 /// Default `.trash` directory on the guest data filesystem (`/var/lib/kiri/.trash`).
 pub const DATA_TRASH: &str = "/var/lib/kiri/.trash";
 
@@ -66,8 +68,6 @@ const SUB_ANCHORS: usize = 16;
 const PASSES: usize = 4;
 /// Maximum entries visited in a single pass.
 const PASS_ENTRIES: u64 = 1 << 26;
-
-type MountId = (libc::dev_t, Option<u64>);
 
 struct Dir {
     dir: *mut libc::DIR,
@@ -153,47 +153,9 @@ fn fstatat_nofollow(dir: RawFd, name: &CStr) -> io::Result<libc::stat> {
     Ok(st)
 }
 
-/// Mount ID of `fd` from `statx(STATX_MNT_ID)` (Linux 5.8+); `None` if unsupported.
-fn mount_id_fd(fd: RawFd) -> Option<u64> {
-    // SAFETY: `statx` is plain data; `AT_EMPTY_PATH` queries `fd` itself.
-    unsafe {
-        let mut stx: libc::statx = std::mem::zeroed();
-        let ret = libc::syscall(
-            libc::SYS_statx,
-            libc::c_long::from(fd),
-            c"".as_ptr(),
-            libc::c_long::from(libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW),
-            libc::c_long::from(libc::STATX_MNT_ID),
-            &mut stx as *mut libc::statx,
-        );
-        (ret == 0 && stx.stx_mask & libc::STATX_MNT_ID != 0).then_some(stx.stx_mnt_id)
-    }
-}
-
-/// Mount ID of `(dir, name)` without following symlinks (`statx` on Linux 5.8+).
-fn mount_id_at(dir: RawFd, name: &CStr) -> Option<u64> {
-    // SAFETY: `statx` is plain data; `AT_SYMLINK_NOFOLLOW` inspects `name` itself.
-    unsafe {
-        let mut stx: libc::statx = std::mem::zeroed();
-        let ret = libc::syscall(
-            libc::SYS_statx,
-            libc::c_long::from(dir),
-            name.as_ptr(),
-            libc::c_long::from(libc::AT_SYMLINK_NOFOLLOW),
-            libc::c_long::from(libc::STATX_MNT_ID),
-            &mut stx as *mut libc::statx,
-        );
-        (ret == 0 && stx.stx_mask & libc::STATX_MNT_ID != 0).then_some(stx.stx_mnt_id)
-    }
-}
-
 fn mount_of(fd: RawFd) -> io::Result<(libc::stat, MountId)> {
     let st = fstat(fd)?;
-    Ok((st, (st.st_dev, mount_id_fd(fd))))
-}
-
-fn same_mount(a: MountId, b: MountId) -> bool {
-    a.0 == b.0 && !matches!((a.1, b.1), (Some(x), Some(y)) if x != y)
+    Ok((st, (st.st_dev, mount_id(fd))))
 }
 
 fn mount_err(name: &CStr) -> io::Error {
@@ -853,7 +815,7 @@ fn spawn_trash_reaper(trash_dir: &Path) -> io::Result<libc::pid_t> {
                 libc::sigprocmask(libc::SIG_SETMASK, &empty_mask, std::ptr::null_mut());
                 libc::prctl(libc::PR_SET_NAME, c"kiri-trash".as_ptr());
             }
-            let ok = close_trash_worker_fds(&ranges);
+            let ok = super::sys::close_fds(&ranges);
             let byte = [if ok { b'1' } else { b'0' }];
             // SAFETY: writing one readiness byte to our owned pipe before closing it.
             unsafe {
@@ -893,36 +855,6 @@ fn spawn_trash_reaper(trash_dir: &Path) -> io::Result<libc::pid_t> {
             Ok(pid)
         }
     }
-}
-
-fn close_trash_worker_fds(ranges: &[(libc::c_uint, libc::c_uint)]) -> bool {
-    for &(first, last) in ranges {
-        // SAFETY: closing unused inherited descriptors in the forked worker.
-        if unsafe { libc::syscall(libc::SYS_close_range, first, last, 0) } == 0 {
-            continue;
-        }
-        if io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS) {
-            return false;
-        }
-        let high = fs::read_dir("/proc/self/fd")
-            .ok()
-            .and_then(|list| {
-                list.flatten()
-                    .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<libc::c_uint>().ok()))
-                    .max()
-            })
-            .or_else(|| {
-                // SAFETY: sysconf takes no pointers.
-                let max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
-                (max > 0).then_some((max.min(1 << 20) as libc::c_uint).saturating_sub(1))
-            });
-        let Some(high) = high else { return false };
-        for fd in first..=last.min(high) {
-            // SAFETY: closing individual unused descriptors on pre-5.9 kernels.
-            unsafe { libc::close(fd as RawFd) };
-        }
-    }
-    true
 }
 
 fn reap_trash_loop(trash_dir: &Path) {
@@ -1301,7 +1233,7 @@ mod tests {
             libc::O_RDONLY | libc::O_DIRECTORY,
         )
         .unwrap();
-        if mount_id_fd(top_fd.as_raw_fd()).is_some() {
+        if mount_id(top_fd.as_raw_fd()).is_some() {
             let bind_src = d.join("bind_src");
             fs::create_dir_all(&bind_src).unwrap();
             fs::write(bind_src.join("bind_kept"), "1").unwrap();

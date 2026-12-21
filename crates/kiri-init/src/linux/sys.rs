@@ -96,6 +96,100 @@ pub fn check(ret: libc::c_long, what: &str) -> io::Result<libc::c_long> {
     Ok(ret)
 }
 
+pub fn fstat(fd: RawFd) -> io::Result<libc::stat> {
+    // SAFETY: fstat of a valid descriptor (O_PATH ones too) into a zeroed stat.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    check(unsafe { libc::fstat(fd, &mut st) } as _, "stat")?;
+    Ok(st)
+}
+
+pub fn sockaddr(ip: [u8; 4], port: u16) -> libc::sockaddr_in {
+    // SAFETY: sockaddr_in is plain data; all-zero is valid.
+    let mut a: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    a.sin_family = libc::AF_INET as libc::sa_family_t;
+    a.sin_port = port.to_be();
+    a.sin_addr.s_addr = u32::from_ne_bytes(ip);
+    a
+}
+
+/// A filesystem's device, and its mount's ID where the kernel tells it.
+pub type MountId = (libc::dev_t, Option<u64>);
+
+/// The ID of the mount `fd` is on; `None` when the kernel can't say.
+pub fn mount_id(fd: RawFd) -> Option<u64> {
+    statx_mount_id(fd, c"", libc::AT_EMPTY_PATH)
+}
+
+/// The mount ID of `name` in `dir`, a link itself and not what it points to.
+pub fn mount_id_at(dir: RawFd, name: &CStr) -> Option<u64> {
+    statx_mount_id(dir, name, 0)
+}
+
+/// From statx (Linux 5.8+). The raw syscall, as musl before 1.2.5 has no wrapper.
+fn statx_mount_id(dir: RawFd, name: &CStr, flags: libc::c_int) -> Option<u64> {
+    // SAFETY: statx is plain data (all-zero is valid); the kernel fills it
+    // for a valid descriptor and a NUL-terminated name.
+    unsafe {
+        let mut stx: libc::statx = std::mem::zeroed();
+        let ret = libc::syscall(
+            libc::SYS_statx,
+            // Full-width arguments: a variadic call leaves the top half of
+            // a narrower one unspecified.
+            libc::c_long::from(dir),
+            name.as_ptr(),
+            libc::c_long::from(flags | libc::AT_SYMLINK_NOFOLLOW),
+            libc::c_long::from(libc::STATX_MNT_ID),
+            &mut stx as *mut libc::statx,
+        );
+        (ret == 0 && stx.stx_mask & libc::STATX_MNT_ID != 0).then_some(stx.stx_mnt_id)
+    }
+}
+
+/// Whether two directories are on the same mount: the same device, and the
+/// same mount ID when both have one.
+pub fn same_mount(a: MountId, b: MountId) -> bool {
+    a.0 == b.0 && !matches!((a.1, b.1), (Some(x), Some(y)) if x != y)
+}
+
+/// Closes every descriptor in `ranges` (from [`close_ranges`], made before
+/// the fork) in a forked child, which must hold none of the agent's
+/// (another container's pipes, the agent's own sockets). Without
+/// close_range (before Linux 5.9) each one up to the highest open is
+/// closed. False when that cannot be done or found: the caller then does
+/// not serve.
+pub fn close_fds(ranges: &[(libc::c_uint, libc::c_uint)]) -> bool {
+    for &(first, last) in ranges {
+        // SAFETY: closing descriptors of this process, which owns no Rust
+        // object for them any more (the child never returns).
+        if unsafe { libc::syscall(libc::SYS_close_range, first, last, 0) } == 0 {
+            continue;
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS) {
+            return false;
+        }
+        let Some(high) = highest_fd() else { return false };
+        for fd in first..=last.min(high) {
+            // SAFETY: as above; EBADF for one not open is fine.
+            unsafe { libc::close(fd as RawFd) };
+        }
+    }
+    true
+}
+
+/// The highest descriptor that may be open: from /proc/self/fd, else the
+/// descriptor limit, at most the kernel's own default ceiling (`nr_open`).
+fn highest_fd() -> Option<libc::c_uint> {
+    if let Ok(list) = std::fs::read_dir("/proc/self/fd") {
+        return list.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.parse().ok())).max();
+    }
+    // SAFETY: getrlimit into a local struct.
+    let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 || rl.rlim_cur == libc::RLIM_INFINITY {
+        return None;
+    }
+    Some(rl.rlim_cur.min(1 << 20) as libc::c_uint)
+}
+
 pub fn cstr(p: impl AsRef<Path>) -> io::Result<CString> {
     CString::new(p.as_ref().as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))

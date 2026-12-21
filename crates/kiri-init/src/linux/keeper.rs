@@ -26,6 +26,8 @@ use kiri_proto::{
 };
 use kiri_proto::{DAEMON_LOCK_FILE, Exited, KEEPER_PROTOCOL, KEEPER_ROOT, KeeperRecord, MAX_OUTPUT_CHUNK, Msg, Stream, is_valid_pod_id};
 
+pub use kiri_common::proc::starttime as proc_starttime;
+
 use super::container::{self, NetCtx, Paths, Process, Root};
 use super::net::Bridges;
 use super::outbox::{CONTROLLER_BUDGET, OUTPUT_FRAME_OVERHEAD, Outbox, READER_BUDGET};
@@ -170,29 +172,9 @@ impl KeeperLock {
     }
 }
 
-/// Ensures `root` (normally `/run/kiri-keeper`) exists as a 0700 directory
-/// owned by the effective uid, refusing symlinks or foreign-owned entries.
+/// The keepers' folder, private to this process's user.
 pub fn ensure_root(root: &Path) -> io::Result<()> {
-    match DirBuilder::new().mode(0o700).create(root) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
-    }
-    let md = std::fs::symlink_metadata(root)?;
-    if !md.file_type().is_dir() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{}: not a directory", root.display())));
-    }
-    let euid = effective_uid();
-    if md.uid() != euid {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("{}: owned by uid {}, expected {euid}", root.display(), md.uid()),
-        ));
-    }
-    if md.mode() & 0o077 != 0 {
-        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
+    kiri_common::proc::ensure_private_dir(root, effective_uid())
 }
 
 /// Creates `<root>/<pod_id>/` (0700) together with `procs/` and `c/`. Fails
@@ -401,29 +383,6 @@ pub fn record_is_live(rec: &KeeperRecord, require_root: bool) -> bool {
     };
     let owner_ok = !require_root || uid == 0 || is_test_self_exe(dev, ino);
     dev == rec.exe_dev && ino == rec.exe_ino && owner_ok
-}
-
-/// Field 22 (`starttime`) of `/proc/<pid>/stat`, returning `None` if the
-/// process does not exist or is a zombie/dead (`Z`/`X`).
-pub fn proc_starttime(pid: u32) -> Option<u64> {
-    if pid == 0 {
-        return None;
-    }
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    parse_stat_starttime(&stat)
-}
-
-fn parse_stat_starttime(stat: &str) -> Option<u64> {
-    // Format: `<pid> (<comm>) <state> <ppid> ... <starttime=field 22>`.
-    // Split on the LAST `)` because `comm` may contain spaces and `)`.
-    let tail = stat.rsplit_once(')')?.1;
-    let mut fields = tail.split_whitespace();
-    let state = fields.next()?;
-    if matches!(state, "Z" | "X" | "x") {
-        return None;
-    }
-    // `state` was field 3 (consumed); field 22 is 18 fields later.
-    fields.nth(18)?.parse().ok()
 }
 
 /// `(dev, ino, owner_uid)` from `stat("/proc/<pid>/exe")`.

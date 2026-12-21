@@ -241,9 +241,9 @@ fn stderr_for(mut cmd: Command, limit: std::time::Duration) -> io::Result<String
     Ok(String::from_utf8_lossy(&b).into_owned())
 }
 
-/// Kills `child` and what it started: docker runs buildx as a child of its
-/// own. As ui/compose.rs's, which the Windows build of this file can't reach.
-pub(crate) fn kill_tree(child: &mut std::process::Child) {
+/// Kills `child` and every process it started (its own process group; on
+/// Windows, its tree): docker runs buildx as a child of its own.
+pub(crate) fn kill_group(child: &mut std::process::Child) {
     #[cfg(unix)]
     if let Ok(pid) = i32::try_from(child.id()) {
         // SAFETY: a plain signal to the group this child leads (`process_group(0)`).
@@ -257,6 +257,11 @@ pub(crate) fn kill_tree(child: &mut std::process::Child) {
         let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &child.id().to_string()]).creation_flags(0x0800_0000).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
     }
     let _ = child.kill();
+}
+
+/// [`kill_group`], then waits for `child`.
+pub(crate) fn kill_tree(child: &mut std::process::Child) {
+    kill_group(child);
     let _ = child.wait();
 }
 

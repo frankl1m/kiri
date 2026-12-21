@@ -305,7 +305,7 @@ fn main() -> std::process::ExitCode {
         engine::send(engine::Cmd::Launch);
         update::start_background_recheck();
     }
-    engine::seed_last_seen();
+    engine::last_seen();
     let result = app::run(
         !background || setup,
         setup,

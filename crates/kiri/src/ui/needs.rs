@@ -29,7 +29,7 @@ pub struct Need {
 /// `{type: "needs", image, id, vars: [{name, alts, instead, why}]}`; no vars
 /// when the image needs nothing that Kiri can read, or can't be read.
 pub fn event(image: &str) -> String {
-    let id = client::get(&format!("/images/{}/json", esc(image))).ok().and_then(|v| v["Id"].as_str().map(str::to_owned)).unwrap_or_default();
+    let id = client::get(&format!("/images/{}/json", super::path_escape(image))).ok().and_then(|v| v["Id"].as_str().map(str::to_owned)).unwrap_or_default();
     let vars: Vec<Value> = probe(image)
         .unwrap_or_default()
         .into_iter()
@@ -39,7 +39,7 @@ pub fn event(image: &str) -> String {
 }
 
 fn probe(image: &str) -> io::Result<Vec<Need>> {
-    let info = client::get(&format!("/images/{}/json", esc(image)))?;
+    let info = client::get(&format!("/images/{}/json", super::path_escape(image)))?;
     let cfg = &info["Config"];
     let strs = |v: &Value| v.as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect::<Vec<_>>()).unwrap_or_default();
     let env = strs(&cfg["Env"]);
@@ -100,7 +100,7 @@ fn read_script(id: &str, path: &str, env: &[String], workdir: &str) -> Option<St
     };
     for mut p in candidates {
         for _ in 0..4 {
-            let Ok(r) = client::request("GET", &format!("/containers/{id}/archive?path={}", esc(&p)), None) else { break };
+            let Ok(r) = client::request("GET", &format!("/containers/{id}/archive?path={}", super::path_escape(&p)), None) else { break };
             if !r.ok() {
                 break;
             }
@@ -140,12 +140,6 @@ pub(super) fn first_entry(tar: &[u8]) -> Option<Entry> {
         }
     }
     None
-}
-
-/// For a URL path or query; `:` and `@` stay as they are, since Kiri's engine
-/// matches an image name without decoding them.
-pub(super) fn esc(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"/-._:@".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 /// One line of the script as the shell reads it: continuations joined, and

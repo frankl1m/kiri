@@ -687,7 +687,8 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
                 d.host_path
             )));
         }
-        let perms = check_device_permissions(&d.permissions)?;
+        let perms = super::cdi::device_perms(&d.permissions)
+            .ok_or_else(|| invalid(format!("device permissions {:?}: must be a non-empty subset of rwm", d.permissions)))?;
         devices.push(json!({"path": container_path, "type": "c"}));
         device_specs.push((d.host_path.clone(), container_path.to_owned(), perms));
     }
@@ -942,25 +943,6 @@ fn ensure_mount_propagation_in_mountinfo(resolved_path: &str, mountinfo: &str, r
         return Err(format!("path {resolved_path:?} is mounted on a private mount (requires shared or slave propagation)"));
     }
     Ok(())
-}
-
-/// Validates CRI `Device.permissions`: empty defaults to `"rwm"`, otherwise
-/// 1–3 unique characters from `{r, w, m}` (C1).
-#[allow(clippy::result_large_err)]
-fn check_device_permissions(raw: &str) -> Result<String, Status> {
-    if raw.is_empty() {
-        return Ok("rwm".to_owned());
-    }
-    let (mut r, mut w, mut m) = (false, false, false);
-    for ch in raw.chars() {
-        match ch {
-            'r' if !r => r = true,
-            'w' if !w => w = true,
-            'm' if !m => m = true,
-            _ => return Err(invalid(format!("device permissions {raw:?}: must be a non-empty subset of rwm"))),
-        }
-    }
-    Ok(raw.to_owned())
 }
 
 /// Validates a CRI `ContainerConfig.log_path` (must be relative, non-empty,

@@ -27,6 +27,7 @@ use std::time::SystemTime;
 use serde_json::{Value, json};
 
 use super::composetech as tech;
+use crate::builds::{kill_group, kill_tree};
 use crate::client;
 
 /// A docker CLI command that reaches Kiri: the shell makes it (DOCKER_HOST
@@ -2336,29 +2337,6 @@ fn run_ran(mut cmd: Command, input: Option<&str>, secs: u64) -> Ran {
     }
 }
 
-/// Kills `child` and every process it started (its own process group; on
-/// Windows, its tree).
-fn kill_group(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    if let Ok(pid) = i32::try_from(child.id()) {
-        // SAFETY: a plain signal to the group this child leads (`process_group(0)`).
-        unsafe {
-            libc::killpg(pid, libc::SIGKILL);
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &child.id().to_string()]).creation_flags(0x0800_0000).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-    }
-    let _ = child.kill();
-}
-
-fn kill_tree(child: &mut std::process::Child) {
-    kill_group(child);
-    let _ = child.wait();
-}
-
 /// compose.json: the files opened in the window and each project's own
 /// variables. Both live in one file and are written together, so saving
 /// either never drops the other.
@@ -3665,7 +3643,7 @@ fn running(p: &Project, containers: &Value) -> BTreeMap<String, Running> {
                 if image.is_empty() || image.starts_with("sha256:") {
                     return None;
                 }
-                client::get_background(&format!("/images/{}/json", super::needs::esc(&image))).ok().and_then(|i| i["Id"].as_str().map(str::to_owned))
+                client::get_background(&format!("/images/{}/json", super::path_escape(&image))).ok().and_then(|i| i["Id"].as_str().map(str::to_owned))
             })
             .clone();
         let image_id = Some(label("com.docker.compose.image")).filter(|s| !s.is_empty()).or_else(|| c["ImageID"].as_str().map(str::to_owned)).unwrap_or_default();
@@ -4690,7 +4668,7 @@ pub fn apply(cli: Cli, store: Store, name: &str, draft: &str, base: Option<&str>
         if let Some(s) = known.get(n) {
             return Some(s.clone());
         }
-        let c = client::get_background(&format!("/containers/{}/json", super::needs::esc(n))).ok()?;
+        let c = client::get_background(&format!("/containers/{}/json", super::path_escape(n))).ok()?;
         let labels = &c["Config"]["Labels"];
         let svc = labels[SERVICE].as_str().filter(|s| labels[PROJECT] == p.name.as_str() && !s.is_empty())?.to_owned();
         known.insert(n.to_owned(), svc.clone());
@@ -4942,7 +4920,7 @@ pub fn member_log_lines(entries: &[(&str, &[u8], bool)]) -> Vec<Value> {
 fn member_logs(p: &Project) -> Result<Vec<Value>, String> {
     let mut collected: Vec<(String, Vec<u8>, bool)> = Vec::new();
     for m in &p.members {
-        let id = super::needs::esc(&m.id);
+        let id = super::path_escape(&m.id);
         let tty = client::get_background(&format!("/containers/{id}/json")).is_ok_and(|v| v["Config"]["Tty"] == true);
         let r = client::request("GET", &format!("/containers/{id}/logs?stdout=1&stderr=1&timestamps=1&tail=200"), None).map_err(|e| e.to_string())?;
         if r.status == 404 {

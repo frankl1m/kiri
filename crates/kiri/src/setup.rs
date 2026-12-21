@@ -385,7 +385,7 @@ fn other_engine_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
-use kiri_common::sh::quote as sh_quote;
+use kiri_common::sh::{quote as sh_quote, xml_escape};
 
 fn validate_plist_path_arg<'a>(path: &'a Path, what: &str) -> io::Result<&'a str> {
     let Some(s) = path.to_str() else {
@@ -395,13 +395,6 @@ fn validate_plist_path_arg<'a>(path: &'a Path, what: &str) -> io::Result<&'a str
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{what} contains unsupported characters or is not absolute")));
     }
     Ok(s)
-}
-
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 fn docker_socket_plist_xml_for(ours: &Path, helper_path: &Path, app_id: &str) -> io::Result<String> {

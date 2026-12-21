@@ -204,7 +204,8 @@ fn local_offset(now: SystemTime) -> i64 {
 }
 
 // Howard Hinnant's civil date algorithms.
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
+/// Days since 1970 as a (year, month, day).
+pub(super) fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);

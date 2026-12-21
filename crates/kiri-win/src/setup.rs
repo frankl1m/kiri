@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::app::Handle;
 use crate::engine::{tr, trf};
+use crate::wslsync::wsl_text;
 
 /// A file setup downloads: what it is, from where, and what it must hash to.
 #[derive(Debug)]
@@ -126,14 +127,6 @@ pub(crate) fn dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Kiri")).unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Strips embedded UTF-16 NULs (`\0`), byte-order marks (`\u{feff}`), and
-/// surrounding whitespace from a persisted WSL distro name.
-pub(crate) fn clean_distro_name(raw: &str) -> Option<String> {
-    let cleaned: String = raw.chars().filter(|&c| c != '\0' && c != '\u{feff}').collect();
-    let trimmed = cleaned.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
-}
-
 fn saved_from(path: &Path) -> Saved {
     let Ok(bytes) = std::fs::read(path) else {
         return Saved::default();
@@ -143,7 +136,7 @@ fn saved_from(path: &Path) -> Saved {
         return Saved::default();
     };
     let raw_distro = s.distro.clone();
-    s.distro = s.distro.as_deref().and_then(clean_distro_name);
+    s.distro = s.distro.as_deref().and_then(kiri_common::host::clean_distro_name);
     if raw_distro != s.distro {
         // Best-effort self-heal of legacy NUL-contaminated setup.json files;
         // read-only or transient write errors are ignored so startup never fails.
@@ -177,12 +170,12 @@ fn clean_stale_downloads_in(root: &Path) {
 
 /// The WSL distro setup put the engine in, if it has.
 pub(crate) fn saved_distro() -> Option<String> {
-    saved().distro.as_deref().and_then(clean_distro_name)
+    saved().distro.as_deref().and_then(kiri_common::host::clean_distro_name)
 }
 
 fn save_to(path: &Path, s: &Saved) {
     let mut cleaned = s.clone();
-    cleaned.distro = cleaned.distro.as_deref().and_then(clean_distro_name);
+    cleaned.distro = cleaned.distro.as_deref().and_then(kiri_common::host::clean_distro_name);
     let Ok(bytes) = serde_json::to_vec_pretty(&cleaned) else {
         return;
     };
@@ -379,38 +372,9 @@ fn quiet(program: &str) -> Command {
     c
 }
 
-/// WSL's own messages are UTF-16LE, in the language of the Windows it runs
-/// on; what a Linux program prints through wsl.exe is UTF-8. WSL's UTF-16
-/// always has ASCII in it (its `Wsl/...` error codes, CRLFs, spaces), whose
-/// units carry a NUL high byte at an odd offset; UTF-8 text has none. So a
-/// byte-order mark, or such NULs in at least a quarter of the units, reads
-/// as UTF-16LE, and anything else as UTF-8. UTF-16 with no ASCII and no BOM
-/// at all is the one thing this cannot tell from UTF-8. NULs and a leading
-/// BOM are dropped either way.
-/// Combines wsl.exe's stdout and stderr, decoding UTF-16LE when WSL speaks it.
+/// Combines wsl.exe's stdout and stderr.
 pub(crate) fn wsl_output(stdout: &[u8], stderr: &[u8]) -> String {
     wsl_text(stdout) + &wsl_text(stderr)
-}
-
-fn wsl_text(bytes: &[u8]) -> String {
-    let (bytes, bom) = bytes.strip_prefix(&[0xFF, 0xFE]).map_or((bytes, false), |rest| (rest, true));
-    let text = if bom || looks_utf16(bytes) {
-        // Output cut short mid-unit leaves a lone byte: half a code unit, dropped.
-        let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|&p| u16::from_le_bytes(p)).collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        String::from_utf8_lossy(bytes).into_owned()
-    };
-    text.trim_start_matches('\u{feff}').replace('\0', "")
-}
-
-/// Whether `bytes` (no BOM) has the odd-offset NULs of UTF-16LE ASCII units
-/// in at least a quarter of its units. Two at least: a stray NUL in short
-/// UTF-8 is not UTF-16.
-fn looks_utf16(bytes: &[u8]) -> bool {
-    let units = bytes.len() / 2;
-    let ascii = bytes.as_chunks::<2>().0.iter().filter(|&&[lo, hi]| lo != 0 && hi == 0).count();
-    ascii >= 2 && ascii * 4 >= units
 }
 
 /// What `wsl.exe --version` said.
@@ -1728,11 +1692,11 @@ mod tests {
 
     #[test]
     fn clean_distro_name_strips_utf16_nuls_and_heals_setup_json() {
-        assert_eq!(super::clean_distro_name("k\0i\0r\0i\0"), Some("kiri".to_owned()));
-        assert_eq!(super::clean_distro_name("\u{feff}U\0b\0u\0n\0t\0u\0-24.04\r\0\n\0"), Some("Ubuntu-24.04".to_owned()));
-        assert_eq!(super::clean_distro_name("  Ubuntu  "), Some("Ubuntu".to_owned()));
-        assert_eq!(super::clean_distro_name("\0\0  \r\n\0"), None);
-        assert_eq!(super::clean_distro_name(""), None);
+        assert_eq!(kiri_common::host::clean_distro_name("k\0i\0r\0i\0"), Some("kiri".to_owned()));
+        assert_eq!(kiri_common::host::clean_distro_name("\u{feff}U\0b\0u\0n\0t\0u\0-24.04\r\0\n\0"), Some("Ubuntu-24.04".to_owned()));
+        assert_eq!(kiri_common::host::clean_distro_name("  Ubuntu  "), Some("Ubuntu".to_owned()));
+        assert_eq!(kiri_common::host::clean_distro_name("\0\0  \r\n\0"), None);
+        assert_eq!(kiri_common::host::clean_distro_name(""), None);
 
         let dir = std::env::temp_dir().join(format!("kiri-setup-nul-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

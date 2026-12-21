@@ -3243,33 +3243,16 @@ fn check_vm_mount_source_for(raw: &str, in_vm: bool, vm_root: &Path) -> io::Resu
     Ok(())
 }
 
-/// Validates a volume `Subpath` in the guest (defense in depth matching the
-/// daemon's `filepath.IsLocal` validation).
+/// Validates a volume `Subpath` in the guest too (defense in depth: the
+/// daemon has done it).
 pub(super) fn validate_subpath(subpath: &str) -> io::Result<()> {
-    let bad = || {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid subpath {subpath:?}: subpath must be relative and within the volume"),
-        )
-    };
-    if subpath.is_empty()
-        || subpath.starts_with('/')
-        || subpath.bytes().any(|b| matches!(b, b'\\' | b'\0' | b'\t' | b'\n' | b'\r'))
-    {
-        return Err(bad());
+    if kiri_common::path::local_subpath(subpath) {
+        return Ok(());
     }
-    let mut depth = 0usize;
-    for seg in subpath.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => match depth.checked_sub(1) {
-                Some(d) => depth = d,
-                None => return Err(bad()),
-            },
-            _ => depth += 1,
-        }
-    }
-    Ok(())
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("invalid subpath {subpath:?}: subpath must be relative and within the volume"),
+    ))
 }
 
 /// Resolves `subpath` strictly confined within `vol_root` (the mounted volume's
