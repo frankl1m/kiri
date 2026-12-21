@@ -3145,7 +3145,7 @@ impl Mount {
 /// components (`..` collapsed).
 fn resolve_deepest_mount_path(raw: &Path) -> io::Result<PathBuf> {
     use std::path::Component;
-    let mut cur = lexical_normalize(raw);
+    let mut cur = kiri_common::path::lexical_clean(raw);
     let mut hops = 0usize;
     loop {
         let mut prefix = cur.clone();
@@ -3193,14 +3193,14 @@ fn resolve_deepest_mount_path(raw: &Path) -> io::Result<PathBuf> {
                         for rest in &comps[i + 1..] {
                             target.push(rest);
                         }
-                        cur = lexical_normalize(&target);
+                        cur = kiri_common::path::lexical_clean(&target);
                         expanded = true;
                         break;
                     }
                     built = next;
                 }
                 if !expanded {
-                    return Ok(lexical_normalize(&cur));
+                    return Ok(kiri_common::path::lexical_clean(&cur));
                 }
             }
             Err(e) => return Err(e),
@@ -3227,7 +3227,7 @@ fn check_vm_mount_source_for(raw: &str, in_vm: bool, vm_root: &Path) -> io::Resu
     let base = if vm_root == Path::new("/") {
         PathBuf::from("/")
     } else {
-        fs::canonicalize(vm_root).unwrap_or_else(|_| lexical_normalize(vm_root))
+        fs::canonicalize(vm_root).unwrap_or_else(|_| kiri_common::path::lexical_clean(vm_root))
     };
     let disk_raw = if vm_root == Path::new("/") {
         PathBuf::from(raw)
@@ -3458,18 +3458,18 @@ fn parse_mount_lines_opts<'a>(
             // A missing source becomes a directory, as Docker does; one that is
             // there already (a file such as /etc/hostname, too) is used as it is.
             // Never create a directory at /etc/localtime or /etc/timezone (#938).
-            let norm = lexical_normalize(Path::new(src));
+            let norm = kiri_common::path::lexical_clean(Path::new(src));
             if norm == Path::new("/etc/localtime") {
                 if fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_dir())
                     || (flags.contains(&"create") && fs::metadata(src).is_err())
                 {
-                    super::localtime::ensure_localtime()?;
+                    kiri_common::localtime::ensure_localtime()?;
                 }
             } else if norm == Path::new("/etc/timezone") {
                 if fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_dir())
                     || (flags.contains(&"create") && fs::metadata(src).is_err())
                 {
-                    super::localtime::ensure_timezone()?;
+                    kiri_common::localtime::ensure_timezone()?;
                 }
             } else if flags.contains(&"create") && fs::symlink_metadata(src).is_err() {
                 fs::create_dir_all(src)?;
@@ -3807,42 +3807,10 @@ pub(super) fn tmpfs_flags(words: &[&str]) -> libc::c_ulong {
 const CGROUP_RO_ATTRS: u64 = sys::MOUNT_ATTR_RDONLY | sys::MOUNT_ATTR_NOSUID | sys::MOUNT_ATTR_NODEV | sys::MOUNT_ATTR_NOEXEC;
 const CGROUP_RO_FLAGS: libc::c_ulong = libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
 
-/// Normalizes `path` lexically by collapsing `//`, `.`, and `..`.
-fn lexical_normalize(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut parts: Vec<Component<'_>> = Vec::new();
-    let mut is_abs = false;
-    for c in path.components() {
-        match c {
-            Component::RootDir => {
-                is_abs = true;
-                parts.clear();
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(parts.last(), Some(Component::Normal(_))) {
-                    parts.pop();
-                } else if !is_abs {
-                    parts.push(c);
-                }
-            }
-            Component::Normal(_) | Component::Prefix(_) => parts.push(c),
-        }
-    }
-    let mut out = PathBuf::new();
-    if is_abs {
-        out.push("/");
-    }
-    for p in parts {
-        out.push(p.as_os_str());
-    }
-    out
-}
-
 /// Resolves symlinks via `fs::canonicalize` when `path` exists, falling back
 /// to lexical normalization so `.`, `..`, and `//` are still collapsed.
 fn canonical_path(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| lexical_normalize(path))
+    fs::canonicalize(path).unwrap_or_else(|_| kiri_common::path::lexical_clean(path))
 }
 
 /// Normalizes a container-relative target path (stripping leading `/`, `.`, and
@@ -3902,26 +3870,6 @@ struct MountInfoEntry {
     options: String,
 }
 
-fn unescape_mount_bytes(raw: &str) -> Vec<u8> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\'
-            && i + 3 < bytes.len()
-            && bytes[i + 1..i + 4].iter().all(|b| (b'0'..=b'7').contains(b))
-        {
-            let val = ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
-            out.push(val);
-            i += 4;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    out
-}
-
 /// Parses `/proc/self/mountinfo` keeping only the topmost active mount for each
 /// mountpoint path, ordered parents-first.
 fn parse_mountinfo(mountinfo: &str) -> Vec<MountInfoEntry> {
@@ -3936,7 +3884,7 @@ fn parse_mountinfo(mountinfo: &str) -> Vec<MountInfoEntry> {
             continue;
         };
         let Some(fstype) = after.split_whitespace().next() else { continue };
-        let mount_point = PathBuf::from(std::ffi::OsString::from_vec(unescape_mount_bytes(mp)));
+        let mount_point = PathBuf::from(std::ffi::OsString::from_vec(kiri_common::mounts::unescape_mount_bytes(mp)));
         active.insert(
             mount_point.clone(),
             MountInfoEntry { mount_point, fstype: fstype.to_owned(), options: mopts.to_owned() },
@@ -7027,32 +6975,6 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// Waits, for at most 5 seconds, until no writer of the pipe is left:
-    /// `poll` reports POLLHUP on the read end then, whatever the events
-    /// asked for. Tests run as threads of one process, and a child another
-    /// test forks holds a copy of every open descriptor until it execs or
-    /// exits, so a write end dropped here is not yet closed for the reader.
-    /// The real agent is single-threaded, so this cannot happen there.
-    fn wait_all_writers_gone(read_end: std::os::fd::RawFd) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            let mut pfd = libc::pollfd { fd: read_end, events: 0, revents: 0 };
-            // SAFETY: one valid pollfd.
-            let n = unsafe { libc::poll(&mut pfd, 1, left.as_millis().min(i32::MAX as u128) as i32) };
-            if n > 0 && pfd.revents & libc::POLLHUP != 0 {
-                return;
-            }
-            if n < 0 {
-                assert_eq!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::Interrupted, "poll failed");
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the write end is still held somewhere 5 s after it was dropped"
-            );
-        }
-    }
-
     /// A container's child closes every inherited descriptor but these
     /// (see `child_fds`): each one it uses must be among them, for a plain
     /// start with stdin, one with a terminal, one that joins another
@@ -7126,7 +7048,7 @@ mod tests {
         let r_fd = r.as_raw_fd();
         let mut p = Process::starting_for_test("c2", 101, r, None);
         drop(w);
-        wait_all_writers_gone(r_fd);
+        super::super::sys::wait_all_writers_gone(r_fd);
         assert_eq!(p.root(), Root::Ended);
         assert_eq!(p.root(), Root::Ended);
         assert!(!p.entered());
@@ -7149,7 +7071,7 @@ mod tests {
         assert_eq!(unsafe { libc::write(err_w.as_raw_fd(), said.as_ptr().cast(), said.len()) }, said.len() as isize);
         assert_eq!(p.root(), Root::Starting, "its message alone settles nothing");
         drop(w);
-        wait_all_writers_gone(r_fd);
+        super::super::sys::wait_all_writers_gone(r_fd);
         assert_eq!(p.root(), Root::Ended);
         assert_eq!(p.start_failure(), Some("mount /payload: No space left on device (os error 28)"));
     }
@@ -7284,7 +7206,7 @@ mod tests {
         assert_eq!(unsafe { libc::write(w.as_raw_fd(), b"r".as_ptr().cast(), 1) }, 1);
         assert_eq!(super::root_word(r.as_raw_fd(), Some(super::ROOT_READY_WAIT), &mut false).unwrap(), super::RootWord::Ready);
         drop(w);
-        wait_all_writers_gone(r.as_raw_fd());
+        super::super::sys::wait_all_writers_gone(r.as_raw_fd());
         assert_eq!(super::root_word(r.as_raw_fd(), Some(super::ROOT_READY_WAIT), &mut false).unwrap(), super::RootWord::Ended);
     }
 
@@ -7843,11 +7765,11 @@ mod tests {
         // SAFETY: writing a valid buffer to a pipe we own.
         assert_eq!(unsafe { libc::write(w.as_raw_fd(), said.as_ptr().cast(), said.len()) }, said.len() as isize);
         drop(w);
-        wait_all_writers_gone(r.as_raw_fd());
+        super::super::sys::wait_all_writers_gone(r.as_raw_fd());
         assert_eq!(super::exec_refused(r.as_raw_fd(), wait, || false).as_deref(), Some("unable to find user nosuchuser: no matching entries in passwd file"));
         let (r, w) = super::sys::pipe().unwrap();
         drop(w);
-        wait_all_writers_gone(r.as_raw_fd());
+        super::super::sys::wait_all_writers_gone(r.as_raw_fd());
         assert_eq!(super::exec_refused(r.as_raw_fd(), wait, || false), None, "closed at its execve");
         let (r, _w) = super::sys::pipe().unwrap();
         let begun = std::time::Instant::now();
@@ -7859,7 +7781,7 @@ mod tests {
         // SAFETY: writing a valid buffer to a pipe we own.
         unsafe { libc::write(w.as_raw_fd(), said.as_ptr().cast(), said.len()) };
         drop(w);
-        wait_all_writers_gone(r.as_raw_fd());
+        super::super::sys::wait_all_writers_gone(r.as_raw_fd());
         assert_eq!(super::exec_refused(r.as_raw_fd(), wait, || false), None);
     }
 
@@ -7880,7 +7802,7 @@ mod tests {
         // SAFETY: writing a valid buffer to a pipe we own.
         assert_eq!(unsafe { libc::write(w.as_raw_fd(), said.as_ptr().cast(), said.len()) }, said.len() as isize);
         drop(w);
-        wait_all_writers_gone(r.as_raw_fd());
+        super::super::sys::wait_all_writers_gone(r.as_raw_fd());
         assert_eq!(super::exec_refused(r.as_raw_fd(), wait, || true).as_deref(), Some("no such user"));
     }
 

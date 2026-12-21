@@ -250,7 +250,7 @@ fn layout_with_pack(
                 return Err(e);
             }
             let HashWriter { hasher, written: tar_size, .. } = hw;
-            let hex: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            let hex: String = kiri_image::hex(&hasher.finalize());
             let final_path = blobs.join(&hex);
             if !final_path.exists() {
                 std::fs::rename(&part, &final_path)?;

@@ -434,39 +434,23 @@ pub fn handle(cmd: &str, server: String, value: &Value, emit: fn(String), ready:
 /// labelled "Docker Credentials"), so each finds the other's.
 #[cfg(target_os = "macos")]
 mod os {
-    use std::ffi::c_void;
     use std::io;
     use std::ptr::null;
 
     use super::{HUB, LABEL, Login, server_key};
+    use crate::credhelper::mac::{Cf, Ref, cf_data, cf_dict, cf_str, read_bytes, read_str};
 
     pub const NAME: &str = "the Keychain";
 
-    type Ref = *const c_void;
-    const UTF8: u32 = 0x0800_0100;
-
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
-        // Declared as daemon/tls.rs does: only their addresses are used.
-        static kCFTypeDictionaryKeyCallBacks: u8;
-        static kCFTypeDictionaryValueCallBacks: u8;
         static kCFBooleanTrue: Ref;
-        fn CFDictionaryCreate(alloc: Ref, keys: *const Ref, values: *const Ref, n: isize, kcb: *const u8, vcb: *const u8) -> Ref;
         fn CFDictionaryGetValue(d: Ref, key: Ref) -> Ref;
-        fn CFStringCreateWithBytes(alloc: Ref, bytes: *const u8, n: isize, encoding: u32, external: u8) -> Ref;
-        fn CFStringGetLength(s: Ref) -> isize;
-        fn CFStringGetCString(s: Ref, buf: *mut u8, size: isize, encoding: u32) -> u8;
-        fn CFDataCreate(alloc: Ref, bytes: *const u8, n: isize) -> Ref;
-        fn CFDataGetLength(d: Ref) -> isize;
-        fn CFDataGetBytePtr(d: Ref) -> *const u8;
         fn CFArrayGetCount(a: Ref) -> isize;
         fn CFArrayGetValueAtIndex(a: Ref, i: isize) -> Ref;
         fn CFGetTypeID(r: Ref) -> usize;
-        fn CFStringGetTypeID() -> usize;
-        fn CFDataGetTypeID() -> usize;
         fn CFArrayGetTypeID() -> usize;
         fn CFDictionaryGetTypeID() -> usize;
-        fn CFRelease(r: Ref);
     }
 
     #[link(name = "Security", kind = "framework")]
@@ -490,64 +474,6 @@ mod os {
         fn SecItemDelete(query: Ref) -> i32;
     }
 
-    /// A Core Foundation object of ours, released when dropped.
-    struct Cf(Ref);
-
-    impl Drop for Cf {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: an object this code created or was given to own.
-                unsafe { CFRelease(self.0) };
-            }
-        }
-    }
-
-    fn string(s: &str) -> Cf {
-        // SAFETY: the bytes and their length, UTF-8.
-        Cf(unsafe { CFStringCreateWithBytes(null(), s.as_ptr(), s.len() as isize, UTF8, 0) })
-    }
-
-    fn data(b: &[u8]) -> Cf {
-        // SAFETY: the bytes and their length; CFData copies them.
-        Cf(unsafe { CFDataCreate(null(), b.as_ptr(), b.len() as isize) })
-    }
-
-    /// A dictionary of CF values; it retains them, so they may go after.
-    fn dict(pairs: &[(Ref, Ref)]) -> Cf {
-        let keys: Vec<Ref> = pairs.iter().map(|p| p.0).collect();
-        let values: Vec<Ref> = pairs.iter().map(|p| p.1).collect();
-        // SAFETY: two arrays of n CF objects, with the CFType callbacks.
-        Cf(unsafe {
-            CFDictionaryCreate(null(), keys.as_ptr(), values.as_ptr(), pairs.len() as isize, &raw const kCFTypeDictionaryKeyCallBacks, &raw const kCFTypeDictionaryValueCallBacks)
-        })
-    }
-
-    fn text(r: Ref) -> Option<String> {
-        // SAFETY: type-checked before use as a CFString; the buffer is as long as said.
-        unsafe {
-            if r.is_null() || CFGetTypeID(r) != CFStringGetTypeID() {
-                return None;
-            }
-            let mut buf = vec![0u8; CFStringGetLength(r) as usize * 4 + 1];
-            if CFStringGetCString(r, buf.as_mut_ptr(), buf.len() as isize, UTF8) == 0 {
-                return None;
-            }
-            buf.truncate(buf.iter().position(|&b| b == 0).unwrap_or(buf.len()));
-            String::from_utf8(buf).ok()
-        }
-    }
-
-    fn bytes(r: Ref) -> Option<Vec<u8>> {
-        // SAFETY: type-checked before use as a CFData.
-        unsafe {
-            if r.is_null() || CFGetTypeID(r) != CFDataGetTypeID() {
-                return None;
-            }
-            let n = CFDataGetLength(r) as usize;
-            Some(if n == 0 { Vec::new() } else { std::slice::from_raw_parts(CFDataGetBytePtr(r), n).to_vec() })
-        }
-    }
-
     /// The item's server: Docker Hub's is index.docker.io, path /v1/.
     fn server(key: &str) -> &str {
         if key == HUB { "index.docker.io" } else { key }
@@ -555,8 +481,8 @@ mod os {
 
     /// Runs a query of Docker's items (for `key`, or all) with `extra` in it.
     fn matching(key: Option<&str>, extra: &[(Ref, Ref)]) -> Result<Cf, i32> {
-        let label = string(LABEL);
-        let host = key.map(|k| string(server(k)));
+        let label = cf_str(LABEL);
+        let host = key.map(|k| cf_str(server(k)));
         // SAFETY: reading the framework's constant keys.
         let mut pairs = unsafe { vec![(kSecClass, kSecClassInternetPassword), (kSecAttrLabel, label.0)] };
         if let Some(h) = &host {
@@ -564,7 +490,7 @@ mod os {
             pairs.push((unsafe { kSecAttrServer }, h.0));
         }
         pairs.extend_from_slice(extra);
-        let query = dict(&pairs);
+        let query = cf_dict(&pairs);
         let mut out: Ref = null();
         // SAFETY: a query dictionary and a place for the result, which we then own.
         let status = unsafe { SecItemCopyMatching(query.0, &mut out) };
@@ -580,16 +506,16 @@ mod os {
             if CFGetTypeID(item.0) != CFDictionaryGetTypeID() {
                 return None;
             }
-            let secret = String::from_utf8(bytes(CFDictionaryGetValue(item.0, kSecValueData))?).ok()?;
-            Some(Login { username: text(CFDictionaryGetValue(item.0, kSecAttrAccount)).unwrap_or_default(), secret })
+            let secret = String::from_utf8(read_bytes(CFDictionaryGetValue(item.0, kSecValueData))?).ok()?;
+            Some(Login { username: read_str(CFDictionaryGetValue(item.0, kSecAttrAccount)).unwrap_or_default(), secret })
         }
     }
 
     pub fn set(key: &str, login: &Login) -> io::Result<()> {
         delete(key);
-        let (label, host, path, account, secret) = (string(LABEL), string(server(key)), string(if key == HUB { "/v1/" } else { "" }), string(&login.username), data(login.secret.as_bytes()));
+        let (label, host, path, account, secret) = (cf_str(LABEL), cf_str(server(key)), cf_str(if key == HUB { "/v1/" } else { "" }), cf_str(&login.username), cf_data(login.secret.as_bytes()));
         // SAFETY: reading the framework's constant keys.
-        let attrs = dict(&unsafe {
+        let attrs = cf_dict(&unsafe {
             [
                 (kSecClass, kSecClassInternetPassword),
                 (kSecAttrLabel, label.0),
@@ -608,9 +534,9 @@ mod os {
     }
 
     pub fn delete(key: &str) {
-        let (label, host) = (string(LABEL), string(server(key)));
+        let (label, host) = (cf_str(LABEL), cf_str(server(key)));
         // SAFETY: reading the framework's constant keys.
-        let query = dict(&unsafe { [(kSecClass, kSecClassInternetPassword), (kSecAttrLabel, label.0), (kSecAttrServer, host.0)] });
+        let query = cf_dict(&unsafe { [(kSecClass, kSecClassInternetPassword), (kSecAttrLabel, label.0), (kSecAttrServer, host.0)] });
         // SAFETY: a query dictionary.
         let _ = unsafe { SecItemDelete(query.0) };
     }
@@ -632,8 +558,8 @@ mod os {
                 if d.is_null() || CFGetTypeID(d) != CFDictionaryGetTypeID() {
                     continue;
                 }
-                if let Some(host) = text(CFDictionaryGetValue(d, kSecAttrServer)) {
-                    out.push((server_key(&host), text(CFDictionaryGetValue(d, kSecAttrAccount)).unwrap_or_default()));
+                if let Some(host) = read_str(CFDictionaryGetValue(d, kSecAttrServer)) {
+                    out.push((server_key(&host), read_str(CFDictionaryGetValue(d, kSecAttrAccount)).unwrap_or_default()));
                 }
             }
         }

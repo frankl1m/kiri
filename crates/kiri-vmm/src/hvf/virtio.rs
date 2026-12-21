@@ -118,6 +118,13 @@ impl VirtQueue {
     }
 }
 
+/// What a device's `read_config` returns for `size` bytes (at most 8) of
+/// `config` from `offset`, little-endian. Bytes past its end read as zero.
+pub fn config_bytes(config: &[u8], offset: u64, size: usize) -> u64 {
+    let tail = usize::try_from(offset).ok().and_then(|o| config.get(o..)).unwrap_or_default();
+    tail.iter().take(size.min(8)).enumerate().fold(0, |val, (i, &b)| val | u64::from(b) << (i * 8))
+}
+
 pub trait VirtioDevice: Send {
     fn device_id(&self) -> u32;
     fn device_features(&self) -> u64;
@@ -539,5 +546,21 @@ impl VirtioDevice for VirtioBalloon {
             _ => {}
         }
         signaled
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::config_bytes;
+
+    #[test]
+    fn config_space_is_read_little_endian_and_zero_past_its_end() {
+        let config = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        assert_eq!(config_bytes(&config, 0, 1), 0x01);
+        assert_eq!(config_bytes(&config, 2, 2), 0x0403);
+        assert_eq!(config_bytes(&config, 0, 8), 0x0807_0605_0403_0201);
+        assert_eq!(config_bytes(&config, 9, 4), 0x0a, "partly past the end");
+        assert_eq!(config_bytes(&config, 10, 4), 0);
+        assert_eq!(config_bytes(&config, u64::MAX, 8), 0);
     }
 }

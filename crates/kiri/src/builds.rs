@@ -243,7 +243,7 @@ fn stderr_for(mut cmd: Command, limit: std::time::Duration) -> io::Result<String
 
 /// Kills `child` and what it started: docker runs buildx as a child of its
 /// own. As ui/compose.rs's, which the Windows build of this file can't reach.
-fn kill_tree(child: &mut std::process::Child) {
+pub(crate) fn kill_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
     if let Ok(pid) = i32::try_from(child.id()) {
         // SAFETY: a plain signal to the group this child leads (`process_group(0)`).

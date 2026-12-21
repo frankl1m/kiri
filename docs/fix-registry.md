@@ -922,7 +922,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Fixes: #938 Windows: `/etc/localtime` is a directory in Kiri WSL, breaking common bind mounts
 - Caused: none known
 - Caused by: -
-- Check: `crates/kiri/src/daemon/localtime.rs`, `crates/kiri-init/src/linux/localtime.rs`, `scripts/kiri-linux.sh`
+- Check: `crates/kiri-common/src/localtime.rs`, `scripts/kiri-linux.sh`
 
 ### #935 Machines: use local images before pulling and mount `--systemd` `/tmp` and `/run` with `exec` (unreleased)
 - Fixes: #935 `kiri machine create`: `--systemd` machines get a `noexec` `/tmp`, and `--image` always pulls instead of using a local image
@@ -994,7 +994,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 - Fixes: #768 Windows (WSL 2) / Linux: when `ext4.vhdx` or `/var/lib/kiri` is remounted read-only (`emergency_ro`), overlayfs mounts container rootfs read-only or daemon startup fails with opaque `EROFS` errors instead of actionable `e2fsck` / storage recovery guidance
 - Caused: #1132, guest `/var/lib/kiri` read-only errors inside the macOS VM surfaced Linux `dmesg` / `fsck` instructions instead of detecting Mac host low free disk space and guiding `kiri engine restart` (found in 0.3.0 diagnostic report `3f7deb87`)
 - Caused by: -
-- Check: `crates/kiri/src/daemon/rofs.rs`, `crates/kiri-init/src/linux/sys.rs`, `crates/kiri-win/src/wslsync.rs`, `crates/kiri-win/src/refuse.rs`
+- Check: `crates/kiri-common/src/mounts.rs`, `crates/kiri/src/daemon/rofs.rs`, `crates/kiri-init/src/linux/sys.rs`, `crates/kiri-win/src/wslsync.rs`, `crates/kiri-win/src/refuse.rs`
 
 ### #783 Engine: serialize `containers.json` by reference without cloning container specs (unreleased)
 - Fixes: no issue

@@ -1408,7 +1408,7 @@ mod tests {
         let (leak_r, leak_w) = crate::linux::sys::pipe().unwrap();
         crate::linux::sys::set_nonblocking(leak_r.as_raw_fd()).unwrap();
 
-        // Block SIGCHLD around fork as `agent::child_signals` does, verifying
+        // Block SIGCHLD around fork as `sys::signal_fd` does, verifying
         // the child restores a clean signal mask and default handlers.
         let mut old_mask: libc::sigset_t = unsafe { std::mem::zeroed() };
         unsafe {

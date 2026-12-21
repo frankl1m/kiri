@@ -1001,7 +1001,7 @@ impl Forwards {
         let mut wake = Vec::new();
         let mut threads = Vec::new();
         if let Some(l) = listener {
-            let (wake_r, wake_w) = pipe().unwrap();
+            let (wake_r, wake_w) = kiri_vmm::pipe().unwrap();
             wake.push(wake_w);
             threads.push(
                 std::thread::Builder::new()
@@ -1061,32 +1061,6 @@ impl Drop for Forwards {
             f();
         }
     }
-}
-
-/// A wake pipe: closing the write end stops a listener's thread. Both ends
-/// are close-on-exec: a child the daemon starts later (on a Linux host, the
-/// agent) would otherwise hold a copy of the write end, the pipe would never
-/// close, and stopping the listener would wait forever.
-pub(super) fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0; 2];
-    // SAFETY: `fds` has room for the two descriptors pipe2/pipe writes.
-    #[cfg(target_os = "linux")]
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    #[cfg(not(target_os = "linux"))]
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: pipe succeeded, so both are fresh and ours.
-    let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    for fd in [&r, &w] {
-        // SAFETY: F_SETFD on a descriptor we own.
-        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok((r, w))
 }
 
 fn kernel_host_ip(ip: &str) -> Option<[u8; 4]> {
@@ -1645,7 +1619,7 @@ fn start_checked(
         listeners = res.relay_tcp;
     }
     for (b, rep_ip, _bind_ip, port, loopback_only, sock) in udp {
-        let (wake_r, wake_w) = pipe()?;
+        let (wake_r, wake_w) = kiri_vmm::pipe()?;
         fw.wake.push(wake_w);
         let vm = vm.clone();
         let container_port = b.container_port;
@@ -1691,7 +1665,7 @@ fn start_checked(
         }
     }
     for ((b, rep_ip, _bind_ip, port, loopback_only, listener), nat) in listeners.into_iter().zip(nat) {
-        let (wake_r, wake_w) = pipe()?;
+        let (wake_r, wake_w) = kiri_vmm::pipe()?;
         fw.wake.push(wake_w);
         let vm = vm.clone();
         let container_port = b.container_port;
@@ -2161,13 +2135,7 @@ fn splice_all(mut from: &TcpStream, mut to: &TcpStream) -> io::Result<()> {
 /// Moves everything `from` sends to `to` until its end, through a pipe.
 #[cfg(target_os = "linux")]
 fn splice_all(from: &TcpStream, to: &TcpStream) -> io::Result<()> {
-    let mut fds = [0; 2];
-    // SAFETY: `fds` has room for the two descriptors pipe2 writes.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: pipe2 succeeded, so both are fresh and ours.
-    let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    let (r, w) = kiri_vmm::pipe()?;
     // A bigger pipe is an optimisation only; the default 64 KiB works too.
     // SAFETY: fcntl on a pipe we own.
     let size = match unsafe { libc::fcntl(w.as_raw_fd(), libc::F_SETPIPE_SZ, SPLICE_PIPE) } {
@@ -2777,7 +2745,6 @@ const MAX_ICMP_RECV_PER_TICK: usize = 32;
 const ICMP_FLOW_IDLE: Duration = Duration::from_secs(15);
 const MAX_ICMP_OUT_BUF: usize = 256 * 1024;
 const MAX_ICMP_IN_BUF: usize = 64 * 1024;
-const ICMP_FRAME_HDR_LEN: usize = 10;
 
 static ICMP_SESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -2896,32 +2863,6 @@ fn csum_replace_u16(old_csum: u16, old_val: u16, new_val: u16) -> u16 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     !(sum as u16)
-}
-
-fn encode_icmp_frame(ip_a: [u8; 4], ip_b: [u8; 4], ttl: u8, icmp: &[u8]) -> Option<Vec<u8>> {
-    let body_len = ICMP_FRAME_HDR_LEN.checked_add(icmp.len())?;
-    if !(kiri_proto::EGRESS_ICMP_MIN_FRAME..=kiri_proto::EGRESS_ICMP_MAX_FRAME).contains(&body_len) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(2 + body_len);
-    out.extend_from_slice(&(body_len as u16).to_be_bytes());
-    out.extend_from_slice(&ip_a);
-    out.extend_from_slice(&ip_b);
-    out.push(ttl);
-    out.push(0);
-    out.extend_from_slice(icmp);
-    Some(out)
-}
-
-fn decode_icmp_frame(body: &[u8]) -> Option<([u8; 4], [u8; 4], u8, &[u8])> {
-    if !(kiri_proto::EGRESS_ICMP_MIN_FRAME..=kiri_proto::EGRESS_ICMP_MAX_FRAME).contains(&body.len()) {
-        return None;
-    }
-    let ip_a = [body[0], body[1], body[2], body[3]];
-    let ip_b = [body[4], body[5], body[6], body[7]];
-    let ttl = body[8];
-    let icmp = &body[ICMP_FRAME_HDR_LEN..];
-    Some((ip_a, ip_b, ttl, icmp))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -3149,7 +3090,7 @@ fn drain_icmp_in_frames(
         if in_buf.len() < 2 + frame_len {
             return true;
         }
-        if let Some((ip_a, ip_b, ttl, icmp)) = decode_icmp_frame(&in_buf[2..2 + frame_len]) {
+        if let Some((ip_a, ip_b, ttl, icmp)) = kiri_proto::decode_icmp_frame(&in_buf[2..2 + frame_len]) {
             on_frame(ip_a, ip_b, ttl, icmp);
         }
         in_buf.drain(..2 + frame_len);
@@ -3361,7 +3302,7 @@ fn egress_icmp_loop(stream: kiri_vmm::VsockStream) -> io::Result<()> {
                         peer_ip,
                         now,
                         cfg!(target_os = "macos"),
-                    ) && let Some(frame) = encode_icmp_frame(reply_src, guest_src, reply_ttl, &reply_icmp)
+                    ) && let Some(frame) = kiri_proto::encode_icmp_frame(reply_src, guest_src, reply_ttl, &reply_icmp)
                         && out_buf.len() + frame.len() <= MAX_ICMP_OUT_BUF
                     {
                         out_buf.extend_from_slice(&frame);
@@ -4287,22 +4228,6 @@ pub const SSH_AGENT_PORT: u32 = 1027;
 /// never Kiri's own socket) and re-checked on every connection.
 static PREFERRED_SSH_AUTH_SOCK: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
-/// Normalizes an absolute path lexically (`//`, `/./`, `/../`) without
-/// touching the filesystem.
-fn lexical_clean_path(p: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    for c in p.split('/') {
-        match c {
-            "" | "." => {}
-            ".." => {
-                out.pop();
-            }
-            c => out.push(c),
-        }
-    }
-    format!("/{}", out.join("/"))
-}
-
 /// Whether `path` is Apple launchd's default per-session SSH agent socket:
 /// `/private/tmp/com.apple.launchd.<id>/Listeners`,
 /// `/tmp/com.apple.launchd.<id>/Listeners`,
@@ -4313,7 +4238,7 @@ pub(crate) fn is_launchd_ssh_sock(path: &std::path::Path) -> bool {
     if !s.starts_with('/') {
         return false;
     }
-    let clean = lexical_clean_path(s);
+    let clean = super::binds::lexical_clean(s);
     const PREFIXES: &[&str] = &["/private/tmp/", "/tmp/", "/private/var/run/", "/var/run/"];
     let Some(rest) = PREFIXES.iter().find_map(|p| clean.strip_prefix(p)) else {
         return false;
@@ -4357,10 +4282,10 @@ pub(crate) fn is_kiri_socket_path(path: &std::path::Path) -> bool {
     if super::binds::engine_socket(s).is_some() {
         return true;
     }
-    let clean = std::path::PathBuf::from(lexical_clean_path(s));
+    let clean = std::path::PathBuf::from(super::binds::lexical_clean(s));
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| clean.clone());
     for own in [super::socket_path().ok(), super::home_socket_path().ok()].into_iter().flatten() {
-        let own_clean = std::path::PathBuf::from(lexical_clean_path(&own.to_string_lossy()));
+        let own_clean = std::path::PathBuf::from(super::binds::lexical_clean(&own.to_string_lossy()));
         let own_canon = std::fs::canonicalize(&own).unwrap_or_else(|_| own_clean.clone());
         if canon == own_canon || clean == own_clean {
             return true;
@@ -4395,7 +4320,7 @@ pub(crate) fn is_known_mac_ssh_agent_sock_path(path: &std::path::Path) -> bool {
     if !s.starts_with('/') {
         return false;
     }
-    let clean = lexical_clean_path(s);
+    let clean = super::binds::lexical_clean(s);
     if clean.ends_with("/S.gpg-agent.ssh") {
         const SHARES: &[&str] = &[
             "/Users/",
@@ -4410,7 +4335,7 @@ pub(crate) fn is_known_mac_ssh_agent_sock_path(path: &std::path::Path) -> bool {
         }
         for var in ["HOME", "GNUPGHOME"] {
             if let Some(dir) = std::env::var_os(var).filter(|v| !v.is_empty()) {
-                let base = lexical_clean_path(&dir.to_string_lossy());
+                let base = super::binds::lexical_clean(&dir.to_string_lossy());
                 if clean.strip_prefix(&base).is_some_and(|r| r.starts_with('/')) {
                     return true;
                 }
@@ -4428,7 +4353,7 @@ pub(crate) fn is_known_mac_ssh_agent_sock_path(path: &std::path::Path) -> bool {
                 return true;
             }
             if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty())
-                && prefix == lexical_clean_path(&home.to_string_lossy())
+                && prefix == super::binds::lexical_clean(&home.to_string_lossy())
             {
                 return true;
             }
@@ -4455,15 +4380,15 @@ fn is_strict_mac_ssh_agent_sock_path_for(
     if !s.starts_with('/') {
         return false;
     }
-    let clean = lexical_clean_path(s);
+    let clean = super::binds::lexical_clean(s);
     let same = |candidate: std::path::PathBuf| -> bool {
-        let cand_clean = lexical_clean_path(&candidate.to_string_lossy());
+        let cand_clean = super::binds::lexical_clean(&candidate.to_string_lossy());
         if clean == cand_clean {
             return true;
         }
         std::fs::canonicalize(&candidate)
             .ok()
-            .and_then(|c| c.to_str().map(lexical_clean_path))
+            .and_then(|c| c.to_str().map(super::binds::lexical_clean))
             .is_some_and(|c| c == clean)
     };
     if let Some(h) = home {
@@ -5263,7 +5188,7 @@ fn relay_engine_api_with(
     let (api, ours) = std::os::unix::net::UnixStream::pair()?;
     let api_fd = api.as_raw_fd();
     set_nonblocking_cloexec(api_fd)?;
-    let (done_r, done_w) = pipe()?;
+    let (done_r, done_w) = kiri_vmm::pipe()?;
     set_nonblocking_cloexec(done_r.as_raw_fd())?;
     let signal = DoneSignal {
         ours: ours.try_clone()?,
@@ -5723,7 +5648,7 @@ mod tests {
             assert!(cloexec(&super::bind_socket_on_if("127.0.0.1:0".parse().unwrap(), udp, true).unwrap()));
         }
 
-        let (pipe_r, pipe_w) = super::pipe().unwrap();
+        let (pipe_r, pipe_w) = kiri_vmm::pipe().unwrap();
         assert!(cloexec(&pipe_r) && cloexec(&pipe_w));
 
         // Bind outside the OS ephemeral port range (32768..65535) so parallel
@@ -7360,7 +7285,7 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
             sock.set_nonblocking(true).unwrap();
             let port = sock.local_addr().unwrap().port();
             assert_eq!(bound_if(sock.as_raw_fd(), false), 0);
-            let (wake_r, wake_w) = super::pipe().unwrap();
+            let (wake_r, wake_w) = kiri_vmm::pipe().unwrap();
             let sock_ref = sock.try_clone().unwrap();
             let (closed_tx, closed_rx) = std::sync::mpsc::channel::<()>();
             let t = std::thread::spawn(move || {
@@ -8484,7 +8409,7 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
 
         // 5. Incremental frame parsing processes >64 KiB valid burst without hitting MAX_ICMP_IN_BUF.
         let sample_icmp = [8u8; 64];
-        let one_frame = super::encode_icmp_frame([172, 18, 0, 2], [1, 1, 1, 1], 64, &sample_icmp).unwrap();
+        let one_frame = kiri_proto::encode_icmp_frame([172, 18, 0, 2], [1, 1, 1, 1], 64, &sample_icmp).unwrap();
         let mut burst = Vec::new();
         let count = 1200; // > 88 KiB > MAX_ICMP_IN_BUF (64 KiB)
         for _ in 0..count {

@@ -668,7 +668,7 @@ pub fn install_id(state: &Path) -> String {
         let seed = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) ^ u128::from(std::process::id());
         bytes = seed.to_le_bytes();
     }
-    let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let id: String = kiri_image::hex(&bytes);
     let _ = std::fs::create_dir_all(state);
     let _ = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path).and_then(|mut f| f.write_all(id.as_bytes()));
     id

@@ -21,6 +21,9 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use kiri_proto::{
+    KEEPER_CTL_SOCK_FILE as CTL_SOCK_FILE, KEEPER_LOCK_FILE as LOCK_FILE, KEEPER_RECORD_FILE as RECORD_FILE, MAX_KEEPER_RECORD_BYTES,
+};
 use kiri_proto::{DAEMON_LOCK_FILE, Exited, KEEPER_PROTOCOL, KEEPER_ROOT, KeeperRecord, MAX_OUTPUT_CHUNK, Msg, Stream, is_valid_pod_id};
 
 use super::container::{self, NetCtx, Paths, Process, Root};
@@ -41,10 +44,6 @@ pub const STRAY_RETRY_WAIT: Duration = Duration::from_secs(5);
 /// `ctl.sock` before killing it through its pidfd (design.md K1, p8).
 pub const SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-const LOCK_FILE: &str = "lock";
-const RECORD_FILE: &str = "keeper";
-pub const CTL_SOCK_FILE: &str = "ctl.sock";
-const MAX_RECORD_BYTES: usize = 16 * 1024;
 const POLL_STEP: Duration = Duration::from_millis(20);
 
 const STATUS_READY: u8 = 0;
@@ -301,19 +300,8 @@ pub fn write_record_atomic(dir: &Path, rec: &KeeperRecord) -> io::Result<()> {
 /// Reads and parses `dir/keeper`, returning `Ok(None)` if missing, empty, or
 /// unparsable.
 pub fn read_record(dir: &Path) -> io::Result<Option<KeeperRecord>> {
-    let path = dir.join(RECORD_FILE);
-    let f = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let mut buf = Vec::new();
-    f.take((MAX_RECORD_BYTES + 1) as u64).read_to_end(&mut buf)?;
-    if buf.len() > MAX_RECORD_BYTES {
-        return Ok(None);
-    }
-    let Ok(text) = std::str::from_utf8(&buf) else { return Ok(None) };
-    Ok(KeeperRecord::parse(text))
+    let text = kiri_common::smallfile::read_text(&dir.join(RECORD_FILE), libc::O_NOFOLLOW | libc::O_CLOEXEC, MAX_KEEPER_RECORD_BYTES)?;
+    Ok(text.and_then(|t| KeeperRecord::parse(&t)))
 }
 
 /// Removes `dir/keeper` just before a clean keeper exit.
@@ -610,7 +598,7 @@ pub fn spawn_keeper_with_exe(
     };
     ensure_root(root)?;
 
-    let (status_r, status_w) = make_cloexec_pipe()?;
+    let (status_r, status_w) = super::sys::pipe()?;
     let w_fd = status_w.as_raw_fd();
 
     // Prepare every C string and pointer array BEFORE fork so the forked
@@ -824,7 +812,7 @@ fn run_keeper_inner(pod_id: &str, mut status_fd: Option<OwnedFd>) -> io::Result<
             let mut payload = Vec::with_capacity(1 + e.to_string().len());
             payload.push(STATUS_ERROR);
             payload.extend_from_slice(e.to_string().as_bytes());
-            write_all_fd(fd.as_raw_fd(), &payload);
+            super::sys::write_all_fd(fd.as_raw_fd(), &payload);
         }
         e
     };
@@ -848,7 +836,7 @@ fn run_keeper_inner(pod_id: &str, mut status_fd: Option<OwnedFd>) -> io::Result<
         Ok(Acquire::Acquired(lock)) => lock,
         Ok(Acquire::AlreadyRunning(_)) => {
             if let Some(fd) = status_fd.take() {
-                write_all_fd(fd.as_raw_fd(), &[STATUS_ALREADY_RUNNING]);
+                super::sys::write_all_fd(fd.as_raw_fd(), &[STATUS_ALREADY_RUNNING]);
             }
             eprintln!("kiri-keeper: pod {pod_id} already running");
             return Ok(());
@@ -909,7 +897,7 @@ fn run_keeper_inner(pod_id: &str, mut status_fd: Option<OwnedFd>) -> io::Result<
 
     // Listening and ready: signal parent and drop the status pipe.
     if let Some(fd) = status_fd.take() {
-        write_all_fd(fd.as_raw_fd(), &[STATUS_READY]);
+        super::sys::write_all_fd(fd.as_raw_fd(), &[STATUS_READY]);
     }
 
     let serve_res = serve_ctl_loop(&listener, &dir, &rec);
@@ -1312,7 +1300,7 @@ struct PendingRootJob {
 /// K13, R2, Piece 3o-1). The helper closes every inherited descriptor (including
 /// the keeper's `lock` file, M2.1) except its result pipe.
 fn spawn_roots_helper<F: FnOnce() -> io::Result<()>>(work: F) -> io::Result<(libc::pid_t, OwnedFd)> {
-    let (pipe_r, pipe_w) = make_cloexec_pipe()?;
+    let (pipe_r, pipe_w) = super::sys::pipe()?;
     sys::set_nonblocking(pipe_r.as_raw_fd())?;
     let w_fd = pipe_w.as_raw_fd();
     // SAFETY: sysconf takes no pointers.
@@ -1335,13 +1323,13 @@ fn spawn_roots_helper<F: FnOnce() -> io::Result<()>>(work: F) -> io::Result<(lib
         }
         sys::set_proc_name(c"kiri-roots");
         match work() {
-            Ok(()) => write_all_fd(w_fd, &[0u8]),
+            Ok(()) => super::sys::write_all_fd(w_fd, &[0u8]),
             Err(e) => {
                 let msg = e.to_string();
                 let mut out = Vec::with_capacity(1 + msg.len().min(1024));
                 out.push(1u8);
                 out.extend_from_slice(&msg.as_bytes()[..msg.len().min(1024)]);
-                write_all_fd(w_fd, &out);
+                super::sys::write_all_fd(w_fd, &out);
             }
         }
         // SAFETY: terminate forked helper without running parent destructors.
@@ -1406,23 +1394,6 @@ fn netns_pid(procs: &HashMap<libc::pid_t, KeeperProc>, id: &str) -> Option<libc:
         .values()
         .find(|p| p.run.id == id && p.run.container.is_none() && p.exited.is_none())
         .map(|p| p.run.pid)
-}
-
-fn child_signals_fd() -> io::Result<OwnedFd> {
-    // SAFETY: valid sigset initialization and signalfd creation.
-    unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut set);
-        libc::sigaddset(&mut set, libc::SIGCHLD);
-        if libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let fd = libc::signalfd(-1, &set, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(OwnedFd::from_raw_fd(fd))
-    }
 }
 
 fn start_mount_for_run(
@@ -1630,7 +1601,7 @@ fn serve_ctl_loop(listener: &UnixListener, dir: &Path, rec: &KeeperRecord) -> io
         procs_dir: Some(dir.join("procs")),
         netns_dir: PathBuf::from(super::netns::NETNS_DIR),
     };
-    let term = term_signals_fd()?;
+    let term = super::sys::signal_fd(&[libc::SIGTERM, libc::SIGINT])?;
     serve_ctl_loop_with(listener, rec, &cfg, Some(term.as_raw_fd()), Some(&paths))
 }
 
@@ -1650,7 +1621,7 @@ pub fn serve_ctl_loop_with(
     stop_fd: Option<RawFd>,
     paths: Option<&Paths>,
 ) -> io::Result<()> {
-    let sigchld = child_signals_fd()?;
+    let sigchld = super::sys::signal_fd(&[libc::SIGCHLD])?;
     let mut log_writer = super::logwriter::LogWriter::spawn()?;
     let mut procs: HashMap<libc::pid_t, KeeperProc> = HashMap::new();
     let mut pinned_netns = false;
@@ -3008,48 +2979,6 @@ fn handle_stats_query(procs: &HashMap<libc::pid_t, KeeperProc>, paths: Option<&P
     }
 }
 
-fn term_signals_fd() -> io::Result<OwnedFd> {
-    // SAFETY: valid sigset initialization and signalfd creation.
-    unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut set);
-        libc::sigaddset(&mut set, libc::SIGTERM);
-        libc::sigaddset(&mut set, libc::SIGINT);
-        if libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let fd = libc::signalfd(-1, &set, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(OwnedFd::from_raw_fd(fd))
-    }
-}
-
-fn make_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0 as RawFd; 2];
-    // SAFETY: `fds` is a valid 2-int array for `pipe2`.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: both ends are fresh open descriptors owned by us.
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
-}
-
-fn write_all_fd(fd: RawFd, mut data: &[u8]) {
-    while !data.is_empty() {
-        // SAFETY: valid readable slice and open descriptor.
-        let n = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
-        if n > 0 {
-            data = &data[n as usize..];
-        } else if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        } else {
-            break;
-        }
-    }
-}
-
 fn read_some_deadline(fd: RawFd, buf: &mut [u8], deadline: Instant) -> io::Result<usize> {
     loop {
         let now = Instant::now();
@@ -3118,7 +3047,7 @@ mod tests {
     use std::process::Command;
 
     fn temp_root(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("kiri-keeper-test-{tag}-{}-{}", std::process::id(), super::super::sys::boottime_ns()));
+        let dir = std::env::temp_dir().join(format!("kiri-keeper-test-{tag}-{}-{}", std::process::id(), crate::linux::sys::boottime_ns()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
@@ -3549,7 +3478,7 @@ mod tests {
         let (pid, starttime, dev, ino) = self_identity().unwrap();
         let rec = make_record(&pod, pid, starttime, dev, ino);
         let daemon_lock_path = root.join(DAEMON_LOCK_FILE);
-        let (stop_r, stop_w) = make_cloexec_pipe().unwrap();
+        let (stop_r, stop_w) = crate::linux::sys::pipe().unwrap();
 
         let cfg = CtlConfig {
             daemon_lock_path: daemon_lock_path.clone(),
@@ -3700,7 +3629,7 @@ mod tests {
         let daemon_lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(&daemon_lock_path).unwrap();
         assert!(try_lock_ex(&daemon_lock).unwrap());
 
-        let (stop_r, stop_w) = make_cloexec_pipe().unwrap();
+        let (stop_r, stop_w) = crate::linux::sys::pipe().unwrap();
         let cfg = CtlConfig {
             daemon_lock_path,
             own_cg: peer::own_cgroup_path(),
@@ -3823,7 +3752,7 @@ mod tests {
         let daemon_lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(&daemon_lock_path).unwrap();
         assert!(try_lock_ex(&daemon_lock).unwrap());
 
-        let (stop_r, stop_w) = make_cloexec_pipe().unwrap();
+        let (stop_r, stop_w) = crate::linux::sys::pipe().unwrap();
         let cfg = CtlConfig {
             daemon_lock_path,
             own_cg: peer::own_cgroup_path(),
@@ -3989,7 +3918,7 @@ mod tests {
         let daemon_lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(&daemon_lock_path).unwrap();
         assert!(try_lock_ex(&daemon_lock).unwrap());
 
-        let (stop_r, stop_w) = make_cloexec_pipe().unwrap();
+        let (stop_r, stop_w) = crate::linux::sys::pipe().unwrap();
         let cfg = CtlConfig {
             daemon_lock_path,
             own_cg: peer::own_cgroup_path(),
@@ -4151,7 +4080,7 @@ mod tests {
             run_dir: dir.join("c"),
             record_extra_cgroups: false,
         };
-        let (stop_r, stop_w) = make_cloexec_pipe().unwrap();
+        let (stop_r, stop_w) = crate::linux::sys::pipe().unwrap();
         let rec_srv = rec.clone();
         let server = std::thread::spawn(move || {
             let _ = serve_ctl_loop_with(&listener, &rec_srv, &cfg, Some(stop_r.as_raw_fd()), Some(&paths));

@@ -216,24 +216,6 @@ fn make_nonblock_sock(domain: libc::c_int, ty: libc::c_int, proto: libc::c_int) 
     Ok(owned)
 }
 
-fn make_wake_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [-1i32; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-    for fd in [r.as_raw_fd(), w.as_raw_fd()] {
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            if flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-            }
-        }
-    }
-    Ok((r, w))
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct FlowKey {
     guest_ip: [u8; 4],
@@ -955,7 +937,7 @@ pub struct NetHost {
 
 impl NetHost {
     pub fn new(guest_mac: [u8; 6]) -> io::Result<(Arc<Self>, OwnedFd)> {
-        let (wake_r, wake_w) = make_wake_pipe()?;
+        let (wake_r, wake_w) = crate::wake_pipe()?;
         let host = Arc::new(Self {
             state: Arc::new(Mutex::new(NetState {
                 guest_mac,
@@ -1700,7 +1682,7 @@ mod tests {
             icmp: Vec::new(),
             isn_counter: 1,
         };
-        let (r_fd, w_fd) = make_wake_pipe().unwrap();
+        let (r_fd, w_fd) = crate::wake_pipe().unwrap();
         let key = FlowKey { guest_ip: GUEST_IP, guest_port: 50000, remote_ip: GW_IP, remote_port: 8080 };
         let now = Instant::now();
         st.tcp.insert(
@@ -1782,7 +1764,7 @@ mod tests {
             icmp: Vec::new(),
             isn_counter: 1,
         };
-        let (_r_fd, w_fd) = make_wake_pipe().unwrap();
+        let (_r_fd, w_fd) = crate::wake_pipe().unwrap();
         let key = FlowKey { guest_ip: GUEST_IP, guest_port: 51000, remote_ip: GW_IP, remote_port: 8080 };
         let now = Instant::now();
         // Remote already sent FIN at seq 200 -> host_seq = 201, state = FinSent.
@@ -1834,7 +1816,7 @@ mod tests {
             icmp: Vec::new(),
             isn_counter: 1,
         };
-        let (_r_fd, w_fd) = make_wake_pipe().unwrap();
+        let (_r_fd, w_fd) = crate::wake_pipe().unwrap();
         let key = FlowKey { guest_ip: GUEST_IP, guest_port: 52000, remote_ip: GW_IP, remote_port: 8080 };
         let old = Instant::now() - TCP_RETX_INTERVAL - Duration::from_millis(50);
         st.tcp.insert(

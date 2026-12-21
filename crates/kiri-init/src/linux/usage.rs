@@ -16,7 +16,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -35,13 +35,7 @@ impl Job {
     /// The caller must be single-threaded, as with any fork that allocates
     /// in the child (the agent is).
     pub fn start(layers: &Path, containers: &Path, volumes: &Path) -> io::Result<Job> {
-        let mut fds = [0 as RawFd; 2];
-        // SAFETY: `fds` has room for the two descriptors pipe2 writes.
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: pipe2 succeeded, so both descriptors are fresh and ours.
-        let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let (r, w) = super::sys::pipe()?;
         // SAFETY: the agent is single-threaded, so the child is a consistent
         // copy. It only measures, writes and exits.
         match unsafe { libc::fork() } {

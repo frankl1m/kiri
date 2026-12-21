@@ -385,10 +385,7 @@ fn other_engine_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
-/// `'…'` for sh.
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
+use kiri_common::sh::quote as sh_quote;
 
 fn validate_plist_path_arg<'a>(path: &'a Path, what: &str) -> io::Result<&'a str> {
     let Some(s) = path.to_str() else {
@@ -452,12 +449,6 @@ fn find_docker_socket_helper() -> io::Result<PathBuf> {
     let found = find_docker_socket_helper_in(bundle_contents().as_deref(), resolved_exe().as_deref())
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{SOCKET_HELPER_BIN_NAME} helper binary not found")))?;
     Ok(found.canonicalize().unwrap_or(found))
-}
-
-fn sha256_file_hex(path: &Path) -> io::Result<String> {
-    use sha2::{Digest, Sha256};
-    let bytes = std::fs::read(path)?;
-    Ok(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn parse_codesign_team_id(stderr: &str) -> Option<String> {
@@ -587,7 +578,7 @@ fn docker_socket_script() -> io::Result<Option<String>> {
     }
     let helper_src = find_docker_socket_helper()?;
     verify_helper_signature(&helper_src, team_id.as_deref())?;
-    let sum = sha256_file_hex(&helper_src)?;
+    let sum = crate::tools::sha256(&helper_src)?;
     docker_socket_command_for(&ours, &helper_src, &sum, team_id.as_deref(), link_now).map(Some)
 }
 
@@ -613,7 +604,7 @@ pub(crate) fn docker_socket_migration_script() -> Option<String> {
     let link_now = docker_sock_at_ours(&ours) == Endpoint::Kiri;
     let helper_src = find_docker_socket_helper().ok()?;
     verify_helper_signature(&helper_src, team_id.as_deref()).ok()?;
-    let sum = sha256_file_hex(&helper_src).ok()?;
+    let sum = crate::tools::sha256(&helper_src).ok()?;
     docker_socket_command_for(&ours, &helper_src, &sum, team_id.as_deref(), link_now).ok()
 }
 
@@ -1127,28 +1118,12 @@ fn extra_kiri_plugin_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Lexically normalizes a path (collapsing `.` and `..`, dropping trailing
-/// slashes) without touching the filesystem, so dangling symlinks resolve too.
-fn normalize_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
 /// Resolves a symlink target relative to `link`'s parent directory, lexically.
 fn resolve_link_target(link: &Path, target: &Path) -> PathBuf {
     if target.is_relative() {
-        normalize_path(&link.parent().map_or_else(|| target.to_path_buf(), |p| p.join(target)))
+        crate::update::lexical_normalize(&link.parent().map_or_else(|| target.to_path_buf(), |p| p.join(target)))
     } else {
-        normalize_path(target)
+        crate::update::lexical_normalize(target)
     }
 }
 
@@ -1181,11 +1156,11 @@ fn is_kiri_app_plugins_dir(norm: &Path) -> bool {
 /// `.app` bundle's `Contents/Resources/bin/cli-plugins`, or Kiri Lite's
 /// default `Library/Application Support/Kiri/cli/cli-plugins`.
 fn is_kiri_plugin_dir(dir: &Path, our_plugins: Option<&Path>, extra_kiri_dirs: &[PathBuf]) -> bool {
-    let norm = normalize_path(dir);
-    if our_plugins.is_some_and(|p| normalize_path(p) == norm) {
+    let norm = crate::update::lexical_normalize(dir);
+    if our_plugins.is_some_and(|p| crate::update::lexical_normalize(p) == norm) {
         return true;
     }
-    if extra_kiri_dirs.iter().any(|p| normalize_path(p) == norm) {
+    if extra_kiri_dirs.iter().any(|p| crate::update::lexical_normalize(p) == norm) {
         return true;
     }
     is_kiri_app_plugins_dir(&norm)
@@ -3713,7 +3688,7 @@ mod tests {
 
         // Execute migration while Kiri's socket is live (`[ -e sock_dst ]` is true!): must succeed (exit 0),
         // install helper + plist atomically, and keep `sock_dst -> ours`.
-        let sum = super::sha256_file_hex(&bundled_helper).unwrap();
+        let sum = crate::tools::sha256(&bundled_helper).unwrap();
         let mig_cmd = super::docker_socket_command_in(
             &ours,
             &bundled_helper,
@@ -3764,7 +3739,7 @@ mod tests {
         assert!(!Command::new("/bin/sh").args(["-c", &tampered_cmd]).status().unwrap().success());
         let piggybacked = format!("({tampered_cmd}) || true");
         assert!(Command::new("/bin/sh").args(["-c", &piggybacked]).status().unwrap().success());
-        assert_eq!(super::sha256_file_hex(&helper_dst).unwrap(), sum, "installed helper must not be overwritten on SHA-256 mismatch");
+        assert_eq!(crate::tools::sha256(&helper_dst).unwrap(), sum, "installed helper must not be overwritten on SHA-256 mismatch");
         assert!(!PathBuf::from(format!("{}.new", helper_dst.display())).exists());
 
         // When another engine (e.g. stopped OrbStack with a dangling symlink) owns `/var/run/docker.sock`,

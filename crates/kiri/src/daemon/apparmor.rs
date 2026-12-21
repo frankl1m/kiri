@@ -173,7 +173,7 @@ pub fn may_not_load(root: &Path) -> Option<String> {
 /// (a reboot).
 pub fn stamp(text: &str) -> String {
     use sha2::Digest;
-    sha2::Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    kiri_image::hex(&sha2::Sha256::digest(text.as_bytes()))
 }
 
 /// `apparmor_parser`: on PATH, else where distributions put it.

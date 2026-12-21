@@ -70,7 +70,7 @@ pub fn sha256(path: &Path) -> io::Result<String> {
         }
         h.update(&buf[..n]);
     }
-    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(kiri_image::hex(&h.finalize()))
 }
 
 /// Refuses a file whose SHA-256 is not the pinned one, and deletes it.
@@ -357,7 +357,7 @@ fn unpack_docker_binary(tgz_path: &Path, out_path: &Path) -> io::Result<()> {
 
 #[cfg(any(target_os = "linux", test))]
 fn linux_docker_wrapper(exec_bin: &Path) -> String {
-    let quoted = format!("'{}'", exec_bin.to_string_lossy().replace('\'', r"'\''"));
+    let quoted = kiri_common::sh::quote(&exec_bin.to_string_lossy());
     format!(
         "#!/bin/sh\n\
          if [ -z \"${{DOCKER_HOST:-}}\" ] && [ -z \"${{DOCKER_CONTEXT:-}}\" ]; then\n\

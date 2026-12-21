@@ -38,6 +38,7 @@
 //! that line on, and after `+` the connection is relayed as any other, with
 //! credit (see crates/kiri/src/daemon/pipedial.rs).
 
+use kiri_common::frame::{header, read_frame};
 use std::collections::HashMap;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::net::Shutdown;
@@ -76,11 +77,6 @@ const DIALLED: u32 = 1 << 31;
 /// Dials waiting for kiri-win's answer, at most, and for how long.
 const MAX_DIALS: usize = 64;
 const DIAL_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
-
-/// The largest frame either side accepts. Both send at most 64 KiB of
-/// data per frame; without a bound, a length of up to 4 GiB was allocated
-/// as read.
-const MAX_FRAME: usize = 1 << 20;
 
 /// Bytes of one connection one way that may be unacknowledged. Some MB/s
 /// over a sub-millisecond round trip need far less; it is the most a
@@ -1003,33 +999,6 @@ fn send(out: &Out, kind: u8, id: u32, data: &[u8]) -> io::Result<()> {
     w.flush()
 }
 
-fn header(kind: u8, id: u32, len: usize) -> [u8; 9] {
-    let mut h = [0u8; 9];
-    h[0] = kind;
-    h[1..5].copy_from_slice(&id.to_be_bytes());
-    h[5..].copy_from_slice(&(len as u32).to_be_bytes());
-    h
-}
-
-/// The next frame, or None when the other side has gone.
-fn read_frame(r: &mut impl Read) -> io::Result<Option<(u8, u32, Vec<u8>)>> {
-    let mut h = [0u8; 9];
-    match r.read_exact(&mut h) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let id = u32::from_be_bytes([h[1], h[2], h[3], h[4]]);
-    let len = u32::from_be_bytes([h[5], h[6], h[7], h[8]]) as usize;
-    // The length comes off the wire: refuse it before allocating it.
-    if len > MAX_FRAME {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("frame of {len} bytes")));
-    }
-    let mut data = vec![0u8; len];
-    r.read_exact(&mut data)?;
-    Ok(Some((h[0], id, data)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1049,9 +1018,9 @@ mod tests {
 
     #[test]
     fn oversized_frames_are_refused() {
-        let mut wire = super::header(super::DATA, 7, super::MAX_FRAME).to_vec();
-        wire.resize(wire.len() + super::MAX_FRAME, 0);
-        assert_eq!(super::read_frame(&mut &wire[..]).unwrap().map(|f| f.2.len()), Some(super::MAX_FRAME));
+        let mut wire = super::header(super::DATA, 7, kiri_common::frame::MAX_FRAME).to_vec();
+        wire.resize(wire.len() + kiri_common::frame::MAX_FRAME, 0);
+        assert_eq!(super::read_frame(&mut &wire[..]).unwrap().map(|f| f.2.len()), Some(kiri_common::frame::MAX_FRAME));
         // 4 GiB claimed, nothing behind it: an error at once, not an allocation.
         let huge = super::header(super::DATA, 7, u32::MAX as usize);
         assert_eq!(super::read_frame(&mut &huge[..]).unwrap_err().kind(), std::io::ErrorKind::InvalidData);

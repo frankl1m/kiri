@@ -19,7 +19,7 @@ use kiri_image::Store;
 use kiri_proto::run_flags;
 
 use crate::guest::{BootOptions, Guest, RunRequest};
-use crate::run::{ensure_layers, image, layers_top_down, new_id};
+use crate::run::{ensure_layers, image, layers_top_down};
 
 const USAGE: &str = "usage: kiri bench [--runs N] [--image IMAGE] [--network none|bridge] [--only kiri|orbstack|docker]";
 
@@ -128,7 +128,7 @@ fn kiri(o: &Opts, warmup: usize) -> io::Result<Vec<Duration>> {
     let mut times = Vec::with_capacity(o.runs);
     let (mut setup, mut process) = (Duration::ZERO, Duration::ZERO);
     for i in 0..warmup + o.runs {
-        let id = new_id();
+        let id = crate::daemon::engine::random_hex(6);
         let req = RunRequest {
             id: &id,
             layers: &layers,

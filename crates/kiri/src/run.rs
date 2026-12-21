@@ -155,17 +155,6 @@ pub fn layers_top_down(image: &Image) -> Vec<String> {
     image.layers.iter().rev().map(|l| l.digest.clone()).collect()
 }
 
-/// A fresh 12-hex-digit container id.
-pub fn new_id() -> String {
-    let mut b = [0u8; 6];
-    let filled = std::fs::File::open("/dev/urandom").and_then(|mut f| io::Read::read_exact(&mut f, &mut b));
-    if filled.is_err() {
-        let t = Instant::now().elapsed().as_nanos() as u64 ^ std::process::id() as u64;
-        b.copy_from_slice(&t.to_le_bytes()[..6]);
-    }
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
 pub fn run(args: &[String]) -> io::Result<()> {
     let Some(o) = parse(args)? else {
         println!("{USAGE}");
@@ -186,7 +175,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
 
     let mut env = image.config.env.clone();
     env.extend(o.env.iter().cloned());
-    let id = new_id();
+    let id = crate::daemon::engine::random_hex(6);
     let layers = layers_top_down(&image);
     let req = RunRequest {
         id: &id,

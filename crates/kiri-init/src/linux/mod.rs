@@ -15,8 +15,9 @@ mod icmp_relay;
 mod inroot;
 mod keeper;
 mod layers;
-mod localtime;
 mod logwriter;
+#[cfg(test)]
+mod looptest;
 mod net;
 mod netlink;
 mod netns;

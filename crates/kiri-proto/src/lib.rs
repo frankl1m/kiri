@@ -116,6 +116,14 @@ pub const KEEPER_ROOT: &str = "/run/kiri-keeper";
 /// daemon (or the daemon-down CLI stop path) to authorize `Attach` (R4).
 pub const DAEMON_LOCK_FILE: &str = "daemon.lock";
 
+/// A keeper's files in its folder, `/run/kiri-keeper/<pod-id>`: the lock it
+/// holds while it lives, its [`KeeperRecord`] and its control socket.
+pub const KEEPER_LOCK_FILE: &str = "lock";
+pub const KEEPER_RECORD_FILE: &str = "keeper";
+pub const KEEPER_CTL_SOCK_FILE: &str = "ctl.sock";
+/// The most bytes a [`KeeperRecord`]'s file may have.
+pub const MAX_KEEPER_RECORD_BYTES: usize = 16 * 1024;
+
 /// Whether `id` is a valid 64-character hex pod identifier.
 pub fn is_valid_pod_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
@@ -745,6 +753,38 @@ pub const EGRESS_ICMP_PORT: u32 = 1039;
 pub const EGRESS_ICMP_MAX_FRAME: usize = 1600;
 /// Minimum ICMP relay frame body size (`10`-byte header + `8`-byte ICMP header).
 pub const EGRESS_ICMP_MIN_FRAME: usize = 18;
+
+/// Bytes of an ICMP relay frame's body before the ICMP message: the two
+/// addresses, the TTL and the flags.
+const EGRESS_ICMP_HDR_LEN: usize = 10;
+
+/// Encodes one framed ICMP relay message (`u16 BE len | ip_a | ip_b | ttl | flags | icmp`).
+pub fn encode_icmp_frame(ip_a: [u8; 4], ip_b: [u8; 4], ttl: u8, icmp: &[u8]) -> Option<Vec<u8>> {
+    let body_len = EGRESS_ICMP_HDR_LEN.checked_add(icmp.len())?;
+    if !(EGRESS_ICMP_MIN_FRAME..=EGRESS_ICMP_MAX_FRAME).contains(&body_len) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(2 + body_len);
+    out.extend_from_slice(&(body_len as u16).to_be_bytes());
+    out.extend_from_slice(&ip_a);
+    out.extend_from_slice(&ip_b);
+    out.push(ttl);
+    out.push(0);
+    out.extend_from_slice(icmp);
+    Some(out)
+}
+
+/// Decodes one ICMP relay frame body (after the 2-byte length prefix).
+pub fn decode_icmp_frame(body: &[u8]) -> Option<([u8; 4], [u8; 4], u8, &[u8])> {
+    if !(EGRESS_ICMP_MIN_FRAME..=EGRESS_ICMP_MAX_FRAME).contains(&body.len()) {
+        return None;
+    }
+    let ip_a = [body[0], body[1], body[2], body[3]];
+    let ip_b = [body[4], body[5], body[6], body[7]];
+    let ttl = body[8];
+    let icmp = &body[EGRESS_ICMP_HDR_LEN..];
+    Some((ip_a, ip_b, ttl, icmp))
+}
 
 /// vsock port of the guest's USB passthrough: one connection per device,
 /// `speed u32 | devid u32` then USB/IP (crates/kiri-init/src/linux/usb.rs).

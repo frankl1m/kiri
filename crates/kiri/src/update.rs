@@ -370,8 +370,10 @@ fn is_kiri_formula_name(s: &str) -> bool {
     s == "kiri" || s.starts_with("kiri@")
 }
 
+/// Lexically normalizes a path (collapsing `.` and `..`, dropping trailing
+/// slashes) without touching the filesystem, so dangling symlinks resolve too.
 #[cfg(any(target_os = "macos", test))]
-fn lexical_normalize(path: &Path) -> PathBuf {
+pub(crate) fn lexical_normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
@@ -581,7 +583,7 @@ fn fetch_and_check(release: &Release, app: &Path, dir: &Path, progress: &mut dyn
         progress(got, total);
     }
     out.sync_all()?;
-    let sum: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let sum: String = kiri_image::hex(&hash.finalize());
     if !sum.eq_ignore_ascii_case(release.sha256.trim()) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("download does not match its SHA-256 (got {sum})")));
     }

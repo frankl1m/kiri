@@ -1579,7 +1579,7 @@ fn keychain_set(plugin_id: &str, key: &str, val: &str) -> bool {
         return false;
     }
     let account = format!("{plugin_id}:{key}");
-    let hex: String = val.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let hex: String = kiri_image::hex(val.as_bytes());
     let line = format!("add-generic-password -U -s com.runkiri.plugin -a {account} -X {hex}\n");
     if line.len() >= 4000 {
         return false;
@@ -1686,7 +1686,7 @@ pub fn folder_sha256(dir: &Path) -> Result<String, String> {
             h.update(&buf[..n]);
         }
     }
-    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let hex: String = kiri_image::hex(&h.finalize());
     Ok(format!("sha256:{hex}"))
 }
 
@@ -1949,21 +1949,7 @@ fn load_screenshots(dir: &Path, names: &[String]) -> Vec<String> {
     out
 }
 
-pub(crate) fn b64_encode(input: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(T[((n >> 18) & 63) as usize] as char);
-        out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
-    }
-    out
-}
+pub(crate) use kiri_common::b64::encode as b64_encode;
 
 #[cfg(test)]
 mod tests {
@@ -2108,7 +2094,8 @@ for line in sys.stdin:
         let plugins = Plugins::load(root.join("state"));
         plugins.set_bridge(Arc::new(MockBridge));
         plugins.set_spawner(Arc::new(|_m, dir| {
-            Command::new("python3")
+            // Windows may have only the Microsoft Store's stand-in as python3.
+            Command::new(if cfg!(windows) { "python" } else { "python3" })
                 .arg("-u")
                 .arg(dir.join("plugin.py"))
                 .stdin(Stdio::piped())

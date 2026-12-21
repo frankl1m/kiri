@@ -9,7 +9,7 @@
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -150,8 +150,8 @@ pub fn pin(netns_dir: &Path, pod_id: &str) -> io::Result<(PathBuf, u64)> {
 }
 
 fn pin_mount_child(target: &Path, c_target: &CString) -> io::Result<(PathBuf, u64)> {
-    let (ready_r, ready_w) = make_cloexec_pipe()?;
-    let (done_r, done_w) = make_cloexec_pipe()?;
+    let (ready_r, ready_w) = super::sys::pipe()?;
+    let (done_r, done_w) = super::sys::pipe()?;
     let rw_fd = ready_w.as_raw_fd();
     let dr_fd = done_r.as_raw_fd();
     // SAFETY: sysconf takes no pointers.
@@ -181,13 +181,13 @@ fn pin_mount_child(target: &Path, c_target: &CString) -> io::Result<(PathBuf, u6
             bring_lo_up()
         })();
         match setup {
-            Ok(()) => write_all_fd(rw_fd, &[0u8]),
+            Ok(()) => super::sys::write_all_fd(rw_fd, &[0u8]),
             Err(e) => {
                 let msg = e.to_string();
                 let mut out = Vec::with_capacity(1 + msg.len().min(256));
                 out.push(1u8);
                 out.extend_from_slice(&msg.as_bytes()[..msg.len().min(256)]);
-                write_all_fd(rw_fd, &out);
+                super::sys::write_all_fd(rw_fd, &out);
                 // SAFETY: exit immediately without running parent destructors.
                 unsafe { libc::_exit(1) };
             }
@@ -331,30 +331,6 @@ fn bring_lo_up() -> io::Result<()> {
         })();
         libc::close(sock);
         res
-    }
-}
-
-fn make_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0 as RawFd; 2];
-    // SAFETY: valid 2-fd array for `pipe2`.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fresh open descriptors owned by us.
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
-}
-
-fn write_all_fd(fd: RawFd, mut data: &[u8]) {
-    while !data.is_empty() {
-        // SAFETY: valid slice and open fd.
-        let n = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
-        if n > 0 {
-            data = &data[n as usize..];
-        } else if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        } else {
-            break;
-        }
     }
 }
 

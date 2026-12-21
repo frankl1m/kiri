@@ -1631,14 +1631,7 @@ mod tests {
         assert!(super::verify_ed25519_with_key(&pub_hex, &rel).is_ok());
 
         // Base64 encoding of the same 64-byte signature also verifies.
-        const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut sig_b64 = String::new();
-        for c in sig.as_ref().chunks(3) {
-            let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
-            for i in 0..4 {
-                sig_b64.push(if i <= c.len() { B64[((n >> (18 - 6 * i)) & 63) as usize] as char } else { '=' });
-            }
-        }
+        let sig_b64 = kiri_common::b64::encode(sig.as_ref());
         let rel_b64 = Release { signature: sig_b64, ..rel.clone() };
         assert!(super::verify_ed25519_with_key(&pub_hex, &rel_b64).is_ok());
 

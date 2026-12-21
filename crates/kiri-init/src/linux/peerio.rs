@@ -162,9 +162,6 @@ fn fs_ids(pid: libc::pid_t) -> io::Result<(u32, u32)> {
     Ok((field("Uid:").ok_or_else(|| io::Error::other("no uid"))?, field("Gid:").ok_or_else(|| io::Error::other("no gid"))?))
 }
 
-const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
-const RESOLVE_IN_ROOT: u64 = 0x10;
-
 /// `path` opened inside `root`: openat2 confined to it, or, on a kernel
 /// without openat2, Kiri's own in-root lookup and a reopen.
 fn open_in(root: &fs::File, path: &str, flags: i32) -> io::Result<fs::File> {
@@ -172,18 +169,11 @@ fn open_in(root: &fs::File, path: &str, flags: i32) -> io::Result<fs::File> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "an absolute path is needed"));
     }
     let c = std::ffi::CString::new(path).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
-    // SAFETY: a zeroed open_how filled field by field.
-    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags = flags as u64;
-    how.mode = if flags & libc::O_CREAT != 0 { 0o640 } else { 0 };
-    how.resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS;
-    // SAFETY: openat2 with a valid dirfd, path and open_how of the size passed.
-    let fd = unsafe { libc::syscall(libc::SYS_openat2, root.as_raw_fd(), c.as_ptr(), &how as *const libc::open_how, std::mem::size_of::<libc::open_how>()) };
-    if fd >= 0 {
-        // SAFETY: a fresh descriptor.
-        return Ok(unsafe { fs::File::from_raw_fd(fd as RawFd) });
-    }
-    let e = io::Error::last_os_error();
+    let mode = if flags & libc::O_CREAT != 0 { 0o640 } else { 0 };
+    let e = match super::sys::openat2(std::os::fd::AsFd::as_fd(root), &c, flags, mode, libc::RESOLVE_IN_ROOT | libc::RESOLVE_NO_MAGICLINKS) {
+        Ok(fd) => return Ok(fd.into()),
+        Err(e) => e,
+    };
     if e.raw_os_error() != Some(libc::ENOSYS) {
         return Err(e);
     }

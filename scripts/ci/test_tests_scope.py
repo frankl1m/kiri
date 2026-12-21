@@ -443,6 +443,10 @@ class NotRust(unittest.TestCase):
         self.assertTrue(res["suites_changed"])
         out, res = run({"crates/kiri-init/src/linux/mod.rs": "pub fn main() { 1; }\n"})
         self.assertTrue(res["linux_host_changed"])
+        # Code the engine and the agent share.
+        for path in ("crates/kiri-common/src/sh.rs", "crates/kiri-proto/src/lib.rs", "crates/kiri-vmm/src/pipe.rs"):
+            out, res = run({path: "pub fn main() { 1; }\n"})
+            self.assertTrue(res["linux_host_changed"], path)
         out, res = run(edit("crates/kiri/src/daemon/vmlink.rs", "1", "2"))
         self.assertTrue(res["linux_host_changed"])
         # Comment-only or macOS-only daemon edits should not trigger linux-host.
