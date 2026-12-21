@@ -72,6 +72,7 @@ fn read_host_dns() -> Ipv4Addr {
             if let Some(rest) = line.strip_prefix("nameserver")
                 && let Ok(ip) = rest.trim().parse::<Ipv4Addr>()
                 && !ip.is_loopback()
+                && !ip.is_unspecified()
             {
                 return ip;
             }
@@ -319,11 +320,39 @@ struct IcmpFlow {
 
 struct NetState {
     guest_mac: [u8; 6],
+    host_loopback: bool,
     rx_frames: VecDeque<Vec<u8>>,
     tcp: HashMap<FlowKey, TcpFlow>,
     udp: HashMap<FlowKey, UdpFlow>,
     icmp: Vec<IcmpFlow>,
     isn_counter: u32,
+}
+
+/// Resolves the host socket destination IP for a guest UDP/TCP packet, or
+/// returns `None` when the destination is refused (#1527):
+/// - Port 0 is never forwarded.
+/// - Gateway port 53 (UDP/TCP DNS) always forwards to the host's non-loopback
+///   upstream DNS server.
+/// - Other gateway ports rewrite to `127.0.0.1` only when `host_loopback` is
+///   enabled (`KIRI_HOST_LOOPBACK`).
+/// - Direct loopback (`127.0.0.0/8`) and unspecified (`0.0.0.0`) destinations
+///   on the VM interface are always refused so raw frames cannot bypass
+///   `KIRI_HOST_LOOPBACK=off`.
+fn resolve_nat_dst(dst_ip: [u8; 4], dst_port: u16, host_loopback: bool, dns: impl FnOnce() -> [u8; 4]) -> Option<[u8; 4]> {
+    if dst_port == 0 {
+        return None;
+    }
+    if dst_ip == GW_IP {
+        if dst_port == 53 {
+            return Some(dns());
+        }
+        return host_loopback.then_some([127, 0, 0, 1]);
+    }
+    let addr = Ipv4Addr::from(dst_ip);
+    if addr.is_loopback() || addr.is_unspecified() {
+        return None;
+    }
+    Some(dst_ip)
 }
 
 impl NetState {
@@ -499,13 +528,8 @@ impl NetState {
             return;
         }
 
-        // Redirect DNS to gateway 192.168.64.1:53 -> macOS host upstream DNS.
-        let real_dst_ip = if dst_ip == GW_IP && dst_port == 53 {
-            read_host_dns().octets()
-        } else if dst_ip == GW_IP {
-            [127, 0, 0, 1]
-        } else {
-            dst_ip
+        let Some(real_dst_ip) = resolve_nat_dst(dst_ip, dst_port, self.host_loopback, || read_host_dns().octets()) else {
+            return;
         };
 
         let sa = libc::sockaddr_in {
@@ -572,6 +596,10 @@ impl NetState {
             reply[2..4].copy_from_slice(&csum.to_be_bytes());
             let frame = build_eth_ipv4(self.guest_mac, GW_IP, src_ip, IPPROTO_ICMP, &reply);
             self.push_rx(frame);
+            return;
+        }
+        let dst_addr = Ipv4Addr::from(dst_ip);
+        if dst_addr.is_loopback() || dst_addr.is_unspecified() {
             return;
         }
         // Unprivileged macOS ICMP datagram socket!
@@ -770,6 +798,13 @@ impl NetState {
             oi += olen;
         }
 
+        let Some(target_ip) = resolve_nat_dst(dst_ip, dst_port, self.host_loopback, || read_host_dns().octets()) else {
+            self.push_rx(build_tcp_frame(
+                self.guest_mac, dst_ip, dst_port, src_ip, src_port, 0, seq.wrapping_add(1), TCP_RST | TCP_ACK, 0, false, &[],
+            ));
+            return;
+        };
+
         if !self.tcp.contains_key(&key) && self.tcp.len() >= max_flows {
             self.push_rx(build_tcp_frame(
                 self.guest_mac, dst_ip, dst_port, src_ip, src_port, 0, seq.wrapping_add(1), TCP_RST | TCP_ACK, 0, false, &[],
@@ -777,7 +812,6 @@ impl NetState {
             return;
         }
 
-        let target_ip = if dst_ip == GW_IP { [127, 0, 0, 1] } else { dst_ip };
         let sock = match make_nonblock_sock(libc::AF_INET, libc::SOCK_STREAM, 0) {
             Ok(s) => s,
             Err(_) => {
@@ -936,11 +970,12 @@ pub struct NetHost {
 }
 
 impl NetHost {
-    pub fn new(guest_mac: [u8; 6]) -> io::Result<(Arc<Self>, OwnedFd)> {
+    pub fn new(guest_mac: [u8; 6], host_loopback: bool) -> io::Result<(Arc<Self>, OwnedFd)> {
         let (wake_r, wake_w) = crate::wake_pipe()?;
         let host = Arc::new(Self {
             state: Arc::new(Mutex::new(NetState {
                 guest_mac,
+                host_loopback,
                 rx_frames: VecDeque::new(),
                 tcp: HashMap::new(),
                 udp: HashMap::new(),
@@ -1117,10 +1152,10 @@ impl SocketNat {
     /// Starts the stack for a guest network card with MAC address `mac`
     /// (`aa:bb:cc:dd:ee:ff`). Returns it and the descriptor for the VM's
     /// `VZFileHandleNetworkDeviceAttachment`.
-    pub fn start(mac: &str) -> io::Result<(SocketNat, OwnedFd)> {
+    pub fn start(mac: &str, host_loopback: bool) -> io::Result<(SocketNat, OwnedFd)> {
         let mac = parse_mac(mac)?;
         let (link, vm_end) = SocketLink::pair()?;
-        let (host, wake_r) = NetHost::new(mac)?;
+        let (host, wake_r) = NetHost::new(mac, host_loopback)?;
         let worker = spawn_net_worker(Arc::clone(&host), wake_r, link)?;
         Ok((SocketNat { host, worker: Some(worker) }, vm_end))
     }
@@ -1522,7 +1557,7 @@ mod tests {
     #[test]
     fn a_socket_link_carries_frames_both_ways() {
         let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
-        let (nat, vm) = SocketNat::start("aa:bb:cc:dd:ee:ff").unwrap();
+        let (nat, vm) = SocketNat::start("aa:bb:cc:dd:ee:ff", true).unwrap();
         let timeout = libc::timeval { tv_sec: 5, tv_usec: 0 };
         // SAFETY: a valid socket and a timeval-sized option value.
         unsafe {
@@ -1557,6 +1592,7 @@ mod tests {
 
         let mut st = NetState {
             guest_mac: mac,
+            host_loopback: true,
             rx_frames: VecDeque::new(),
             tcp: HashMap::new(),
             udp: HashMap::new(),
@@ -1630,7 +1666,7 @@ mod tests {
             }
         });
 
-        let (nat, vm) = SocketNat::start("aa:bb:cc:dd:ee:01").unwrap();
+        let (nat, vm) = SocketNat::start("aa:bb:cc:dd:ee:01", true).unwrap();
         let timeout = libc::timeval { tv_sec: 5, tv_usec: 0 };
         unsafe {
             libc::setsockopt(
@@ -1671,6 +1707,7 @@ mod tests {
         let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02];
         let mut st = NetState {
             guest_mac: mac,
+            host_loopback: true,
             rx_frames: VecDeque::new(),
             tcp: HashMap::new(),
             udp: HashMap::new(),
@@ -1753,6 +1790,7 @@ mod tests {
         let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x03];
         let mut st = NetState {
             guest_mac: mac,
+            host_loopback: true,
             rx_frames: VecDeque::new(),
             tcp: HashMap::new(),
             udp: HashMap::new(),
@@ -1805,6 +1843,7 @@ mod tests {
         let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x04];
         let mut st = NetState {
             guest_mac: mac,
+            host_loopback: true,
             rx_frames: VecDeque::new(),
             tcp: HashMap::new(),
             udp: HashMap::new(),
@@ -1850,5 +1889,88 @@ mod tests {
         let win2 = u16::from_be_bytes([retx2[ETH_HLEN + 20 + 14], retx2[ETH_HLEN + 20 + 15]]);
         assert_eq!(win2, 4096, "retransmit must advertise updated live receive window");
         assert_eq!(st.tcp.get(&key).unwrap().last_rx_win, 4096);
+    }
+
+    /// `KIRI_HOST_LOOPBACK=off` must also block guest TCP and UDP traffic to
+    /// the userspace NAT gateway (`192.168.64.1`, non-53) as well as raw
+    /// loopback/unspecified destinations, while keeping DNS on port 53 (#1527).
+    #[test]
+    fn gateway_and_loopback_respect_host_loopback_off() {
+        use std::net::{TcpListener, UdpSocket};
+
+        // Policy matrix: DNS port 53 always goes to upstream DNS; other gateway
+        // ports only map to 127.0.0.1 when host_loopback is true; port 0 and
+        // direct 127.0.0.0/8 or 0.0.0.0 destinations are always refused.
+        assert_eq!(resolve_nat_dst(GW_IP, 53, false, || [1, 1, 1, 1]), Some([1, 1, 1, 1]));
+        assert_eq!(resolve_nat_dst(GW_IP, 53, true, || [1, 1, 1, 1]), Some([1, 1, 1, 1]));
+        assert_eq!(resolve_nat_dst(GW_IP, 8080, false, || [1, 1, 1, 1]), None);
+        assert_eq!(resolve_nat_dst(GW_IP, 8080, true, || [1, 1, 1, 1]), Some([127, 0, 0, 1]));
+        assert_eq!(resolve_nat_dst(GW_IP, 0, true, || [1, 1, 1, 1]), None);
+        assert_eq!(resolve_nat_dst([127, 0, 0, 1], 8080, false, || [1, 1, 1, 1]), None);
+        assert_eq!(resolve_nat_dst([127, 0, 0, 1], 8080, true, || [1, 1, 1, 1]), None);
+        assert_eq!(resolve_nat_dst([0, 0, 0, 0], 8080, false, || [1, 1, 1, 1]), None);
+        assert_eq!(resolve_nat_dst([0, 0, 0, 0], 8080, true, || [1, 1, 1, 1]), None);
+        assert_eq!(resolve_nat_dst([93, 184, 216, 34], 443, false, || [1, 1, 1, 1]), Some([93, 184, 216, 34]));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let tcp_port = listener.local_addr().unwrap().port();
+
+        let udp_srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp_srv.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let udp_port = udp_srv.local_addr().unwrap().port();
+
+        // Direct NetState check with host_loopback=false: TCP SYN to GW_IP,
+        // 127.0.0.1, and 0.0.0.0 must emit immediate RST+ACK and never dial.
+        let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x05];
+        let mut st = NetState {
+            guest_mac: mac,
+            host_loopback: false,
+            rx_frames: VecDeque::new(),
+            tcp: HashMap::new(),
+            udp: HashMap::new(),
+            icmp: Vec::new(),
+            isn_counter: 1,
+        };
+        for (i, dst) in [GW_IP, [127, 0, 0, 1], [0, 0, 0, 0]].into_iter().enumerate() {
+            let syn = build_tcp_frame(GW_MAC, GUEST_IP, 53000 + i as u16, dst, tcp_port, 10, 0, TCP_SYN, TCP_RECV_WIN, false, &[]);
+            st.handle_tx_frame(&syn);
+            let rst = st.rx_frames.pop_front().expect("expected immediate RST+ACK");
+            assert_eq!(rst[ETH_HLEN + 20 + 13], TCP_RST | TCP_ACK);
+            assert!(st.tcp.is_empty(), "refused SYN to {dst:?} must not create a TCP flow");
+
+            let udp = build_udp_frame(GW_MAC, GUEST_IP, 54000 + i as u16, dst, udp_port, b"probe");
+            st.handle_tx_frame(&udp);
+            assert!(st.udp.is_empty(), "refused UDP to {dst:?} must not create a UDP flow");
+        }
+
+        // End-to-end SocketNat worker with host_loopback=false also refuses gateway TCP & UDP.
+        let (nat, vm) = SocketNat::start("aa:bb:cc:dd:ee:06", false).unwrap();
+        let timeout = libc::timeval { tv_sec: 2, tv_usec: 0 };
+        unsafe {
+            libc::setsockopt(
+                vm.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                (&timeout as *const libc::timeval).cast(),
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            );
+        }
+        let syn = build_tcp_frame(GW_MAC, GUEST_IP, 55001, GW_IP, tcp_port, 10, 0, TCP_SYN, TCP_RECV_WIN, false, &[]);
+        let sent = unsafe { libc::send(vm.as_raw_fd(), syn.as_ptr().cast(), syn.len(), 0) };
+        assert_eq!(sent, syn.len() as isize);
+        let mut reply = [0u8; 2048];
+        let n = unsafe { libc::recv(vm.as_raw_fd(), reply.as_mut_ptr().cast(), reply.len(), 0) };
+        assert!(n >= (ETH_HLEN + 20 + 20) as isize, "expected RST+ACK frame, got {n}");
+        assert_eq!(reply[ETH_HLEN + 20 + 13], TCP_RST | TCP_ACK);
+
+        let udp = build_udp_frame(GW_MAC, GUEST_IP, 55002, GW_IP, udp_port, b"probe");
+        let sent = unsafe { libc::send(vm.as_raw_fd(), udp.as_ptr().cast(), udp.len(), 0) };
+        assert_eq!(sent, udp.len() as isize);
+
+        let mut buf = [0u8; 64];
+        assert!(udp_srv.recv_from(&mut buf).is_err(), "UDP datagram to gateway reached 127.0.0.1 with host_loopback=false");
+        assert!(listener.accept().is_err(), "TCP SYN to gateway reached 127.0.0.1 with host_loopback=false");
+        drop(nat);
     }
 }

@@ -51,6 +51,9 @@ pub struct Config {
     /// (InternetSharing) (#1467). The hvf backend always uses the userspace
     /// NAT and ignores this.
     pub nat_userspace: bool,
+    /// Whether userspace NAT forwards non-DNS traffic sent to the VM gateway
+    /// (`192.168.64.1`) to this Mac's `127.0.0.1` (`KIRI_HOST_LOOPBACK`, #1527).
+    pub host_loopback: bool,
     /// Enable nested virtualization (EL2 / `/dev/kvm` in the guest) on Apple
     /// Silicon M3+ / macOS 15+ (#1437).
     pub nested_virtualization: bool,
@@ -333,6 +336,7 @@ impl VzVm {
                 rosetta_tag: cfg.rosetta_tag.clone(),
                 nat_mac: cfg.nat_mac.clone(),
                 nat_userspace: cfg.nat_userspace,
+                host_loopback: cfg.host_loopback,
                 nested_virtualization: cfg.nested_virtualization,
             };
             match Self::start_once(attempt_cfg) {
@@ -355,7 +359,7 @@ impl VzVm {
         // The userspace NAT runs before the VM, and stops with it.
         let (nat, nat_fd) = match (&cfg.nat_mac, cfg.nat_userspace) {
             (Some(mac), true) => {
-                let (nat, fd) = crate::usernet::SocketNat::start(mac)?;
+                let (nat, fd) = crate::usernet::SocketNat::start(mac, cfg.host_loopback)?;
                 (Some(nat), Some(fd))
             }
             _ => (None, None),
