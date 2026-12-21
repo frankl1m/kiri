@@ -1,4 +1,5 @@
-//! Version parsing, comparison, and test-build classification. Shared by
+//! Version parsing, comparison, and test-build classification, and whether
+//! checks for a newer one are turned off. Shared by
 //! `crates/kiri` and `crates/kiri-win` (via `#[path]`).
 
 #![allow(dead_code)]
@@ -94,6 +95,13 @@ pub fn newer(candidate: &str, current: &str) -> bool {
         }
     }
     pa.len() > pb.len()
+}
+
+/// Whether `KIRI_NO_UPDATE_CHECK` turns off the checks nobody asked for.
+pub fn no_update_check_env() -> bool {
+    std::env::var("KIRI_NO_UPDATE_CHECK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
 #[cfg(test)]

@@ -407,13 +407,6 @@ fn user_agent_for(role: UpdateClient) -> String {
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-pub(crate) fn no_update_check_env() -> bool {
-    std::env::var("KIRI_NO_UPDATE_CHECK")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-}
-
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn background_auto_check_allowed(
     version: &str,
     has_override_url: bool,
@@ -1272,7 +1265,7 @@ fn feed_check(manual: bool) {
         emit(with_away(json!({"type": "updateready", "version": v}), away));
         return;
     }
-    if !manual && (crate::engine::prefs()["updateAuto"] == false || no_update_check_env()) {
+    if !manual && (crate::engine::prefs()["updateAuto"] == false || crate::version::no_update_check_env()) {
         return;
     }
     recheck::checked();
@@ -1306,12 +1299,12 @@ pub fn start_background_recheck() {
         std::thread::sleep(Duration::from_secs(30));
         let has_override = custom_feed_url().is_some();
         let disabled = crate::engine::prefs()["updateAuto"] == false;
-        if background_auto_check_allowed(CURRENT, has_override, no_update_check_env(), disabled) {
+        if background_auto_check_allowed(CURRENT, has_override, crate::version::no_update_check_env(), disabled) {
             feed_check(false);
         }
         recheck::start(|| {
             let disabled = crate::engine::prefs()["updateAuto"] == false;
-            let no_env = no_update_check_env();
+            let no_env = crate::version::no_update_check_env();
             if background_auto_check_allowed(CURRENT, custom_feed_url().is_some(), no_env, disabled) {
                 feed_check(false);
             }

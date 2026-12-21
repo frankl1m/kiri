@@ -303,10 +303,15 @@ pub fn ensure_localtime_at(root: &Path, tz_env: Option<&str>) -> io::Result<()> 
     Ok(())
 }
 
-/// Ensures `/etc/timezone` on the live root (`/`) is a valid file or symlink.
-pub fn ensure_timezone() -> io::Result<()> {
-    let tz = std::env::var("TZ").ok();
-    ensure_timezone_at(Path::new("/"), tz.as_deref())
+/// What repairs `path` (already cleaned up, so `/etc//localtime` is not seen)
+/// when it is one of the two time zone files: a missing one must never be made
+/// as a folder (#938).
+pub fn repair_of(path: &Path) -> Option<fn(&Path, Option<&str>) -> io::Result<()>> {
+    match path.to_str()? {
+        "/etc/localtime" => Some(ensure_localtime_at),
+        "/etc/timezone" => Some(ensure_timezone_at),
+        _ => None,
+    }
 }
 
 /// Ensures `<root>/etc/timezone` is a valid timezone name file (never a
@@ -526,6 +531,19 @@ mod tests {
         ensure_localtime_at(&root, None).unwrap();
         assert_valid_utc_tzif2(&fs::read(&lt).unwrap());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_the_two_time_zone_files_have_a_repair() {
+        let root = test_root("repair-of");
+        repair_of(Path::new("/etc/timezone")).unwrap()(&root, Some("Asia/Shanghai")).unwrap();
+        assert!(root.join("etc/timezone").is_file());
+        assert!(fs::symlink_metadata(root.join("etc/localtime")).is_err());
+        repair_of(Path::new("/etc/localtime")).unwrap()(&root, Some("Asia/Shanghai")).unwrap();
+        assert!(is_valid_timezone_file_at(&root, &root.join("etc/localtime")));
+        for other in ["/etc", "/etc/localtime/x", "etc/localtime", "/srv/app"] {
+            assert!(repair_of(Path::new(other)).is_none(), "{other}");
+        }
     }
 
     #[test]

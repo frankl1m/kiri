@@ -1801,24 +1801,8 @@ fn map_rofs_error(base: &Path, writable: bool, err: io::Error) -> io::Error {
 static VOLATILE_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Mounts a container's root: its image layers under its writable layer,
-/// at `<containers>/<id>/rootfs`. Returns that path. Only `roots` calls
-/// this, which keeps it to one mount per container.
-#[allow(dead_code)]
-pub(super) fn mount_rootfs(paths: &Paths, id: &str, image_layers: &[&str], writable: bool) -> io::Result<PathBuf> {
-    mount_rootfs_opts_labeled(paths, id, image_layers, writable, false, None)
-}
-
-pub(super) fn mount_rootfs_opts_labeled(
-    paths: &Paths,
-    id: &str,
-    image_layers: &[&str],
-    writable: bool,
-    volatile: bool,
-    mount_label: Option<&str>,
-) -> io::Result<PathBuf> {
-    mount_rootfs_opts_userns(paths, id, image_layers, writable, volatile, mount_label, None)
-}
-
+/// at `<containers>/<id>/rootfs`. Returns that path. Only `roots` and the
+/// keeper call this, which keeps it to one mount per container.
 pub(super) fn mount_rootfs_opts_userns(
     paths: &Paths,
     id: &str,
@@ -3459,17 +3443,11 @@ fn parse_mount_lines_opts<'a>(
             // there already (a file such as /etc/hostname, too) is used as it is.
             // Never create a directory at /etc/localtime or /etc/timezone (#938).
             let norm = kiri_common::path::lexical_clean(Path::new(src));
-            if norm == Path::new("/etc/localtime") {
+            if let Some(repair) = kiri_common::localtime::repair_of(&norm) {
                 if fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_dir())
                     || (flags.contains(&"create") && fs::metadata(src).is_err())
                 {
-                    kiri_common::localtime::ensure_localtime()?;
-                }
-            } else if norm == Path::new("/etc/timezone") {
-                if fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_dir())
-                    || (flags.contains(&"create") && fs::metadata(src).is_err())
-                {
-                    kiri_common::localtime::ensure_timezone()?;
+                    repair(Path::new("/"), std::env::var("TZ").ok().as_deref())?;
                 }
             } else if flags.contains(&"create") && fs::symlink_metadata(src).is_err() {
                 fs::create_dir_all(src)?;

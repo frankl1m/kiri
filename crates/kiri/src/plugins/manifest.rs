@@ -2,7 +2,7 @@
 //! limit, and turned into the permission lines and the `Plugin` object.
 //! Nothing here touches the engine: `kiri plugin check` runs it alone.
 
-pub use kiri_common::host::public_host;
+pub use kiri_common::host::{public_host, valid_plugin_id as valid_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -434,11 +434,6 @@ struct Raw {
 /// No control characters: what a plugin says is drawn as one line of text.
 fn plain(s: &str) -> bool {
     !s.chars().any(char::is_control)
-}
-
-/// `a-z 0-9 -`, starting with a letter or digit: an id safe as a file name.
-pub fn valid_id(s: &str) -> bool {
-    (2..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') && !s.starts_with('-') && !s.ends_with('-')
 }
 
 /// A place's or setting's id: `valid_id`, one character allowed, `_` too.

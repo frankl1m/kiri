@@ -121,13 +121,7 @@ pub fn acquire(paths: &Paths, id: &str, layers: &[&str], writable: bool) -> io::
 
 /// As [`acquire`], with `volatile` set for ephemeral single-shot build `RUN`
 /// steps whose upper layer is synced once at build commit rather than on every
-/// in-step `fsync`.
-#[allow(dead_code)]
-pub fn acquire_opts(paths: &Paths, id: &str, layers: &[&str], writable: bool, volatile: bool) -> io::Result<PathBuf> {
-    acquire_opts_labeled(paths, id, layers, writable, volatile, None)
-}
-
-/// As [`acquire_opts`], mounting the overlay with SELinux `context="<mount_label>"`
+/// in-step `fsync`, and mounting the overlay with SELinux `context="<mount_label>"`
 /// when `mount_label` is `Some`.
 pub fn acquire_opts_labeled(
     paths: &Paths,

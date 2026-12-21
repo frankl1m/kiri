@@ -4,7 +4,6 @@
 //! through the daemon: listings and previews by exec, saving by the archive
 //! API, so a container must be running to browse it.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use serde_json::{json, Value};
@@ -14,15 +13,20 @@ use crate::engine::{emit, notice, trf};
 
 #[path = "../../kiri/src/ui/lastlogs.rs"]
 pub(crate) mod lastlogs;
+#[path = "../../kiri/src/ui/live.rs"]
+pub(crate) mod live;
+use live::Live;
+// What the page does the same on every system.
+#[path = "../../kiri/src/ui/detail_shared.rs"]
+mod shared;
+use shared::sample;
+pub use shared::{exec, inspect, last_logs};
 
-/// The one log stream and the one stats stream: what ends each, and a
-/// generation so a stream that was replaced says nothing more.
-static LOGS: Mutex<Option<Closer>> = Mutex::new(None);
-static LOGS_GEN: AtomicU64 = AtomicU64::new(0);
+/// The one log stream and the one stats stream.
+static LOGS: Live<Closer> = Live::new(|c| c.close());
 static ACTIVE_LOGS: Mutex<Option<String>> = Mutex::new(None);
 static PAUSED_LOGS: Mutex<Option<(String, u64)>> = Mutex::new(None);
-static STATS: Mutex<Option<Closer>> = Mutex::new(None);
-static STATS_GEN: AtomicU64 = AtomicU64::new(0);
+static STATS: Live<Closer> = Live::new(|c| c.close());
 static ACTIVE_STATS: Mutex<Option<String>> = Mutex::new(None);
 static PAUSED_STATS: Mutex<Option<String>> = Mutex::new(None);
 
@@ -37,28 +41,20 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new().name(name.into()).spawn(f);
 }
 
-pub fn inspect(id: String) {
-    spawn("kiri-inspect", move || match client::get(&format!("/containers/{id}/json")) {
-        Ok(info) => emit(json!({"type": "inspect", "id": id, "info": info}).to_string()),
-        Err(e) => emit(notice("error", &e.to_string())),
-    });
-}
-
 /// Follows a container's logs, batched so a busy one does not flood the page.
 pub fn logs(id: String) {
     logs_since(id, None);
 }
 
 fn logs_since(id: String, since: Option<u64>) {
-    stop_logs_inner(true);
+    let generation = stop_logs_inner(true);
     *ACTIVE_LOGS.lock().unwrap_or_else(PoisonError::into_inner) = Some(id.clone());
-    let generation = LOGS_GEN.load(Ordering::SeqCst);
     spawn("kiri-logs", move || {
-        if LOGS_GEN.load(Ordering::SeqCst) != generation {
+        if !LOGS.is(generation) {
             return;
         }
         let tty = client::get(&format!("/containers/{id}/json")).map(|i| i["Config"]["Tty"] == true).unwrap_or(false);
-        if LOGS_GEN.load(Ordering::SeqCst) != generation {
+        if !LOGS.is(generation) {
             return;
         }
         let path = match since {
@@ -68,40 +64,32 @@ fn logs_since(id: String, since: Option<u64>) {
         let mut stream = match client::Stream::open(&path) {
             Ok(s) => s,
             Err(e) => {
-                if LOGS_GEN.load(Ordering::SeqCst) == generation {
+                if LOGS.is(generation) {
                     emit(notice("error", &trf("Logs: {error}", &[("error", &e)])));
                 }
                 return;
             }
         };
-        let closer = stream.closer();
-        {
-            let mut slot = LOGS.lock().unwrap_or_else(PoisonError::into_inner);
-            if LOGS_GEN.load(Ordering::SeqCst) != generation {
-                closer.close();
-                return;
-            }
-            if let Some(prev) = slot.replace(closer) {
-                prev.close();
-            }
+        if !LOGS.keep(generation, stream.closer()) {
+            return;
         }
         let (tx, rx) = std::sync::mpsc::sync_channel::<(bool, Vec<u8>)>(lastlogs::LIVE_CHAN_CAP);
         let emit_id = id.clone();
         spawn("kiri-logs-emit", move || {
             lastlogs::run_paced_loop(
                 rx,
-                || LOGS_GEN.load(Ordering::SeqCst) == generation,
+                || LOGS.is(generation),
                 |parts| emit(json!({"type": "logs", "id": emit_id, "parts": parts}).to_string()),
                 || emit(json!({"type": "logs-end", "id": emit_id}).to_string()),
             );
         });
         let mut decoder = crate::ui_queue::MuxDecoder::new();
         loop {
-            if LOGS_GEN.load(Ordering::SeqCst) != generation {
+            if !LOGS.is(generation) {
                 return;
             }
             let Some(c) = stream.next() else { break };
-            if LOGS_GEN.load(Ordering::SeqCst) != generation {
+            if !LOGS.is(generation) {
                 return;
             }
             if tty {
@@ -112,7 +100,7 @@ fn logs_since(id: String, since: Option<u64>) {
             }
             let mut disconnected = false;
             decoder.push(&c, |is_err, payload| {
-                if !disconnected && (LOGS_GEN.load(Ordering::SeqCst) != generation || tx.send((is_err, payload)).is_err()) {
+                if !disconnected && (!LOGS.is(generation) || tx.send((is_err, payload)).is_err()) {
                     disconnected = true;
                 }
             });
@@ -123,65 +111,38 @@ fn logs_since(id: String, since: Option<u64>) {
     });
 }
 
-/// A stopped container's last lines, as on the Mac (the shared
-/// crates/kiri/src/ui/lastlogs.rs): `{type: "lastlogs", id, lines}`.
-pub fn last_logs(id: String) {
-    spawn("kiri-lastlogs", move || {
-        let tty = client::get(&format!("/containers/{id}/json")).is_ok_and(|v| v["Config"]["Tty"] == true);
-        let lines = client::request("GET", &format!("/containers/{id}/logs?stdout=1&stderr=1&tail={}", lastlogs::KEEP), None)
-            .map(|r| lastlogs::lines(&r.body, tty, lastlogs::KEEP))
-            .unwrap_or_default();
-        emit(json!({"type": "lastlogs", "id": id, "lines": lines}).to_string());
-    });
-}
-
 pub fn stop_logs() {
     stop_logs_inner(true);
 }
 
-fn stop_logs_inner(clear_paused: bool) {
+/// The generation of the next stream.
+fn stop_logs_inner(clear_paused: bool) -> u64 {
     *ACTIVE_LOGS.lock().unwrap_or_else(PoisonError::into_inner) = None;
     if clear_paused {
         *PAUSED_LOGS.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
-    let prev = {
-        let mut slot = LOGS.lock().unwrap_or_else(PoisonError::into_inner);
-        LOGS_GEN.fetch_add(1, Ordering::SeqCst);
-        slot.take()
-    };
-    if let Some(c) = prev {
-        c.close();
-    }
+    LOGS.stop()
 }
 
 /// Live figures for the Overview tab, once a second, as `docker stats` gives them.
 pub fn stats(id: String) {
-    stop_stats_inner(true);
+    let generation = stop_stats_inner(true);
     *ACTIVE_STATS.lock().unwrap_or_else(PoisonError::into_inner) = Some(id.clone());
-    let generation = STATS_GEN.load(Ordering::SeqCst);
     spawn("kiri-stats", move || {
-        if STATS_GEN.load(Ordering::SeqCst) != generation {
+        if !STATS.is(generation) {
             return;
         }
         let Ok(mut stream) = client::Stream::open(&format!("/containers/{id}/stats?stream=1")) else { return };
-        let closer = stream.closer();
-        {
-            let mut slot = STATS.lock().unwrap_or_else(PoisonError::into_inner);
-            if STATS_GEN.load(Ordering::SeqCst) != generation {
-                closer.close();
-                return;
-            }
-            if let Some(prev) = slot.replace(closer) {
-                prev.close();
-            }
+        if !STATS.keep(generation, stream.closer()) {
+            return;
         }
         let mut pending = Vec::new();
         loop {
-            if STATS_GEN.load(Ordering::SeqCst) != generation {
+            if !STATS.is(generation) {
                 return;
             }
             let Some(c) = stream.next() else { break };
-            if STATS_GEN.load(Ordering::SeqCst) != generation {
+            if !STATS.is(generation) {
                 return;
             }
             pending.extend_from_slice(&c);
@@ -195,7 +156,7 @@ pub fn stats(id: String) {
                 pending.shrink_to(16 * 1024);
             }
         }
-        if STATS_GEN.load(Ordering::SeqCst) == generation {
+        if STATS.is(generation) {
             emit(json!({"type": "stats-end", "id": id}).to_string());
         }
     });
@@ -205,19 +166,13 @@ pub fn stop_stats() {
     stop_stats_inner(true);
 }
 
-fn stop_stats_inner(clear_paused: bool) {
+/// The generation of the next stream.
+fn stop_stats_inner(clear_paused: bool) -> u64 {
     *ACTIVE_STATS.lock().unwrap_or_else(PoisonError::into_inner) = None;
     if clear_paused {
         *PAUSED_STATS.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
-    let prev = {
-        let mut slot = STATS.lock().unwrap_or_else(PoisonError::into_inner);
-        STATS_GEN.fetch_add(1, Ordering::SeqCst);
-        slot.take()
-    };
-    if let Some(c) = prev {
-        c.close();
-    }
+    STATS.stop()
 }
 
 /// Stops live container log and stats streams while the window is hidden in
@@ -246,60 +201,6 @@ pub fn resume_streams() {
     if let Some(id) = stats_resume {
         stats(id);
     }
-}
-
-fn sample(id: &str, s: &Value) -> Value {
-    let n = |v: &Value| v.as_f64().unwrap_or(0.0);
-    let cpu_delta = n(&s["cpu_stats"]["cpu_usage"]["total_usage"]) - n(&s["precpu_stats"]["cpu_usage"]["total_usage"]);
-    let sys_delta = n(&s["cpu_stats"]["system_cpu_usage"]) - n(&s["precpu_stats"]["system_cpu_usage"]);
-    let cpus = n(&s["cpu_stats"]["online_cpus"]).max(1.0);
-    let has_pre = s["precpu_stats"]["system_cpu_usage"].is_number();
-    let cpu = if has_pre && sys_delta > 0.0 && cpu_delta >= 0.0 { cpu_delta / sys_delta * cpus * 100.0 } else { 0.0 };
-    let mem = n(&s["memory_stats"]["usage"]) - n(&s["memory_stats"]["stats"]["inactive_file"]);
-    let io = |op: &str| s["blkio_stats"]["io_service_bytes_recursive"].as_array().into_iter().flatten().filter(|e| e["op"] == op).map(|e| n(&e["value"])).sum::<f64>();
-    json!({
-        "type": "stats", "id": id, "first": !has_pre,
-        "cpu": (cpu * 10.0).round() / 10.0, "cpus": cpus,
-        "mem": mem.max(0.0), "limit": n(&s["memory_stats"]["limit"]),
-        "rx": n(&s["networks"]["eth0"]["rx_bytes"]), "tx": n(&s["networks"]["eth0"]["tx_bytes"]),
-        "read": io("read"), "write": io("write"),
-        "pids": n(&s["pids_stats"]["current"]),
-    })
-}
-
-/// Drains valid UTF-8 from `buf`, leaving any incomplete trailing multi-byte
-/// sequence (1–3 bytes) in `buf` for the next streamed chunk.
-fn drain_utf8_chunk(buf: &mut Vec<u8>) -> String {
-    let valid = match std::str::from_utf8(buf) {
-        Ok(_) => buf.len(),
-        Err(e) if e.error_len().is_none() => e.valid_up_to(),
-        Err(_) => buf.len(),
-    };
-    let text = String::from_utf8_lossy(&buf[..valid]).replace("\r\n", "\n");
-    buf.drain(..valid);
-    text
-}
-
-/// The page's command line: one command, streaming partial output for longer
-/// runs and finishing with its full output and exit code.
-#[cfg(windows)]
-pub fn exec(id: String, line: String) {
-    spawn("kiri-exec", move || {
-        let mut pending = Vec::new();
-        let mut last = std::time::Instant::now();
-        let (code, output) = client::exec_stream(&id, &["sh", "-c", &line], |chunk| {
-            pending.extend_from_slice(chunk);
-            if pending.len() >= 32 * 1024 || last.elapsed() >= std::time::Duration::from_millis(12) {
-                let text = drain_utf8_chunk(&mut pending);
-                if !text.is_empty() {
-                    emit(json!({"type": "exec-out", "id": id, "cmd": line, "chunk": text}).to_string());
-                }
-                last = std::time::Instant::now();
-            }
-        })
-        .unwrap_or_else(|e| (-1, e.to_string()));
-        emit(json!({"type": "exec", "id": id, "cmd": line, "code": code, "output": output}).to_string());
-    });
 }
 
 /// A path inside the container, as the page gives it: absolute, no `..`.
