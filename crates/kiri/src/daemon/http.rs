@@ -711,7 +711,7 @@ fn version_of(prefix: &str) -> Option<(u32, u32)> {
 
 /// Percent-decodes a query value, where `+` means a space.
 fn percent_decode(s: &str) -> String {
-    unescape(s, true)
+    kiri_common::url::unescape(s, true)
 }
 
 /// Percent-decodes the request path. A client may send a name's slash or
@@ -719,26 +719,7 @@ fn percent_decode(s: &str) -> String {
 /// router has to see the name, not its encoding. A `+` is a plus here, not
 /// a space; an invalid escape stays written, as in a query value.
 fn percent_decode_path(s: &str) -> String {
-    unescape(s, false)
-}
-
-fn unescape(s: &str, plus_space: bool) -> String {
-    let b = s.as_bytes();
-    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'+' if plus_space => out.push(b' '),
-            b'%' if i + 2 < b.len() && hex(b[i + 1]).is_some() && hex(b[i + 2]).is_some() => {
-                out.push(hex(b[i + 1]).unwrap_or(0) << 4 | hex(b[i + 2]).unwrap_or(0));
-                i += 2;
-            }
-            c => out.push(c),
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    kiri_common::url::unescape(s, false)
 }
 
 fn reason(status: u16) -> &'static str {

@@ -502,15 +502,6 @@ fn content_length(url: &str) -> Option<u64> {
         .next_back()
 }
 
-/// Opens `path` read-only with `FILE_SHARE_READ` only (no write/delete sharing)
-/// so another process cannot mutate the MSI while we hash and verify it.
-#[cfg(windows)]
-fn open_locked_read(path: &Path) -> io::Result<std::fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_SHARE_READ: u32 = 0x0000_0001;
-    std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)
-}
-
 #[cfg(windows)]
 fn sha256_of_file(mut file: &std::fs::File) -> io::Result<String> {
     use sha2::{Digest, Sha256};
@@ -871,7 +862,7 @@ fn fetch_and_check(release: &Release, dir: &Path, progress: &mut dyn FnMut(u64, 
 
     let expected_sha = release.sha256.trim().to_ascii_lowercase();
     {
-        let locked = open_locked_read(&part)?;
+        let locked = crate::win::open_locked_read(&part)?;
         let got = locked.metadata()?.len();
         if got > MAX_DOWNLOAD {
             return Err(io::Error::other("the update is larger than any Kiri release"));
@@ -886,7 +877,7 @@ fn fetch_and_check(release: &Release, dir: &Path, progress: &mut dyn FnMut(u64, 
     check(&part, &release.version)?;
     // Re-verify SHA-256 under a fresh read-locked handle after msi.dll inspection.
     {
-        let locked = open_locked_read(&part)?;
+        let locked = crate::win::open_locked_read(&part)?;
         if sha256_of_file(&locked)? != expected_sha {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "downloaded MSI changed during verification"));
         }
@@ -934,7 +925,7 @@ fn verify_staged() -> io::Result<(String, String, PathBuf)> {
     let expected_sha = rel.sha256.trim().to_ascii_lowercase();
     let msi = staged_msi(&dir, &version);
     {
-        let locked = open_locked_read(&msi)?;
+        let locked = crate::win::open_locked_read(&msi)?;
         let actual_sha = sha256_of_file(&locked)?;
         if actual_sha != expected_sha {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "staged MSI does not match its expected SHA-256"));
@@ -943,7 +934,7 @@ fn verify_staged() -> io::Result<(String, String, PathBuf)> {
     }
     check(&msi, &version)?;
     {
-        let locked = open_locked_read(&msi)?;
+        let locked = crate::win::open_locked_read(&msi)?;
         if sha256_of_file(&locked)? != expected_sha {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "staged MSI changed during verification"));
         }
@@ -1208,8 +1199,8 @@ fn now_ms() -> u64 {
 #[cfg(windows)]
 pub fn window_shown(page_kept: bool) {
     let now = now_ms();
-    let away = away::shown(crate::engine::swap_last_seen(now), now);
-    crate::engine::enqueue_last_seen(now);
+    let away = away::shown(crate::engine::last_seen().swap(now), now);
+    crate::engine::save_last_seen_soon(now);
     if away && page_kept {
         crate::win::spawn_logged("kiri-update-check", || feed_check(false));
     }
@@ -1226,13 +1217,13 @@ fn away_now() -> Option<u64> {
     }
     let p = crate::engine::prefs_fast();
     let now = now_ms();
-    let saved = crate::engine::current_last_seen().or_else(|| p["lastSeen"].as_u64());
+    let saved = crate::engine::last_seen().get().or_else(|| p["lastSeen"].as_u64());
     let days = away::days(away::since(saved, now), now);
     if !crate::app::is_visible() {
         return None;
     }
-    let _ = crate::engine::swap_last_seen(now);
-    crate::engine::enqueue_last_seen(now);
+    let _ = crate::engine::last_seen().swap(now);
+    crate::engine::save_last_seen_soon(now);
     days.filter(|_| p["updateAway"] != false && p["updateAuto"] != false)
 }
 

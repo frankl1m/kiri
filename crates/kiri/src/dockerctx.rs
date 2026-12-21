@@ -207,20 +207,23 @@ pub fn read_json(path: &Path) -> io::Result<Value> {
     }
 }
 
-/// Writes JSON through a temporary file, so a crash never leaves half a config.
-pub fn write_json(path: &Path, v: &Value) -> io::Result<()> {
+/// Writes through a temporary file, so a crash never leaves half a config.
+pub fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("config.json");
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!(".{file}.kiri-tmp-{}-{seq}", std::process::id()));
-    let bytes = serde_json::to_vec_pretty(v).map_err(io::Error::other)?;
     let res = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     res
+}
+
+pub fn write_json(path: &Path, v: &Value) -> io::Result<()> {
+    write_bytes(path, &serde_json::to_vec_pretty(v).map_err(io::Error::other)?)
 }
 
 /// A context's meta.json, as `docker context create NAME --docker

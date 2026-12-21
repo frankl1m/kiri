@@ -23,8 +23,10 @@ pub(crate) fn expect_ok(r: io::Result<client::Response>) -> io::Result<()> {
     if r.ok() { Ok(()) } else { Err(io::Error::other(r.error())) }
 }
 
+/// For a URL's path or a value of its query; `/`, `:` and `@` stay as they
+/// are, so an image name reads the same in the request as in the window.
 pub(crate) fn path_escape(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~:/@".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+    kiri_common::url::escape(s, b"-._~:/@")
 }
 
 /// Looks up the brand logo for an image name like `bitnami/redis:7`: first by

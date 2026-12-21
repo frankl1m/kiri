@@ -14,6 +14,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use super::engine::Engine;
+use kiri_common::sh::xml_escape;
 
 /// Largest request head read before routing.
 const MAX_HEAD: usize = 64 * 1024;
@@ -540,7 +541,7 @@ fn route(client: &mut impl ReadWrite, engine: &Engine, scheme: &str) -> io::Resu
     match engine.relay_to(target.ip, port) {
         Ok(g) => Ok(Some((head, g))),
         Err(e) => {
-            respond(client, 502, "Bad Gateway", &format!("Kiri could not reach the container: {}", escape(&e.to_string())))?;
+            respond(client, 502, "Bad Gateway", &format!("Kiri could not reach the container: {}", xml_escape(&e.to_string())))?;
             Ok(None)
         }
     }
@@ -561,7 +562,7 @@ fn index_html(entries: &[IndexEntry], scheme: &str) -> String {
         return "<div class=\"empty\">No running containers.<br><small>Start one with <code>docker run</code> or <code>docker compose up</code>, then refresh.</small></div>".to_owned();
     }
     let row = |e: &IndexEntry| {
-        let (domain, label) = (escape(&e.domain), escape(e.service.as_deref().unwrap_or(&e.name)));
+        let (domain, label) = (xml_escape(&e.domain), xml_escape(e.service.as_deref().unwrap_or(&e.name)));
         format!("<li><span class=\"name\">{label}</span><a href=\"{scheme}://{domain}\">{domain}</a></li>")
     };
     let group = |title: String, note: String, members: &[&IndexEntry]| {
@@ -574,7 +575,7 @@ fn index_html(entries: &[IndexEntry], scheme: &str) -> String {
     let mut out = String::new();
     for project in projects {
         let members: Vec<&IndexEntry> = entries.iter().filter(|e| e.project.as_deref() == Some(project)).collect();
-        out.push_str(&group(escape(project), format!("compose · {}", members.len()), &members));
+        out.push_str(&group(xml_escape(project), format!("compose · {}", members.len()), &members));
     }
     let rest: Vec<&IndexEntry> = entries.iter().filter(|e| e.project.is_none()).collect();
     if !rest.is_empty() {
@@ -660,7 +661,7 @@ fn not_found_page(host: &str, entries: &[IndexEntry], scheme: &str, show_running
     format!(
         "<!doctype html><meta charset=utf-8><title>Kiri</title><style>{INDEX_CSS}</style>\
          <h1>No running container for {}</h1>{running}",
-        escape(host),
+        xml_escape(host),
     )
 }
 
@@ -890,10 +891,6 @@ pub(super) fn parse_host_name(host: &str) -> Option<String> {
 fn local_host(host: &str) -> bool {
     let Some(name) = parse_host_name(host) else { return false };
     name == "localhost" || name.ends_with(".localhost") || name.ends_with(".kiri.local") || name.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
-}
-
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
 #[cfg(test)]

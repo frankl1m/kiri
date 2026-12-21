@@ -23,11 +23,13 @@ pub(crate) mod brands;
 // Share in the window, the Mac's own file: it needs only emit, notice, crate::client and crate::share.
 #[path = "../../kiri/src/ui/sharing.rs"]
 pub(crate) mod sharing;
-// What an image won't start without, the Mac's own file: it needs only crate::client.
+// What an image won't start without, the Mac's own file: it needs only
+// crate::client and path_escape.
 #[path = "../../kiri/src/ui/needs.rs"]
 mod needs;
 // Compose in the window and what each service is made of, the Mac's own files:
-// they need only crate::client, brands and needs, and a docker CLI (compose_cli).
+// they need only crate::client, crate::builds, brands, needs and path_escape,
+// and a docker CLI (compose_cli).
 #[path = "../../kiri/src/ui/compose.rs"]
 mod compose;
 #[path = "../../kiri/src/ui/composetech.rs"]
@@ -1558,89 +1560,24 @@ fn set_pref(name: &str, value: Value) {
     }
 }
 
-/// In-memory `lastSeen` seeded once at startup so the Win32 UI thread never
-/// reads `ui.json` or takes the file lock in `update::window_shown`.
-static LAST_SEEN: Mutex<Option<Option<u64>>> = Mutex::new(None);
-static PENDING_LAST_SEEN: Mutex<Option<u64>> = Mutex::new(None);
-static LAST_SEEN_SAVING: AtomicBool = AtomicBool::new(false);
-
-pub fn seed_last_seen() {
-    static SEEDED: std::sync::Once = std::sync::Once::new();
-    SEEDED.call_once(|| {
-        let val = prefs_fast()["lastSeen"].as_u64();
-        let mut slot = LAST_SEEN.lock().unwrap_or_else(PoisonError::into_inner);
-        if slot.is_none() {
-            *slot = Some(val);
-        }
-    });
+/// `lastSeen`, read from ui.json at startup (away.rs).
+pub fn last_seen() -> &'static crate::update::away::LastSeen {
+    static SEEN: crate::update::away::LastSeen = crate::update::away::LastSeen::new();
+    SEEN.seed(|| prefs_fast()["lastSeen"].as_u64())
 }
 
-pub fn current_last_seen() -> Option<u64> {
-    seed_last_seen();
-    LAST_SEEN.lock().unwrap_or_else(PoisonError::into_inner).flatten()
-}
-
-pub fn swap_last_seen(now: u64) -> Option<u64> {
-    seed_last_seen();
-    let mut slot = LAST_SEEN.lock().unwrap_or_else(PoisonError::into_inner);
-    let prev = slot.flatten();
-    *slot = Some(Some(now));
-    prev
-}
-
-/// Persists `lastSeen` asynchronously through a coalescing single-flight worker
-/// so the Win32 STA thread stays non-blocking and later timestamps never get
-/// overwritten by earlier ones.
-pub fn enqueue_last_seen(now: u64) {
-    *PENDING_LAST_SEEN.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
-    if LAST_SEEN_SAVING.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    if !crate::win::spawn_logged("kiri-last-seen", || loop {
-        let next = PENDING_LAST_SEEN.lock().unwrap_or_else(PoisonError::into_inner).take();
-        let Some(ts) = next else {
-            LAST_SEEN_SAVING.store(false, Ordering::Release);
-            if PENDING_LAST_SEEN.lock().unwrap_or_else(PoisonError::into_inner).is_some()
-                && !LAST_SEEN_SAVING.swap(true, Ordering::AcqRel)
-            {
-                continue;
-            }
-            return;
-        };
-        save_last_seen(ts);
-    }) {
-        LAST_SEEN_SAVING.store(false, Ordering::Release);
-    }
+pub fn save_last_seen_soon(now: u64) {
+    last_seen().save_soon(now, save_last_seen, |f| crate::win::spawn_logged("kiri-last-seen", f));
 }
 
 /// `lastSeen` in ui.json (update.rs, away.rs), quietly: no notice when it
 /// can't be saved, none of the defaults prefs() fills in, and not through
 /// set_pref, whose names are the page's to save.
-pub fn save_last_seen(now: u64) {
+fn save_last_seen(now: u64) {
     let Some(path) = prefs_path() else { return };
     // A first start is told apart before the file first exists.
     fresh();
-    save_last_seen_at(&path, now);
-}
-
-/// Writes `lastSeen` at `path` only when `ui.json` is missing (`NotFound`) or a
-/// valid JSON object; leaves corrupted, unreadable, or non-object files untouched.
-fn save_last_seen_at(path: &std::path::Path, now: u64) {
-    let (_held, unlocked) = crate::star::settings_lock_or_here(path);
-    if let Some(e) = unlocked {
-        crate::serve::log(&format!("lastSeen: saved without the file lock: {e}"));
-    }
-    let mut all = match crate::star::read(path) {
-        Ok(v) => v,
-        Err(e) => {
-            crate::serve::log(&format!("lastSeen: not saved so {} stays untouched: {e}", path.display()));
-            return;
-        }
-    };
-    all["lastSeen"] = now.into();
-    if let Err(e) = crate::star::write(path, &all) {
-        crate::serve::log(&format!("lastSeen: could not write {}: {e}", path.display()));
-    }
+    crate::update::away::save_at(&path, now, crate::serve::log);
 }
 
 #[cfg(test)]
@@ -1803,11 +1740,11 @@ mod tests {
         assert_eq!(super::prefs()["forgeSkip"], "0.1.1");
         let bad = dir.join("bad-ui.json");
         std::fs::write(&bad, b"not json").unwrap();
-        super::save_last_seen_at(&bad, 1_900_000_000_000);
+        crate::update::away::save_at(&bad, 1_900_000_000_000, |_| {});
         assert_eq!(std::fs::read(&bad).unwrap(), b"not json");
         let non_obj = dir.join("arr-ui.json");
         std::fs::write(&non_obj, b"[1,2]").unwrap();
-        super::save_last_seen_at(&non_obj, 1_900_000_000_000);
+        crate::update::away::save_at(&non_obj, 1_900_000_000_000, |_| {});
         assert_eq!(std::fs::read(&non_obj).unwrap(), b"[1,2]");
         match old {
             Some(v) => unsafe { std::env::set_var("LOCALAPPDATA", v) },

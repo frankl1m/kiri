@@ -41,6 +41,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use crate::dockerctx::{read_json, write_bytes, write_json};
+
 /// Docker's builder, or Kiri's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum With {
@@ -76,16 +78,6 @@ pub struct Places {
     pub context: String,
 }
 
-fn read_json(path: &Path) -> io::Result<Value> {
-    match std::fs::read(path) {
-        // A BOM, as Windows PowerShell writes: docker itself tolerates none,
-        // but reading through one costs nothing.
-        Ok(b) => serde_json::from_slice(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b)).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display()))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(json!({})),
-        Err(e) => Err(e),
-    }
-}
-
 fn read_object(path: &Path) -> io::Result<Value> {
     let v = read_json(path)?;
     if v.is_object() {
@@ -93,25 +85,6 @@ fn read_object(path: &Path) -> io::Result<Value> {
     } else {
         Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}: not a JSON object", path.display())))
     }
-}
-
-/// Through a temporary file, so a crash never leaves half a file.
-fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dir.join(format!(".{file}.kiri-tmp-{}-{seq}", std::process::id()));
-    let res = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    res
-}
-
-fn write_json(path: &Path, v: &Value) -> io::Result<()> {
-    write_bytes(path, &serde_json::to_vec_pretty(v).map_err(io::Error::other)?)
 }
 
 impl Places {

@@ -15,7 +15,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
@@ -63,7 +63,7 @@ pub fn start(id: &str, dir: &Path, token: &str, uid: u32, gid: u32, mode: u32) -
         0 => {
             drop(w);
             drop(ready_r);
-            let ok = only_fds(&ranges);
+            let ok = sys::close_fds(&ranges);
             let b = [if ok { b'1' } else { b'0' }];
             // SAFETY: one byte to the parent on a pipe this child holds.
             unsafe { libc::write(ready_w.as_raw_fd(), b.as_ptr().cast(), 1) };
@@ -111,45 +111,6 @@ pub fn start(id: &str, dir: &Path, token: &str, uid: u32, gid: u32, mode: u32) -
 /// or it was removed.
 pub fn forget(id: &str) {
     ALIVE.with(|a| a.borrow_mut().remove(id));
-}
-
-/// Closes every descriptor above 2 in `ranges` (from `sys::close_ranges`,
-/// made before the fork): the child must hold none of the agent's
-/// (another container's pipes, the agent's own sockets). Without
-/// close_range (before Linux 5.9) each one up to the highest open is
-/// closed. False when that cannot be done or found: the caller then does
-/// not serve.
-fn only_fds(ranges: &[(libc::c_uint, libc::c_uint)]) -> bool {
-    for &(first, last) in ranges {
-        // SAFETY: closing descriptors of this process, which owns no Rust
-        // object for them any more (the child never returns).
-        if unsafe { libc::syscall(libc::SYS_close_range, first, last, 0) } == 0 {
-            continue;
-        }
-        if io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS) {
-            return false;
-        }
-        let Some(high) = highest_fd() else { return false };
-        for fd in first..=last.min(high) {
-            // SAFETY: as above; EBADF for one not open is fine.
-            unsafe { libc::close(fd as RawFd) };
-        }
-    }
-    true
-}
-
-/// The highest descriptor that may be open: from /proc/self/fd, else the
-/// descriptor limit.
-fn highest_fd() -> Option<libc::c_uint> {
-    if let Ok(list) = std::fs::read_dir("/proc/self/fd") {
-        return list.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.parse().ok())).max();
-    }
-    // SAFETY: getrlimit into a local struct.
-    let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 || rl.rlim_cur == libc::RLIM_INFINITY {
-        return None;
-    }
-    libc::c_uint::try_from(rl.rlim_cur).ok()
 }
 
 /// Connections relayed at once for one step, at most: each takes two
@@ -353,7 +314,7 @@ mod tests {
         // (and, without close_range, reads /proc) then leaves with _exit.
         match unsafe { libc::fork() } {
             0 => {
-                let ok = only_fds(&ranges);
+                let ok = sys::close_fds(&ranges);
                 // SAFETY: F_GETFD on descriptors that must be closed.
                 let gone = unsafe { libc::fcntl(other_r.as_raw_fd(), libc::F_GETFD) == -1 && libc::fcntl(other_w.as_raw_fd(), libc::F_GETFD) == -1 && libc::fcntl(keep_r.as_raw_fd(), libc::F_GETFD) == -1 };
                 let b = [if ok && gone { b'1' } else { b'0' }];

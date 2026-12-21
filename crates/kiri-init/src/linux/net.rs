@@ -1,6 +1,7 @@
 //! Guest networking: the uplink (eth0, configured by DHCP from Apple's NAT),
 //! container bridges with masquerade, and each container's veth.
 
+use kiri_common::proc::{is_hostrelay_cmdline, read_pid_file};
 use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -27,19 +28,6 @@ pub fn is_wsl() -> bool {
 }
 
 const HOST_RELAY_PID_FILE: &str = "/run/kiri-hostrelay.pid";
-
-/// Checks whether a Linux `/proc/<pid>/cmdline` (NUL-separated argv) belongs
-/// to `kiri hostrelay` (empty cmdline also excludes unreaped zombies).
-fn is_hostrelay_cmdline(cmdline: &[u8]) -> bool {
-    let mut args = cmdline.split(|&b| b == 0);
-    let Some(argv0) = args.next() else { return false };
-    let Some(argv1) = args.next() else { return false };
-    !argv0.is_empty() && argv1 == b"hostrelay"
-}
-
-fn read_pid_file(path: &std::path::Path) -> Option<u32> {
-    std::fs::read_to_string(path).ok()?.trim().parse::<u32>().ok().filter(|&p| p > 0)
-}
 
 fn pid_is_alive(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
@@ -1091,7 +1079,7 @@ impl Dhcp {
         set(libc::SO_BROADCAST, &one.to_ne_bytes());
         set(libc::SO_REUSEADDR, &one.to_ne_bytes());
         set(libc::SO_BINDTODEVICE, b"eth0\0");
-        let addr = sockaddr([0, 0, 0, 0], 68);
+        let addr = sys::sockaddr([0, 0, 0, 0], 68);
         // SAFETY: binding to a valid sockaddr_in.
         sys::check(unsafe { libc::bind(sock.as_raw_fd(), (&addr as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as u32) } as _, "dhcp bind")?;
         let mut d = Dhcp {
@@ -1148,7 +1136,7 @@ impl Dhcp {
         }
         p.extend_from_slice(&[55, 3, 1, 3, 6, 255]);
         p.resize(300, 0);
-        let to = sockaddr([255, 255, 255, 255], 67);
+        let to = sys::sockaddr([255, 255, 255, 255], 67);
         // SAFETY: sending a buffer we own to a valid sockaddr_in.
         unsafe { libc::sendto(self.sock.as_raw_fd(), p.as_ptr().cast(), p.len(), 0, (&to as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as u32) };
         self.attempt += 1;
@@ -1259,15 +1247,6 @@ fn random_u32() -> u32 {
     let mut b = [0u8; 4];
     let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b));
     u32::from_ne_bytes(b) | 1
-}
-
-fn sockaddr(ip: [u8; 4], port: u16) -> libc::sockaddr_in {
-    // SAFETY: sockaddr_in is plain data; all-zero is valid.
-    let mut a: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    a.sin_family = libc::AF_INET as libc::sa_family_t;
-    a.sin_port = port.to_be();
-    a.sin_addr.s_addr = u32::from_ne_bytes(ip);
-    a
 }
 
 fn mac_of(name: &str) -> io::Result<[u8; 6]> {

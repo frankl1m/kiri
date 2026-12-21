@@ -1,4 +1,13 @@
-//! What a plugin may be called, and the host names it may have the window open.
+//! What a plugin may be called, the host names it may have the window open,
+//! and the name of a WSL distro.
+
+/// Strips embedded UTF-16 NULs (`\0`), byte-order marks (`\u{feff}`), and
+/// surrounding whitespace from a persisted WSL distro name.
+pub fn clean_distro_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw.chars().filter(|&c| c != '\0' && c != '\u{feff}').collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
 
 /// A public DNS host name: at least two lowercase a-z/0-9/"-" labels with no
 /// leading or trailing "-", a last label of at least two a-z letters or an

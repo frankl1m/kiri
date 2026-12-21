@@ -338,7 +338,7 @@ fn image_binary(image: &str, cfg: &Value) -> Option<Lang> {
     }
     // The program is no bigger than its image: a bigger image isn't copied out,
     // so the archive read below never holds more than BINARY_MAX.
-    if !client::get_background(&format!("/images/{}/json", super::needs::esc(image))).ok()?["Size"].as_u64().is_some_and(|n| n as usize <= BINARY_MAX) {
+    if !client::get_background(&format!("/images/{}/json", super::path_escape(image))).ok()?["Size"].as_u64().is_some_and(|n| n as usize <= BINARY_MAX) {
         return None;
     }
     let created = client::request("POST", "/containers/create", Some(&json!({"Image": image, "Entrypoint": ["/kiri-never-runs"], "Cmd": [], "Labels": {"io.kiri.probe": "1"}, "NetworkDisabled": true}))).ok()?;
@@ -346,7 +346,7 @@ fn image_binary(image: &str, cfg: &Value) -> Option<Lang> {
         return None;
     }
     let id = created.json()["Id"].as_str().unwrap_or_default().to_owned();
-    let found = client::request("GET", &format!("/containers/{id}/archive?path={}", super::needs::esc(&first)), None)
+    let found = client::request("GET", &format!("/containers/{id}/archive?path={}", super::path_escape(&first)), None)
         .ok()
         .filter(|r| r.ok() && r.body.len() <= BINARY_MAX)
         .and_then(|r| match super::needs::first_entry(&r.body) {
@@ -413,9 +413,9 @@ pub fn detect(s: &Service) -> Tech {
     };
     let lang = lang.or_else(|| {
         // A build-only service has no image name to look up until it's built.
-        let id = s.image_id.clone().or_else(|| (!s.image.is_empty()).then(|| client::get_background(&format!("/images/{}/json", super::needs::esc(&s.image))).ok().and_then(|v| v["Id"].as_str().map(str::to_owned))).flatten())?;
+        let id = s.image_id.clone().or_else(|| (!s.image.is_empty()).then(|| client::get_background(&format!("/images/{}/json", super::path_escape(&s.image))).ok().and_then(|v| v["Id"].as_str().map(str::to_owned))).flatten())?;
         cached(format!("image\0{id}"), || {
-            let info = client::get_background(&format!("/images/{}/json", super::needs::esc(&id))).ok()?;
+            let info = client::get_background(&format!("/images/{}/json", super::path_escape(&id))).ok()?;
             from_image_config(&info["Config"], &info["Config"]["Labels"]).or_else(|| image_binary(&id, &info["Config"]))
         })
     });

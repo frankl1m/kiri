@@ -14,7 +14,9 @@
 //! is. Coming on screen writes over the value the check that follows needs,
 //! so the value from before is kept here for that check ([`shown`], [`since`]).
 
-use std::sync::{Mutex, PoisonError};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, Once, PoisonError};
 use std::time::Duration;
 
 /// How long without the window on screen counts as away.
@@ -55,6 +57,81 @@ fn pick(saved: Option<u64>, shown: Option<(Option<u64>, u64)>, now_ms: u64) -> O
     match shown {
         Some((before, at)) if now_ms.checked_sub(at).is_some_and(|d| d <= GRACE.as_millis() as u64) => before,
         _ => saved,
+    }
+}
+
+/// `lastSeen` in memory, so the window's thread never reads `ui.json` nor
+/// takes the file lock when the window comes on screen.
+pub struct LastSeen {
+    seeded: Once,
+    now: Mutex<Option<Option<u64>>>,
+    pending: Mutex<Option<u64>>,
+    saving: AtomicBool,
+}
+
+impl LastSeen {
+    pub const fn new() -> LastSeen {
+        LastSeen { seeded: Once::new(), now: Mutex::new(None), pending: Mutex::new(None), saving: AtomicBool::new(false) }
+    }
+
+    /// Takes the saved value from `read`, the first time only.
+    pub fn seed(&self, read: impl FnOnce() -> Option<u64>) -> &LastSeen {
+        self.seeded.call_once(|| {
+            let saved = read();
+            self.now.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(saved);
+        });
+        self
+    }
+
+    pub fn get(&self) -> Option<u64> {
+        self.now.lock().unwrap_or_else(PoisonError::into_inner).flatten()
+    }
+
+    /// Notes the window on screen at `now`; says when it was before.
+    pub fn swap(&self, now: u64) -> Option<u64> {
+        self.now.lock().unwrap_or_else(PoisonError::into_inner).replace(Some(now)).flatten()
+    }
+
+    /// Saves `now` with `save` on a thread that `spawn` starts (false if it
+    /// could not), one at a time, so the window's thread never waits and an
+    /// earlier time never overwrites a later one.
+    pub fn save_soon(&'static self, now: u64, save: fn(u64), spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> bool) {
+        *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
+        if self.saving.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let worker = move || loop {
+            let next = self.pending.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let Some(ts) = next else {
+                self.saving.store(false, Ordering::Release);
+                if self.pending.lock().unwrap_or_else(PoisonError::into_inner).is_some() && !self.saving.swap(true, Ordering::AcqRel) {
+                    continue;
+                }
+                return;
+            };
+            save(ts);
+        };
+        if !spawn(Box::new(worker)) {
+            self.saving.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Writes `lastSeen` at `path` only when `ui.json` is missing (`NotFound`) or a
+/// valid JSON object; leaves corrupted, unreadable, or non-object files
+/// untouched. What went wrong is told to `warn`, never to the person.
+pub fn save_at(path: &Path, now: u64, warn: impl Fn(&str)) {
+    let (_held, unlocked) = crate::star::settings_lock_or_here(path);
+    if let Some(e) = unlocked {
+        warn(&format!("lastSeen: saved without the file lock: {e}"));
+    }
+    let mut all = match crate::star::read(path) {
+        Ok(v) => v,
+        Err(e) => return warn(&format!("lastSeen: not saved so {} stays untouched: {e}", path.display())),
+    };
+    all["lastSeen"] = now.into();
+    if let Err(e) = crate::star::write(path, &all) {
+        warn(&format!("lastSeen: could not write {}: {e}", path.display()));
     }
 }
 
@@ -123,6 +200,29 @@ mod tests {
         assert!(!shown(Some(T - DAY_MS), T), "a day away");
         assert!(!shown(None, T), "never seen");
         let _ = since(None, T);
+    }
+
+    #[test]
+    fn the_last_time_seen_is_kept_and_the_latest_is_saved_last() {
+        static SEEN: LastSeen = LastSeen::new();
+        static SAVED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        assert_eq!(SEEN.seed(|| Some(1)).get(), Some(1));
+        assert_eq!(SEEN.seed(|| panic!("read twice")).swap(2), Some(1));
+        assert_eq!(SEEN.get(), Some(2));
+        let save = |t: u64| {
+            // Seen again while the first save is still being written.
+            if t == 2 {
+                SEEN.save_soon(3, |_| panic!("a second worker"), |_| panic!("a second worker"));
+                SEEN.save_soon(4, |_| panic!("a second worker"), |_| panic!("a second worker"));
+            }
+            SAVED.lock().unwrap().push(t);
+        };
+        SEEN.save_soon(1, save, |_| false);
+        SEEN.save_soon(2, save, |worker| {
+            worker();
+            true
+        });
+        assert_eq!(*SAVED.lock().unwrap(), [2, 4], "after a thread that did not start, too");
     }
 
     #[test]

@@ -783,17 +783,6 @@ fn decode_hex(s: &str) -> io::Result<Vec<u8>> {
         .collect()
 }
 
-fn is_valid_version(v: &str) -> bool {
-    let s = v.strip_prefix('v').unwrap_or(v);
-    let (core, pre) = match s.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
-        None => (s, None),
-    };
-    let numeric = |seg: &str| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit());
-    let ident = |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    !s.is_empty() && core.split('.').all(numeric) && pre.is_none_or(|p| p.split('.').all(ident))
-}
-
 fn validate_feed_or_download_url(url: &str, feed_override: Option<&str>) -> io::Result<()> {
     if url.starts_with("https://") {
         return Ok(());
@@ -827,7 +816,7 @@ pub fn fetch_latest_release() -> io::Result<ForgeRelease> {
     let mut rel: ForgeRelease = serde_json::from_slice(&body)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{feed_url}: {e}")))?;
     rel.version = rel.version.trim().trim_start_matches('v').to_owned();
-    if !is_valid_version(&rel.version) {
+    if !crate::version::is_version(&rel.version) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("invalid kiri-forge release version {:?}", rel.version),

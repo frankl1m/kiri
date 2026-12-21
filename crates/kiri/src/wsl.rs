@@ -1465,20 +1465,11 @@ pub fn run(args: &[String]) -> io::Result<()> {
     std::process::exit(status.code().unwrap_or(1))
 }
 
-/// Strips embedded UTF-16 NULs (`\0`), byte-order marks (`\u{feff}`), and
-/// surrounding whitespace from a persisted WSL distro name (matching
-/// `crates/kiri-win/src/setup.rs::clean_distro_name`).
-pub(crate) fn clean_distro_name(raw: &str) -> Option<String> {
-    let cleaned: String = raw.chars().filter(|&c| c != '\0' && c != '\u{feff}').collect();
-    let trimmed = cleaned.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
-}
-
 pub(crate) fn distro_from_setup_json(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     let json = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
     let v: serde_json::Value = serde_json::from_slice(json).ok()?;
-    v["distro"].as_str().and_then(clean_distro_name)
+    v["distro"].as_str().and_then(kiri_common::host::clean_distro_name)
 }
 
 /// The distro setup put the engine in (crates/kiri-win/src/setup.rs).

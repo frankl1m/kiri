@@ -200,6 +200,15 @@ pub(crate) fn bound_port(info: &serde_json::Value) -> Option<u16> {
     live.as_str().or(made.as_str()).and_then(|p| p.parse().ok())
 }
 
+/// k3s' own kubeconfig, from the node.
+pub(crate) fn k3s_yaml() -> io::Result<String> {
+    let (code, raw) = client::exec(NAME, &["cat", "/etc/rancher/k3s/k3s.yaml"])?;
+    if code != 0 || !raw.contains("server:") {
+        return Err(io::Error::other("could not read the cluster's kubeconfig"));
+    }
+    Ok(raw)
+}
+
 /// A port no program on this computer holds (another Kiri's cluster, Docker
 /// Desktop's, a tunnel): nothing answers on it and it can be bound. WSL
 /// relays the engine's published ports to Windows' localhost, so on Windows

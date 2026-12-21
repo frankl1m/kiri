@@ -1023,15 +1023,6 @@ fn host_udp_socket() -> io::Result<OwnedFd> {
     }
 }
 
-fn sockaddr4(addr: std::net::SocketAddrV4) -> libc::sockaddr_in {
-    // SAFETY: a sockaddr_in is plain data; all-zero is valid before filling it in.
-    let mut a: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    a.sin_family = libc::AF_INET as libc::sa_family_t;
-    a.sin_port = addr.port().to_be();
-    a.sin_addr.s_addr = u32::from_ne_bytes(addr.ip().octets());
-    a
-}
-
 /// A session's socket: bound to the address its client's first datagram
 /// arrived at, and connected to the client. The replies leave from that
 /// address, the one the client dialled, and the kernel delivers the client's
@@ -1040,8 +1031,8 @@ fn host_udp_session(addr: std::net::SocketAddrV4, peer: std::net::SocketAddrV4) 
     let sock = host_udp_socket()?;
     // SAFETY: bind and connect on a socket we own, with a sockaddr each of whose size is passed along.
     unsafe {
-        sys::check(libc::bind(sock.as_raw_fd(), (&sockaddr4(addr) as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as u32) as _, "bind host udp session")?;
-        sys::check(libc::connect(sock.as_raw_fd(), (&sockaddr4(peer) as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as u32) as _, "connect")?;
+        sys::check(libc::bind(sock.as_raw_fd(), (&sys::sockaddr(addr.ip().octets(), addr.port()) as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as u32) as _, "bind host udp session")?;
+        sys::check(libc::connect(sock.as_raw_fd(), (&sys::sockaddr(peer.ip().octets(), peer.port()) as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as u32) as _, "connect")?;
     }
     Ok(sock)
 }
@@ -1287,7 +1278,7 @@ fn start_vm_relays_inner(
         0 => {
             drop(alive_w);
             drop(ready_r);
-            let ok = close_worker_fds(&ranges);
+            let ok = sys::close_fds(&ranges);
             let b = [if ok { b'1' } else { b'0' }];
             // SAFETY: writing one byte to the parent over our owned pipe.
             unsafe { libc::write(ready_w.as_raw_fd(), b.as_ptr().cast(), 1) };
@@ -1409,27 +1400,6 @@ fn ensure_relay_slot(relays: &mut Vec<Relay>, context: &str) -> bool {
     }
     note_fd_error(context, &io::Error::from_raw_os_error(libc::EMFILE));
     false
-}
-
-fn close_worker_fds(ranges: &[(libc::c_uint, libc::c_uint)]) -> bool {
-    for &(first, last) in ranges {
-        // SAFETY: closing unused inherited descriptors in the forked worker.
-        if unsafe { libc::syscall(libc::SYS_close_range, first, last, 0) } == 0 {
-            continue;
-        }
-        if io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS) {
-            return false;
-        }
-        let high = std::fs::read_dir("/proc/self/fd")
-            .ok()
-            .and_then(|list| list.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<libc::c_uint>().ok())).max());
-        let Some(high) = high else { return false };
-        for fd in first..=last.min(high) {
-            // SAFETY: closing individual unused descriptors on pre-5.9 kernels.
-            unsafe { libc::close(fd as RawFd) };
-        }
-    }
-    true
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1224,69 +1224,16 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-/// In-memory `lastSeen` seeded once at startup so the AppKit main thread never
-/// reads `ui.json`, spawns `launchctl`, or takes the file lock in [`window_shown`].
+/// `lastSeen`, read from ui.json at startup (away.rs).
 #[cfg(target_os = "macos")]
-static LAST_SEEN: std::sync::Mutex<Option<Option<u64>>> = std::sync::Mutex::new(None);
-#[cfg(target_os = "macos")]
-static PENDING_LAST_SEEN: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
-#[cfg(target_os = "macos")]
-static LAST_SEEN_SAVING: AtomicBool = AtomicBool::new(false);
-
-#[cfg(target_os = "macos")]
-pub(super) fn seed_last_seen() {
-    static SEEDED: std::sync::Once = std::sync::Once::new();
-    SEEDED.call_once(|| {
-        let val = prefs_raw()["lastSeen"].as_u64();
-        let mut slot = LAST_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot.is_none() {
-            *slot = Some(val);
-        }
-    });
+pub(super) fn last_seen() -> &'static away::LastSeen {
+    static SEEN: away::LastSeen = away::LastSeen::new();
+    SEEN.seed(|| prefs_raw()["lastSeen"].as_u64())
 }
 
 #[cfg(target_os = "macos")]
-fn current_last_seen() -> Option<u64> {
-    seed_last_seen();
-    LAST_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).flatten()
-}
-
-#[cfg(target_os = "macos")]
-fn swap_last_seen(now: u64) -> Option<u64> {
-    seed_last_seen();
-    let mut slot = LAST_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let prev = slot.flatten();
-    *slot = Some(Some(now));
-    prev
-}
-
-/// Persists `lastSeen` asynchronously through a coalescing single-flight worker
-/// so UI threads stay non-blocking and later timestamps never get overwritten by earlier ones.
-#[cfg(target_os = "macos")]
-fn enqueue_last_seen(now: u64) {
-    *PENDING_LAST_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
-    if LAST_SEEN_SAVING.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    if std::thread::Builder::new()
-        .name("kiri-last-seen".into())
-        .spawn(|| loop {
-            let next = PENDING_LAST_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-            let Some(ts) = next else {
-                LAST_SEEN_SAVING.store(false, Ordering::Release);
-                if PENDING_LAST_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
-                    && !LAST_SEEN_SAVING.swap(true, Ordering::AcqRel)
-                {
-                    continue;
-                }
-                return;
-            };
-            save_last_seen(ts);
-        })
-        .is_err()
-    {
-        LAST_SEEN_SAVING.store(false, Ordering::Release);
-    }
+fn save_last_seen_soon(now: u64) {
+    last_seen().save_soon(now, save_last_seen, |f| std::thread::Builder::new().name("kiri-last-seen".into()).spawn(f).is_ok());
 }
 
 /// The window came on screen (mac.rs: at launch and in show_window). Keeps
@@ -1300,9 +1247,9 @@ pub(super) fn window_shown(page_kept: bool) {
         return;
     }
     let now = now_ms();
-    let before = swap_last_seen(now);
+    let before = last_seen().swap(now);
     let away = away::shown(before, now);
-    enqueue_last_seen(now);
+    save_last_seen_soon(now);
     if away && page_kept {
         std::thread::spawn(|| feed_check(false));
     }
@@ -1322,28 +1269,7 @@ fn save_last_seen(now: u64) {
     let Some(path) = prefs_path() else { return };
     // A first start is told apart before the file first exists.
     fresh();
-    save_last_seen_at(&path, now);
-}
-
-/// Writes `lastSeen` at `path` only when `ui.json` is missing (`NotFound`) or a
-/// valid JSON object; leaves corrupted, unreadable, or non-object files untouched.
-#[cfg(target_os = "macos")]
-fn save_last_seen_at(path: &std::path::Path, now: u64) {
-    let (_held, unlocked) = crate::star::settings_lock_or_here(path);
-    if let Some(e) = unlocked {
-        diag::warn!("lastSeen: saved without the file lock", error = e);
-    }
-    let mut all = match crate::star::read(path) {
-        Ok(v) => v,
-        Err(e) => {
-            diag::warn!("lastSeen: not saved so existing settings stay untouched", path = path.display(), error = e);
-            return;
-        }
-    };
-    all["lastSeen"] = now.into();
-    if let Err(e) = crate::star::write(path, &all) {
-        diag::warn!("lastSeen: could not write settings", path = path.display(), error = e);
-    }
+    away::save_at(&path, now, |m| diag::warn!("settings: the last time seen", detail = m));
 }
 
 /// An automatic check's `away`: the whole days since the window was last on
@@ -1357,13 +1283,13 @@ fn away_now() -> Option<u64> {
     }
     let p = prefs_raw();
     let now = now_ms();
-    let saved = current_last_seen().or_else(|| p["lastSeen"].as_u64());
+    let saved = last_seen().get().or_else(|| p["lastSeen"].as_u64());
     let days = away::days(away::since(saved, now), now);
     if !ON_SCREEN.load(Ordering::SeqCst) {
         return None;
     }
-    let _ = swap_last_seen(now);
-    enqueue_last_seen(now);
+    let _ = last_seen().swap(now);
+    save_last_seen_soon(now);
     days.filter(|_| p["updateAway"] != false && p["updateAuto"] != false)
 }
 
@@ -2847,15 +2773,15 @@ mod tests {
             let p = super::prefs();
             assert_eq!((p["lastSeen"].as_u64(), p["updateAway"].as_bool(), p["font"].as_str()), (Some(1_800_000_000_000), Some(false), Some("Georgia")), "the other settings stay");
 
-            // Corrupted or non-object ui.json must never be wiped by save_last_seen_at.
+            // Corrupted or non-object ui.json must never be wiped by away::save_at.
             let bad = dir.join("bad-ui.json");
             std::fs::write(&bad, b"not json").unwrap();
-            super::save_last_seen_at(&bad, 1_900_000_000_000);
+            super::away::save_at(&bad, 1_900_000_000_000, |_| {});
             assert_eq!(std::fs::read(&bad).unwrap(), b"not json");
 
             let non_obj = dir.join("arr-ui.json");
             std::fs::write(&non_obj, b"[1,2]").unwrap();
-            super::save_last_seen_at(&non_obj, 1_900_000_000_000);
+            super::away::save_at(&non_obj, 1_900_000_000_000, |_| {});
             assert_eq!(std::fs::read(&non_obj).unwrap(), b"[1,2]");
 
             // Off-screen recheck must never emit away.

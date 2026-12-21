@@ -11,6 +11,7 @@
 use std::io;
 use std::process::Command;
 
+use kiri_common::url::escape_query;
 use serde_json::json;
 
 use crate::client;
@@ -132,12 +133,12 @@ impl MachineImage {
     }
 
     fn pull_path(&self) -> String {
-        format!("/images/create?fromImage={}&tag={}", urlish(&self.from_image), urlish(&self.tag))
+        format!("/images/create?fromImage={}&tag={}", escape_query(&self.from_image), escape_query(&self.tag))
     }
 }
 
 fn percent_encode_image_ref(reference: &str) -> String {
-    urlish(reference)
+    escape_query(reference)
 }
 
 fn parse_machine_image(pick: &str) -> MachineImage {
@@ -294,7 +295,7 @@ fn create(name: &str, pick: &str, systemd: bool) -> io::Result<()> {
 
 fn list(json: bool) -> io::Result<()> {
     let filters = format!("{{\"label\":[\"{LABEL}\"]}}");
-    let rows = client::get(&format!("/containers/json?all=1&filters={}", urlish(&filters)))?;
+    let rows = client::get(&format!("/containers/json?all=1&filters={}", escape_query(&filters)))?;
     if json {
         println!("{}", list_json(&rows));
         return Ok(());
@@ -314,10 +315,6 @@ fn list_json(rows: &serde_json::Value) -> serde_json::Value {
         .flatten()
         .map(|c| json!({"name": c["Labels"][LABEL], "image": c["Image"], "state": c["State"], "status": c["Status"]}))
         .collect()
-}
-
-fn urlish(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 /// Who `kiri machine shell` runs as, with which HOME, and where: the host
@@ -445,8 +442,8 @@ mod tests {
             assert_eq!(parsed.full, pick);
             assert_eq!(parsed.from_image, expected_from);
             assert_eq!(parsed.tag, digest);
-            assert_eq!(parsed.inspect_path(), format!("/images/{}/json", urlish(&pick)));
-            assert_eq!(parsed.pull_path(), format!("/images/create?fromImage={}&tag={}", urlish(expected_from), urlish(&digest)));
+            assert_eq!(parsed.inspect_path(), format!("/images/{}/json", escape_query(&pick)));
+            assert_eq!(parsed.pull_path(), format!("/images/create?fromImage={}&tag={}", escape_query(expected_from), escape_query(&digest)));
             assert!(kiri_image::Reference::parse(&parsed.full).is_ok(), "{pick}");
             // Matches daemon/api.rs `pull()` reconstruction for `sha256:` tags.
             let daemon_pull_name = format!("{}@{}", parsed.from_image, parsed.tag);
@@ -458,7 +455,7 @@ mod tests {
     fn local_image_skips_pull_and_creates_container_immediately() {
         let digest = format!("sha256:{}", "b".repeat(64));
         let digest_ref = format!("org/box@{digest}");
-        let digest_inspect = format!("/images/{}/json", urlish(&digest_ref));
+        let digest_inspect = format!("/images/{}/json", escape_query(&digest_ref));
         for (pick, expected_image, expected_inspect) in [
             ("pmb-copy:latest", "pmb-copy:latest", "/images/pmb-copy%3Alatest/json"),
             ("pmb-copy", "pmb-copy:latest", "/images/pmb-copy%3Alatest/json"),

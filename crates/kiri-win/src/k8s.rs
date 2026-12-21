@@ -413,15 +413,6 @@ fn set(
     start(say)
 }
 
-/// k3s' own kubeconfig, from the node.
-fn k3s_yaml() -> io::Result<String> {
-    let (code, raw) = client::exec(NAME, &["cat", "/etc/rancher/k3s/k3s.yaml"])?;
-    if code != 0 || !raw.contains("server:") {
-        return Err(io::Error::other("could not read the cluster's kubeconfig"));
-    }
-    Ok(raw)
-}
-
 /// The cluster's kubeconfig, renamed to `kiri`, at %LOCALAPPDATA%\Kiri\kubeconfig,
 /// and its cluster, user and context put into %USERPROFILE%\.kube\config
 /// (or the first of %KUBECONFIG%) by the Mac's own crates/kiri/src/kubeconfig.rs,
@@ -430,7 +421,7 @@ fn k3s_yaml() -> io::Result<String> {
 /// node's certificate names 127.0.0.1. Whether kubectl's file changed.
 fn kubeconfig(port: u16, say: &dyn Fn(&str)) -> io::Result<bool> {
     let ctx = context();
-    let raw = k3s_yaml()?;
+    let raw = node::k3s_yaml()?;
     let ours = if ctx == "kiri" {
         kubeconfig::from_k3s(&raw, port)
     } else {
@@ -473,7 +464,7 @@ pub(crate) fn sync_soon() {
                 if status == 404 || info["State"]["Running"] != true {
                     return Ok(false);
                 }
-                if k3s_yaml().is_ok() {
+                if node::k3s_yaml().is_ok() {
                     return kubeconfig(bound_port(&info).unwrap_or(API_PORT), &|_| {});
                 }
                 if Instant::now() > deadline {

@@ -181,7 +181,7 @@ fn resolve(from: &str, to: &str) -> String {
 
 /// `GET /containers/{name}/archive?path=…`'s body, as it streams.
 fn archive(name: &str, file: &str) -> io::Result<Body> {
-    let url = format!("/containers/{name}/archive?path={}", escape(file));
+    let url = format!("/containers/{name}/archive?path={}", super::path_escape(file));
     match client::Stream::open(&url) {
         Ok(s) => Ok(Body { s, buf: Vec::new(), at: 0 }),
         // The engine's reason (no such file…), which a stream doesn't give.
@@ -190,10 +190,6 @@ fn archive(name: &str, file: &str) -> io::Result<Body> {
             _ => e,
         }),
     }
-}
-
-fn escape(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 /// A streamed response's chunks as one reader.
@@ -421,7 +417,7 @@ mod tests {
         for bad in ["", "../x", "a/b", "a?b", "-x", ".x", "a b"] {
             assert!(container(bad).is_err(), "{bad:?}");
         }
-        assert_eq!(escape("/data/with space|bar"), "/data/with%20space%7Cbar");
+        assert_eq!(super::super::path_escape("/data/with space|bar"), "/data/with%20space%7Cbar");
     }
 
     #[test]

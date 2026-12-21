@@ -215,9 +215,11 @@ fn clean_under(p: &str, prefix: &str) -> bool {
     clean_abs_path(p) && p.starts_with(prefix) && p != prefix
 }
 
-fn check_perms(raw: &str) -> Result<String, String> {
+/// A device's permissions: `"rwm"` when empty, else 1-3 unique characters of
+/// it. `None` for anything else.
+pub(super) fn device_perms(raw: &str) -> Option<String> {
     if raw.is_empty() {
-        return Ok("rwm".to_owned());
+        return Some("rwm".to_owned());
     }
     let (mut r, mut w, mut m) = (false, false, false);
     for ch in raw.chars() {
@@ -225,10 +227,10 @@ fn check_perms(raw: &str) -> Result<String, String> {
             'r' if !r => r = true,
             'w' if !w => w = true,
             'm' if !m => m = true,
-            _ => return Err(format!("invalid CDI device permissions {raw:?}")),
+            _ => return None,
         }
     }
-    Ok(raw.to_owned())
+    Some(raw.to_owned())
 }
 
 /// Resolves all `requested` CDI qualified device names using [`spec_dirs()`].
@@ -347,7 +349,7 @@ fn apply_edits(edits: &ContainerEdits, label: &str, out: &mut ResolvedEdits) -> 
         if !d.kind.is_empty() && !matches!(d.kind.as_str(), "c" | "b" | "u" | "p") {
             return Err(format!("CDI {label}: unsupported device type {:?}", d.kind));
         }
-        let permissions = check_perms(&d.permissions)?;
+        let permissions = device_perms(&d.permissions).ok_or_else(|| format!("invalid CDI device permissions {:?}", d.permissions))?;
         let entry = ResolvedDevice {
             host_path: host_path.to_owned(),
             container_path: container_path.to_owned(),

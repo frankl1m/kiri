@@ -24,6 +24,8 @@
 #![allow(dead_code)]
 
 use kiri_common::frame::{header, read_frame};
+#[cfg(unix)]
+use kiri_common::proc::read_pid_file;
 use std::collections::HashMap;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -78,20 +80,6 @@ const HOST_LOCK_FILE: &str = "/run/kiri-hostrelay.lock";
 #[cfg(unix)]
 const HOST_PID_FILE: &str = "/run/kiri-hostrelay.pid";
 
-/// Checks whether a Linux `/proc/<pid>/cmdline` (NUL-separated argv) belongs
-/// to `kiri hostrelay` (empty cmdline also excludes unreaped zombies).
-fn is_hostrelay_cmdline(cmdline: &[u8]) -> bool {
-    let mut args = cmdline.split(|&b| b == 0);
-    let Some(argv0) = args.next() else { return false };
-    let Some(argv1) = args.next() else { return false };
-    !argv0.is_empty() && argv1 == b"hostrelay"
-}
-
-#[cfg(unix)]
-fn read_pid_file(path: &std::path::Path) -> Option<u32> {
-    std::fs::read_to_string(path).ok()?.trim().parse::<u32>().ok().filter(|&p| p > 0)
-}
-
 #[cfg(unix)]
 fn write_pid_file(path: &std::path::Path, pid: u32) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -133,7 +121,7 @@ fn pid_file_alive(path: &std::path::Path, verify: impl FnOnce(u32) -> bool) -> b
 
 #[cfg(target_os = "linux")]
 fn hostrelay_pid_matches(pid: u32) -> bool {
-    std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| is_hostrelay_cmdline(&c))
+    std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| kiri_common::proc::is_hostrelay_cmdline(&c))
 }
 
 /// True when running on WSL 2 with a live `kiri hostrelay` process owning
@@ -1645,6 +1633,7 @@ mod tests {
         assert!(!pid_file_alive(&pid_path, |_| true), "dead PID must be treated as inactive");
 
         // Cmdline matching: accepts `kiri hostrelay`, rejects zombies and reused PIDs.
+        use kiri_common::proc::is_hostrelay_cmdline;
         assert!(is_hostrelay_cmdline(b"/usr/local/bin/kiri\0hostrelay\0"));
         assert!(is_hostrelay_cmdline(b"kiri\0hostrelay"));
         assert!(!is_hostrelay_cmdline(b"/usr/local/bin/kiri\0daemon\0"));

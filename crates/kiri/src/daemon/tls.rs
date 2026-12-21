@@ -142,19 +142,6 @@ fn pem_to_der(pem: &str) -> Option<CertificateDer<'static>> {
     kiri_image::b64::decode(&body).map(CertificateDer::from)
 }
 
-/// Days since 1970 as a (year, month, day), for certificate dates.
-fn civil(days: i64) -> (i32, u8, u8) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u8;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
-    ((yoe + era * 400 + i64::from(m <= 2)) as i32, m, d)
-}
-
 /// Whether `host` is a name this authority may vouch for.
 pub fn ours(host: &str) -> bool {
     let h = host.strip_suffix('.').unwrap_or(host);
@@ -213,8 +200,8 @@ impl Certs {
         let today = today();
         let not_after = today + 390;
         let ymd = |d: i64| {
-            let (y, m, dd) = civil(d);
-            rcgen::date_time_ymd(y, m, dd)
+            let (y, m, dd) = super::time::civil_from_days(d);
+            rcgen::date_time_ymd(y as i32, m as u8, dd as u8)
         };
         p.not_before = ymd(today - 1);
         p.not_after = ymd(not_after);
@@ -474,9 +461,9 @@ mod tests {
 
     #[test]
     fn dates() {
-        assert_eq!(super::civil(0), (1970, 1, 1));
-        assert_eq!(super::civil(20_750), (2026, 10, 24));
-        assert_eq!(super::civil(11_016), (2000, 2, 29));
+        assert_eq!(crate::daemon::time::civil_from_days(0), (1970, 1, 1));
+        assert_eq!(crate::daemon::time::civil_from_days(20_750), (2026, 10, 24));
+        assert_eq!(crate::daemon::time::civil_from_days(11_016), (2000, 2, 29));
     }
 
     #[test]

@@ -226,15 +226,6 @@ fn udp_socket() -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
 
-fn sockaddr(ip: [u8; 4], port: u16) -> libc::sockaddr_in {
-    // SAFETY: sockaddr_in is plain data; all-zero is valid.
-    let mut a: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    a.sin_family = libc::AF_INET as libc::sa_family_t;
-    a.sin_port = port.to_be();
-    a.sin_addr.s_addr = u32::from_ne_bytes(ip);
-    a
-}
-
 fn send_to(fd: RawFd, data: &[u8], to: &libc::sockaddr_in) {
     // SAFETY: sending a buffer we own to a valid sockaddr_in.
     unsafe {
@@ -1410,7 +1401,7 @@ fn refused(q: &[u8], end: usize) -> Vec<u8> {
 /// it couldn't be sent (no route, the network down).
 fn ask(dest: [u8; 4], msg: &[u8]) -> Option<OwnedFd> {
     let sock = udp_socket().ok()?;
-    let to = sockaddr(dest, 53);
+    let to = sys::sockaddr(dest, 53);
     // Connected, so it only receives datagrams from this resolver.
     // SAFETY: connecting to a valid sockaddr_in.
     if unsafe { libc::connect(sock.as_raw_fd(), (&to as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as u32) } != 0 {
@@ -1439,7 +1430,7 @@ fn ask_tcp(dest: [u8; 4], msg: &[u8]) -> Option<(OwnedFd, Vec<u8>)> {
     .ok()?;
     // SAFETY: `fd` is fresh and ours.
     let sock = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
-    let to = sockaddr(dest, 53);
+    let to = sys::sockaddr(dest, 53);
     // SAFETY: connecting a socket we own to a valid sockaddr_in.
     let rc = unsafe { libc::connect(sock.as_raw_fd(), (&to as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as u32) };
     if rc != 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EINPROGRESS) {
@@ -1535,7 +1526,7 @@ fn on_device(sock: &OwnedFd, dev: &str) -> io::Result<()> {
 /// A UDP socket bound to `ip`:`port` (0: a free one).
 fn bound(ip: [u8; 4], port: u16) -> io::Result<OwnedFd> {
     let sock = udp_socket()?;
-    let addr = sockaddr(ip, port);
+    let addr = sys::sockaddr(ip, port);
     // SAFETY: binding to a valid sockaddr_in.
     sys::check(
         unsafe { libc::bind(sock.as_raw_fd(), (&addr as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as u32) } as _,
@@ -1556,7 +1547,7 @@ fn tcp_bound(ip: [u8; 4], port: u16) -> io::Result<OwnedFd> {
     let one: libc::c_int = 1;
     // SAFETY: valid integer option on a socket we own.
     let _ = unsafe { libc::setsockopt(sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR, (&one as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as u32) };
-    let addr = sockaddr(ip, port);
+    let addr = sys::sockaddr(ip, port);
     // SAFETY: bind and listen on a socket we own with a sockaddr_in of its size.
     sys::check(
         unsafe { libc::bind(sock.as_raw_fd(), (&addr as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as u32) } as _,
@@ -1778,7 +1769,7 @@ mod tests {
         use std::time::{Duration, Instant};
         let bind = |ip: [u8; 4]| {
             let s = udp_socket().unwrap();
-            let a = super::sockaddr(ip, 0);
+            let a = super::sys::sockaddr(ip, 0);
             assert_eq!(unsafe { libc::bind(s.as_raw_fd(), (&a as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as u32) }, 0, "bind");
             s
         };
@@ -1915,7 +1906,7 @@ mod tests {
         use std::os::fd::AsRawFd;
         let bind = |ip: [u8; 4], port: u16| {
             let s = udp_socket().unwrap();
-            let a = super::sockaddr(ip, port);
+            let a = super::sys::sockaddr(ip, port);
             assert_eq!(unsafe { libc::bind(s.as_raw_fd(), (&a as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as u32) }, 0, "bind");
             s
         };
@@ -2002,7 +1993,7 @@ mod tests {
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
         client.set_nonblocking(true).unwrap();
         let std::net::SocketAddr::V4(addr) = client.local_addr().unwrap() else { panic!() };
-        let from = super::sockaddr(addr.ip().octets(), addr.port());
+        let from = super::sys::sockaddr(addr.ip().octets(), addr.port());
         // One server still works; refusals move through the list in order.
         for servers in [vec![resolver_ip], vec![[127, 0, 0, 4], resolver_ip], vec![[127, 0, 0, 4], [127, 0, 0, 6], resolver_ip]] {
             let mut dns = Dns { relay: true, ..Default::default() };
@@ -2060,7 +2051,7 @@ mod tests {
         let resolver = UdpSocket::from(super::bound(resolver_ip, 53).unwrap());
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
         let std::net::SocketAddr::V4(addr) = client.local_addr().unwrap() else { panic!() };
-        let from = super::sockaddr(addr.ip().octets(), addr.port());
+        let from = super::sys::sockaddr(addr.ip().octets(), addr.port());
         let mut dns = Dns { relay: true, ..Default::default() };
         dns.servers.push(Server { id: super::server_id(), bridges: vec!["kiri1".into()], sock: udp_socket().unwrap(), container: Some(42) });
         dns.set_container_upstream(42, vec![unsendable, resolver_ip]);
@@ -2097,7 +2088,7 @@ mod tests {
         let second = UdpSocket::from(super::bound(second_ip, 53).unwrap());
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
         let std::net::SocketAddr::V4(addr) = client.local_addr().unwrap() else { panic!() };
-        let from = super::sockaddr(addr.ip().octets(), addr.port());
+        let from = super::sys::sockaddr(addr.ip().octets(), addr.port());
         // Answers the query waiting at `server` with `rcode`.
         let reply = |server: &UdpSocket, rcode: u8| {
             let mut buf = [0u8; 512];
@@ -2143,7 +2134,7 @@ mod tests {
     fn client() -> (std::net::UdpSocket, libc::sockaddr_in) {
         let c = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let std::net::SocketAddr::V4(addr) = c.local_addr().unwrap() else { panic!() };
-        (c, super::sockaddr(addr.ip().octets(), addr.port()))
+        (c, super::sys::sockaddr(addr.ip().octets(), addr.port()))
     }
 
     /// What the client was told: (its ID, rcode), or None if nothing came.
@@ -2856,7 +2847,7 @@ mod tests {
     fn one_client_cant_take_every_forwarded_slot() {
         let mut dns = Dns::default();
         dns.servers.push(Server { id: super::server_id(), bridges: vec!["kiri0".into()], sock: udp_socket().unwrap(), container: None });
-        let client = super::sockaddr([172, 17, 0, 2], 4000);
+        let client = super::sys::sockaddr([172, 17, 0, 2], 4000);
         for _ in 0..super::MAX_PER_CLIENT {
             let mut p = pending();
             p.key = super::ClientKey::Ip([172, 17, 0, 2]);
@@ -2866,7 +2857,7 @@ mod tests {
         // Loopback as the resolver: sending always works.
         dns.forward(0, &q, client, &[[127, 0, 0, 1]]);
         assert_eq!(dns.pending.len(), super::MAX_PER_CLIENT, "that container's next lookup waits");
-        dns.forward(0, &q, super::sockaddr([172, 17, 0, 3], 4000), &[[127, 0, 0, 1]]);
+        dns.forward(0, &q, super::sys::sockaddr([172, 17, 0, 3], 4000), &[[127, 0, 0, 1]]);
         assert_eq!(dns.pending.len(), super::MAX_PER_CLIENT + 1, "another container's goes out");
     }
 
@@ -2937,7 +2928,7 @@ mod tests {
         let mut p = pending();
         p.sock = ours;
         p.server = dns.servers[0].id;
-        p.client = super::sockaddr(addr.ip().octets(), addr.port());
+        p.client = super::sys::sockaddr(addr.ip().octets(), addr.port());
         p.relayed = Some(Vec::new());
         let question = p.question.clone();
         dns.pending.push(p);

@@ -591,15 +591,6 @@ fn check_stream_pull_error(body: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// k3s' own kubeconfig, from the node.
-fn k3s_yaml() -> io::Result<String> {
-    let (code, raw) = client::exec(NAME, &["cat", "/etc/rancher/k3s/k3s.yaml"])?;
-    if code != 0 || !raw.contains("server:") {
-        return Err(io::Error::other("could not read the cluster's kubeconfig"));
-    }
-    Ok(raw)
-}
-
 /// The names every container has in /etc/hosts for the host. A pod's
 /// lookups go to CoreDNS, which forwards to the node's resolver, and the
 /// node is on the default bridge, which has no embedded DNS: upstream says
@@ -769,7 +760,7 @@ fn host_names() -> io::Result<bool> {
 /// PATH, where none is found. Whether kubectl's file changed.
 fn kubeconfig(use_context: bool, port: u16) -> io::Result<bool> {
     let ctx = CONTEXT.get();
-    let raw = k3s_yaml()?;
+    let raw = node::k3s_yaml()?;
     let ours = if ctx == "kiri" {
         crate::kubeconfig::from_k3s(&raw, port)
     } else {
@@ -808,7 +799,7 @@ pub(crate) fn sync(wait: Duration) -> io::Result<bool> {
         false
     });
     let deadline = Instant::now() + wait;
-    while k3s_yaml().is_err() {
+    while node::k3s_yaml().is_err() {
         if let Ok(info) = client::get(&format!("/containers/{NAME}/json"))
             && node_exit_code(&info, initial_restarts).is_some()
         {

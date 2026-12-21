@@ -1521,14 +1521,14 @@ fn open_below(parent: BorrowedFd<'_>, name: &CStr) -> io::Result<OwnedFd> {
     sys::check(fd as _, "open directory")?;
     // SAFETY: a fresh descriptor nothing else owns.
     let dir = unsafe { OwnedFd::from_raw_fd(fd) };
-    if !same_mount(mount_of(dir.as_fd())?, mount_of(parent)?) {
+    if !sys::same_mount(mount_of(dir.as_fd())?, mount_of(parent)?) {
         return Err(io::Error::other("a mount inside the directory to replace"));
     }
     Ok(dir)
 }
 
 /// The filesystem `fd` is on, and its mount's ID where the kernel tells it.
-fn mount_of(fd: BorrowedFd<'_>) -> io::Result<(libc::dev_t, Option<u64>)> {
+fn mount_of(fd: BorrowedFd<'_>) -> io::Result<sys::MountId> {
     // SAFETY: stat is plain data (all-zero is valid); fstat fills it from a
     // valid descriptor.
     let dev = unsafe {
@@ -1536,34 +1536,7 @@ fn mount_of(fd: BorrowedFd<'_>) -> io::Result<(libc::dev_t, Option<u64>)> {
         sys::check(libc::fstat(fd.as_raw_fd(), &mut st) as _, "stat directory")?;
         st.st_dev
     };
-    Ok((dev, mount_id(fd)))
-}
-
-/// The ID of the mount `fd` is on, from statx (Linux 5.8+); None when the
-/// kernel can't say. The raw syscall, as musl before 1.2.5 has no wrapper.
-fn mount_id(fd: BorrowedFd<'_>) -> Option<u64> {
-    // SAFETY: statx is plain data (all-zero is valid); the kernel fills it
-    // for a valid descriptor named by an empty path with AT_EMPTY_PATH.
-    unsafe {
-        let mut stx: libc::statx = std::mem::zeroed();
-        let ret = libc::syscall(
-            libc::SYS_statx,
-            // Full-width arguments: a variadic call leaves the top half of
-            // a narrower one unspecified.
-            libc::c_long::from(fd.as_raw_fd()),
-            c"".as_ptr(),
-            libc::c_long::from(libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW),
-            libc::c_long::from(libc::STATX_MNT_ID),
-            &mut stx as *mut libc::statx,
-        );
-        (ret == 0 && stx.stx_mask & libc::STATX_MNT_ID != 0).then_some(stx.stx_mnt_id)
-    }
-}
-
-/// Whether two directories are on the same mount: the same device, and the
-/// same mount ID when both have one.
-fn same_mount(a: (libc::dev_t, Option<u64>), b: (libc::dev_t, Option<u64>)) -> bool {
-    a.0 == b.0 && !matches!((a.1, b.1), (Some(x), Some(y)) if x != y)
+    Ok((dev, sys::mount_id(fd.as_raw_fd())))
 }
 
 /// Removes everything in directory `dir` (see [`remove_tree`]); says how
@@ -2125,7 +2098,7 @@ mod tests {
 
         // A bind mount of the same filesystem: the same device, another
         // mount ID (a kernel before 5.8 can't tell it apart: skipped).
-        if mount_id(root.as_fd()).is_none() {
+        if sys::mount_id(root.as_raw_fd()).is_none() {
             eprintln!("skipped: no mount IDs on this kernel");
         } else {
             let src = scratch("retype-bind-src");

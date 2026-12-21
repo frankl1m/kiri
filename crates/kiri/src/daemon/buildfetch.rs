@@ -173,7 +173,7 @@ fn connect(addr: &std::net::SocketAddr, deadline: Option<std::time::Instant>, ca
         // SAFETY: an int option of a socket this function owns.
         unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, (&raw const on).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
     }
-    let (sa, len) = sockaddr(addr);
+    let (sa, len) = super::ports::sockaddr_of(*addr);
     // SAFETY: `sa` holds a sockaddr of `len` bytes for this family.
     if unsafe { libc::connect(fd, (&raw const sa).cast(), len) } != 0 {
         let e = io::Error::last_os_error();
@@ -212,41 +212,6 @@ fn connect(addr: &std::net::SocketAddr, deadline: Option<std::time::Instant>, ca
     }
     stream.set_nonblocking(false)?;
     Ok(stream)
-}
-
-/// `addr` as the C socket API takes it.
-fn sockaddr(addr: &std::net::SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
-    // SAFETY: an all-zero sockaddr_storage is a valid value.
-    let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-    let len = match addr {
-        std::net::SocketAddr::V4(a) => {
-            // SAFETY: sockaddr_storage is large and aligned enough for any sockaddr.
-            let sin = unsafe { &mut *(&raw mut ss).cast::<libc::sockaddr_in>() };
-            sin.sin_family = libc::AF_INET as libc::sa_family_t;
-            sin.sin_port = a.port().to_be();
-            sin.sin_addr = libc::in_addr { s_addr: u32::from_ne_bytes(a.ip().octets()) };
-            #[cfg(not(target_os = "linux"))]
-            {
-                sin.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
-            }
-            std::mem::size_of::<libc::sockaddr_in>()
-        }
-        std::net::SocketAddr::V6(a) => {
-            // SAFETY: as above.
-            let sin6 = unsafe { &mut *(&raw mut ss).cast::<libc::sockaddr_in6>() };
-            sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-            sin6.sin6_port = a.port().to_be();
-            sin6.sin6_addr = libc::in6_addr { s6_addr: a.ip().octets() };
-            sin6.sin6_flowinfo = a.flowinfo();
-            sin6.sin6_scope_id = a.scope_id();
-            #[cfg(not(target_os = "linux"))]
-            {
-                sin6.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
-            }
-            std::mem::size_of::<libc::sockaddr_in6>()
-        }
-    };
-    (ss, len as libc::socklen_t)
 }
 
 /// A connection the build's cancel shuts down from another thread: reset
